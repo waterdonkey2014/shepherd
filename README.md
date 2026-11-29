@@ -1,6 +1,10 @@
 # Shepherd
 
-**A stand-in for the Unity runtime that runs a Unity game's own compiled C# on the PS Vita.**
+**A free, open-source compatibility layer for the PS Vita, in the spirit of Wine / Proton.**
+
+Where Wine and Proton stand in for Windows, Shepherd stands in for the Unity engine: a Unity game's own C# runs on the Vita's 32-bit
+ARM CPU through a Mono (.NET 8) fork and vitaGL. There is no x86 emulation and no translation of machine code: Unity's C# ships as
+portable bytecode, and Mono runs it on ARM. The game's art is converted when you repack your own copy of the game. Early release, MIT.
 
 Shepherd keeps the game's managed code exactly as shipped and replaces what sits under it: a .NET 8 Mono runtime ported to the Vita
 (interpreter, ahead-of-time compilation, LLVM AOT and a baseline JIT), Unity's internal calls re-implemented in C#, a renderer on
