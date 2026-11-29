@@ -194,7 +194,14 @@ public sealed class NGameObject : NObj
     public NTransform Transform => (NTransform)Components[0];
     /// <summary>Kit #9 engine (SHEPHERD_K9_STAMPS): a property (was a field) so that a change bumps the hierarchy epoch the activeInHierarchy
     /// stamps are checked against (<see cref="NTransform.HierEpoch"/>). The value itself is the same bool as before.</summary>
-    public bool ActiveSelf { get => _activeSelf; set { if (_activeSelf != value) { _activeSelf = value; if (Components.Count > 0 && Components[0] is NTransform t) t.HierChangedHere(); else NTransform.HierChanged(); } } }
+    public bool ActiveSelf { get => _activeSelf; set { if (_activeSelf != value) { _activeSelf = value; if (Render.K141Rows.SceneWalkRow && MayMoveWalk()) ActiveEpoch++; if (Components.Count > 0 && Components[0] is NTransform t) t.HierChangedHere(); else NTransform.HierChanged(); } } }
+    /// <summary>Kit 14.1 render (Render/SceneRenderer.K141.cs; kept only with SHEPHERD_K141_SCENEWALK on: Render.K141Rows): bumped by every activeSelf change and every parent link change (NTransform.Parent)
+    /// that can change a world-renderer member's activeInHierarchy -- a function of exactly the activeSelf and parent links of its GameObject
+    /// and their ancestors, so a change at a GameObject with no children and no member component (a new object: the menu makes two a frame)
+    /// touches none (a static: no record grows).</summary>
+    public static int ActiveEpoch;
+    /// <summary>This GameObject's activeSelf / parent link can change a world-renderer member's activeness: it has children or a member component.</summary>
+    internal bool MayMoveWalk() => HasWorldRenderer() || (Components.Count > 0 && Components[0] is NTransform t && t.Children.Count > 0);
     bool _activeSelf = true;
     // (kit #11 walk, the records diet: IsStatic declared beside _activeSelf -- the two bools share one word before Layer -- so the record is 80
     // bytes, SGen's 80 class; in the old order IsStatic took a word of its own after Layer; SHEPHERD_K10_RECORDS: the old order)
@@ -209,10 +216,26 @@ public sealed class NGameObject : NObj
     string _tag = "Untagged";
     /// <summary>The scene handle (0 = asset space). menu-speed (top hotspots): a change queues the transform for NotifyRectChanges, whose
     /// test reads it.</summary>
-    public int Scene { get => _scene; set { if (_scene != value) { _scene = value; if (Components.Count > 0 && Components[0] is NTransform t) t.NrcDirty(); } } }
+    public int Scene { get => _scene; set { if (_scene != value) { _scene = value; if (Render.K141Rows.SceneWalkRow && HasWorldRenderer()) SceneEpoch++; if (Components.Count > 0 && Components[0] is NTransform t) t.NrcDirty(); } } }
     int _scene = 1;
+    /// <summary>Kit 14.1 render (Render/SceneRenderer.K141.cs; kept only with SHEPHERD_K141_SCENEWALK on: Render.K141Rows): bumped by every scene change of a GameObject that carries a member of the world
+    /// renderer list (a static: no record grows). The walk lists hold only members, and a member's GameObject lists it among its components
+    /// (the component's GameObject is set and the component added in one step everywhere a component is made), so a scene change of any other
+    /// GameObject -- a new one taking the active scene (the menu makes two a frame) -- cannot touch them. A component classified before it has
+    /// a GameObject stays in the lists (Render/SceneRenderer.K141.cs).</summary>
+    public static int SceneEpoch;
+    internal bool HasWorldRenderer() { var cs = Components; for (int i = 0; i < cs.Count; i++) if (Registry.WorldRenderers.Has(cs[i])) return true; return false; }
     /// <summary>menu-speed (SceneRenderer.UiCache.cs): equals the UI pass's holder generation while a live CanvasGroup record sits on this object.</summary>
     internal int UiHolderGen;
+#if !SHEPHERD_NO_K144CPREP
+    /// <summary>Kit 14.4 cprep (Native/K144Off.cs): where the native drawing prep reads this record's fields (measured, not assumed).</summary>
+    internal static unsafe void K144Layout(int* L)
+    {
+        var g = (NGameObject)RuntimeHelpers.GetUninitializedObject(typeof(NGameObject));
+        L[K144Off.GComponents] = K144Off.Of(g, ref Unsafe.AsRef(in g.Components)); L[K144Off.GActive] = K144Off.Of(g, ref g._activeSelf);
+        L[K144Off.GLayer] = K144Off.Of(g, ref g.Layer); L[K144Off.GScene] = K144Off.Of(g, ref g._scene);
+    }
+#endif
     public bool ActiveInHierarchy { get { if (NTransform.AhOn) return Transform.ChainActive(); for (var t = Transform; t != null; t = t.Parent) if (!t.Go.ActiveSelf) return false; return true; } }
 }
 
@@ -292,7 +315,22 @@ public sealed class NMono : NBehaviour
 
 public class NTransform : NComponent
 {
-    public readonly List<NTransform> Children = new();
+    /// <summary>The child transforms in sibling order. Kit 14.4 mem (row a, the engine object diet; vita/notes/kit14-4-mem.md): a transform
+    /// that never had a child shares ONE empty list (<see cref="NoKids"/>, never written) instead of a list object of its own (20 bytes in
+    /// sgen's 24-byte slot; most transforms are leaves); <see cref="ChildrenW"/> gives it its own list at its first write. Every
+    /// read (Count, the indexer, foreach, IndexOf, Contains, a copy) answers as an empty list of its own would; every writer of the engine
+    /// goes through ChildrenW. The field keeps its type and place (a C reader sees a List with _size 0). SHEPHERD_K144_KIDS=0 (env file):
+    /// every transform makes its list at creation (kit 14.3).</summary>
+    public List<NTransform> Children = KidsLazy ? NoKids : new();
+    /// <summary>Kit 14.4 mem: the transform's own child list, for a write (Add / Insert / Remove / the indexer's set / AddRange): made here
+    /// on the first write when the transform still shares <see cref="NoKids"/>.</summary>
+    public List<NTransform> ChildrenW { get { var l = Children; if (ReferenceEquals(l, NoKids)) { Children = l = new(); KidsMade++; } return l; } }
+    internal static readonly bool KidsLazy = (Environment.GetEnvironmentVariable("SHEPHERD_K144_KIDS") ?? "").Trim() != "0";   // (verify round: blanks around the value ignored, as IdMap's switch)
+    /// <summary>Kit 14.4 mem: the one shared empty child list (capacity 0; must never be written: the [k144] end line reports its count AND its
+    /// capacity, both must be 0 -- verify round: an Add / Insert grows the capacity for good, so a write that a later Remove took back still
+    /// shows there).</summary>
+    internal static readonly List<NTransform> NoKids = new(0);
+    internal static long KidsMade;
     /// <summary>Transform.hasChanged (get_hasChanged / set_hasChanged). Kit #9 (physics-plan-v2 Stage 7 item 4, decision D5 "lazy hasChanged";
     /// vita/notes/kit9-physics.md): with <see cref="HcLazy"/> (the default; SHEPHERD_LAZY_HASCHANGED=0 = kit #8's eager flags) MarkChanged walks
     /// no subtree for the flag. Each transform keeps ONE long, _hcMark (its last MarkChanged: it and its whole subtree changed then); the few
@@ -444,7 +482,7 @@ public class NTransform : NComponent
     /// <summary>Kit #11 walk (MemReport): this transform has its own rect part (a RectTransform with non-default values).</summary>
     internal bool HasRectPart => !ReferenceEquals(_rect, RectDefaults);
 #endif
-    public NTransform Parent { get => _parent; set { if (_parent != value) { if (HcLazy) HcRebase(); if (PhysDesc != 0) Physics.PhysWorld.ParentChanging(this, _parent, value); _parent = value; HierChangedHere(); Changed(); } } }
+    public NTransform Parent { get => _parent; set { if (_parent != value) { if (HcLazy) HcRebase(); if (PhysDesc != 0) Physics.PhysWorld.ParentChanging(this, _parent, value); _parent = value; if (Render.K141Rows.SceneWalkRow && (Children.Count > 0 || (Go != null && Go.MayMoveWalk()))) NGameObject.ActiveEpoch++; HierChangedHere(); Changed(); } } }
     // ---- kit #9 engine (SHEPHERD_K9_STAMPS): activeInHierarchy from a stamp ----
     // NGameObject.ActiveInHierarchy walked the chain up to the root on every read (every world renderer per camera pass, every UI node, every
     // lifecycle and icall test). Its answer is a function of the chain's parent links and each link's GameObject.activeSelf only; every write of
@@ -497,6 +535,8 @@ public class NTransform : NComponent
     public Vector2 Pivot { get => _rect.Piv; set { if (!Bits.Same(_rect.Piv, value)) { RectW.Piv = value; ChangedPose(); } } }
 
     // ---- memo (allocated for the transforms whose derived values are asked for, and their ancestors) ----
+#if SHEPHERD_K144_MEMO1
+    // the build switch back (vita/shepherd/build.sh SHEPHERD_K144_MEMO_CODE=0, -p:ShepherdK144Memo=0): kit 14.3's memo, every part in one object (368 B)
     sealed class Memo
     {
         public long Ver, WvSelf = -1, WvParentVer = -1, Wv, WvEpoch = -1; public NTransform WvParent;
@@ -504,6 +544,34 @@ public class NTransform : NComponent
         public Matrix4x4 Local, Ltw, W2l; public RectF Rect; public Quaternion Rot; public Vector3 Lossy, Pos;
         public BoxSet Bx;   // menu-speed (top hotspots): icall result boxes, made on first request
     }
+    static Memo ColdOf(Memo m) => m;
+    static Memo ColdPeek(Memo m) => m;
+    const long MemoBytes = 368;
+#else
+    // Kit 14.4 mem (row a, the engine object diet; vita/notes/kit14-4-mem.md): the memo in two parts. A census of the live memos (the [k144]
+    // memo line; the measured counts are in the note) found world-to-local, rotation, lossy scale and the boxes filled in few of them:
+    // those four (with their keys) are the COLD part, made on the first ask of one of them (ColdOf: its keys start at -1, as a new memo's).
+    // The hot part keeps everything else -- the stamps, the local / local-to-world / position / rect / size-seen values and keys: every field
+    // the kit 14.3 prep's Peek* readers (and kit 14.4 cprep's C copy of them) read, unchanged in name and meaning. 32-bit Mono: 256 B (sgen's
+    // 256 class) + 136 B (144 class) for a transform that asked for a cold value, against 368 B for every memo. Every value and key reads and
+    // writes as before: a cold field read through ColdOf is the same field, only in another object.
+    sealed class Memo
+    {
+        public long Ver, WvSelf = -1, WvParentVer = -1, Wv, WvEpoch = -1; public NTransform WvParent;
+        public long LocalKey = -1, LtwKey = -1, RectKey = -1, SizeSeenKey = -1, PosKey = -1;
+        public Matrix4x4 Local, Ltw; public RectF Rect; public Vector3 Pos;
+        public MemoCold C;   // kit 14.4 mem: the cold part (null until a cold value is first asked for)
+    }
+    sealed class MemoCold
+    {
+        public long W2lKey = -1, RotKey = -1, LossyKey = -1;
+        public Matrix4x4 W2l; public Quaternion Rot; public Vector3 Lossy;
+        public BoxSet Bx;   // menu-speed (top hotspots): icall result boxes, made on first request
+    }
+    static MemoCold ColdOf(Memo m) => m.C ??= new MemoCold();
+    static MemoCold ColdPeek(Memo m) => m.C;
+    const long MemoBytes = 256;
+#endif
     /// <summary>menu-speed (top hotspots): boxed icall results of a transform, each with the memo key it was made for (an icall's out-parameter
     /// box is unboxed by the rewritten Unity stub at once: nothing keeps, compares or writes it, so an unchanged value can share one box).</summary>
     sealed class BoxSet { public object Lossy, Bounds; public long LossyKey = -1, BoundsKey = -1; }
@@ -537,6 +605,27 @@ public class NTransform : NComponent
     /// <summary>A transform could not be queued (the queue was full): the next NotifyRectChanges is the full walk.</summary>
     internal static bool NrcOverflow;
     Memo M_() => _m ??= NewMemo();
+    /// <summary>Kit 14.4 mem (measurement, the [k144] end line): the live transforms' memos and which of their parts were ever filled (a key
+    /// other than -1): what a split of the memo would keep in each part.</summary>
+    internal static string MemoCensus()
+    {
+        int t = 0, rect = 0, m = 0, local = 0, ltw = 0, pos = 0, w2l = 0, rrect = 0, rot = 0, lossy = 0, seen = 0, bx = 0, cold = 0, coldNoRect = 0;
+        foreach (var n in Objects.ById.Values)
+        {
+            if (n is not NTransform x || x.Destroyed) continue;
+            t++; if (x._isRect) rect++;
+            var q = x._m; if (q == null) continue;
+            m++;
+            if (q.LocalKey != -1) local++; if (q.LtwKey != -1) ltw++; if (q.PosKey != -1) pos++;
+            bool c = false;
+            var qc = ColdPeek(q);
+            if (qc != null && qc.W2lKey != -1) { w2l++; c = true; } if (q.RectKey != -1) { rrect++; c = true; } if (qc != null && qc.RotKey != -1) { rot++; c = true; }
+            if (qc != null && qc.LossyKey != -1) { lossy++; c = true; } if (q.SizeSeenKey != -1) { seen++; c = true; } if (qc?.Bx != null) { bx++; c = true; }
+            if (c) { cold++; if (!x._isRect) coldNoRect++; }
+        }
+        return $"[k144] transform memos at the end: {m:N0} of {t:N0} live transforms ({rect:N0} rect transforms); filled: local {local:N0}, local-to-world {ltw:N0}, position {pos:N0}, " +
+               $"world-to-local {w2l:N0}, rect {rrect:N0}, rotation {rot:N0}, lossy scale {lossy:N0}, size seen {seen:N0}, boxes {bx:N0}; any of the last six {cold:N0} ({coldNoRect:N0} not rect transforms)";
+    }
     // ---- kit #9 engine (SHEPHERD_K9_RECYCLE): a destroyed transform's memo serves the next transform that needs one ----
     // Objects.Kill hands the memo over (the dead record's _m is cleared first: a later read of the dead record makes itself a new one) and
     // NewMemo resets it to exactly a new memo's state (every key -1, Wv 0, no parent, no boxes; the value fields are only read under a matching
@@ -548,12 +637,31 @@ public class NTransform : NComponent
         if (!MemoRecycle || _memoFree.Count == 0) return new Memo { Ver = ++_clock };
         var m = _memoFree.Pop(); Runtime.K9Engine.Recycled++;
         m.Ver = ++_clock; m.WvSelf = -1; m.WvParentVer = -1; m.Wv = 0; m.WvEpoch = -1; m.WvParent = null;
+#if SHEPHERD_K144_MEMO1
         m.LocalKey = m.LtwKey = m.RectKey = m.W2lKey = m.RotKey = m.LossyKey = m.SizeSeenKey = m.PosKey = -1; m.Bx = null;
+#else
+        m.LocalKey = m.LtwKey = m.RectKey = m.SizeSeenKey = m.PosKey = -1; m.C = null;   // (kit 14.4 mem: no cold part = every cold key -1, no boxes)
+#endif
         return m;
     }
     /// <summary>Objects.Kill: this dead transform's memo goes to the free list (at most 1,024 kept; the purgeable arena may drop them).</summary>
-    internal void RecycleMemo() { var m = _m; if (m == null || !MemoRecycle) return; _m = null; if (_memoFree.Count < 1024) _memoFree.Push(m); }
+    internal void RecycleMemo()
+    {
+        var m = _m; if (m == null || !MemoRecycle) return; _m = null;
+        if (_memoFree.Count >= 1024) return;
+        // kit 15 memdive (Runtime/K15Dead.cs, SHEPHERD_K15_DEADREFS): a waiting memo held its (destroyed) parent transform and its cold part
+        // until it was handed out again -- and through the parent the whole destroyed hierarchy. NewMemo resets both before any use.
+        if (Runtime.K15Dead.Refs) { if (m.WvParent != null) Runtime.K15Dead.MemoRefs++; m.WvParent = null; MemoForget(m); }
+        _memoFree.Push(m);
+    }
+#if SHEPHERD_K144_MEMO1
+    static void MemoForget(Memo m) { m.Bx = null; }
+#else
+    static void MemoForget(Memo m) { m.C = null; }
+#endif
     internal static int PurgeMemos() { int n = _memoFree.Count; _memoFree.Clear(); return n; }
+    /// <summary>A memo's size on the Vita (32-bit Mono; kit 14.4 mem: the hot part only -- a dropped memo's cold part is not counted).</summary>
+    internal const long MemoBytesNow = MemoBytes;
     /// <summary>A stamp that changes whenever this transform's state, any ancestor's state or any parent link on the way to the
     /// root changes: every value derived from the chain (rects, local and world matrices) is a function of exactly that.
     /// menu-speed (top hotspots): a stamp validated since the last transform write is returned as it is -- the chain validation would find
@@ -578,6 +686,60 @@ public class NTransform : NComponent
         return m.Wv;
     }
     static readonly bool HotCfgOn = Shepherd.Engine.Render.HotCfg.On;
+
+    // ---- kit 14.3 prep (Render/SceneRenderer.K143Prep.cs): the world pass's reads made without any write, on any thread, while nothing is written ----
+    /// <summary>The transform write counter (<see cref="_writes"/>): unchanged = no transform's own state or parent link changed since it was read.</summary>
+    internal static long WritesNow => _writes;
+    /// <summary>What <see cref="WorldStamp"/> would return, computed without writing anything; -1 when it would make or stamp a memo (a memo
+    /// missing on the chain, or a link whose version, parent or parent's stamp moved: the getter would hand out a new stamp).</summary>
+    long PeekStamp()
+    {
+        var m = _m; if (m == null) return -1;
+        if (m.WvEpoch == _writes && HotCfgOn) return m.Wv;   // (the getter's shortcut; with HotCfg.Check the caller does not peek)
+        var p = _parent; long pv = 0;
+        if (p != null) { pv = p.PeekStamp(); if (pv < 0) return -1; }
+        if (m.WvSelf != m.Ver || !ReferenceEquals(m.WvParent, p) || m.WvParentVer != pv) return -1;
+        return m.Wv;
+    }
+    /// <summary><see cref="LocalToWorld"/> as its memo holds it, read without writing: false when the getter would compute or stamp anything.</summary>
+    internal bool PeekLocalToWorld(out Matrix4x4 ltw)
+    {
+        long k = PeekStamp(); var m = _m;
+        if (k < 0 || m.LtwKey != k) { ltw = default; return false; }
+        ltw = m.Ltw; return true;
+    }
+    /// <summary><see cref="Position"/> (the HotCfg path) as its memo holds it, read without writing: false when the getter would compute or stamp anything.</summary>
+    internal bool PeekPosition(out Vector3 pos)
+    {
+        long k = HotCfgOn ? PeekStamp() : -1; var m = _m;
+        if (k < 0 || m.PosKey != k) { pos = default; return false; }
+        pos = m.Pos; return true;
+    }
+    /// <summary><see cref="ChainActive"/>'s answer from this transform's stamp alone (no write): 1 = active, 0 = inactive, -1 = it would compute.</summary>
+    internal int PeekChainActive(out int stamp)
+    {
+        int e = HierEpoch, st = _ahStamp; stamp = st;
+        if (!AhOn || AhCheck || st >> 1 != e) return -1;
+        return st & 1;
+    }
+    /// <summary>The activeInHierarchy stamp as it is now (kit 14.3 prep: a slot's re-check, with <see cref="HierEpoch"/>).</summary>
+    internal int AhStampNow => _ahStamp;
+
+#if !SHEPHERD_NO_K144CPREP
+    /// <summary>Kit 14.4 cprep (Native/K144Off.cs): where the native drawing prep reads a transform record and its memo (the fields
+    /// <see cref="PeekStamp"/>, <see cref="PeekLocalToWorld"/>, <see cref="PeekPosition"/>, <see cref="PeekChainActive"/> and <see cref="Compute"/>
+    /// read and write: the C code is those methods; a change to one of them is a change to vita/shepherd/k144_cprep.c).</summary>
+    internal static unsafe void K144Layout(int* L)
+    {
+        var t = (NTransform)RuntimeHelpers.GetUninitializedObject(typeof(NTransform)); var m = new Memo();
+        L[K144Off.CAh] = K144Off.Of(t, ref t._ahStamp); L[K144Off.TParent] = K144Off.Of(t, ref t._parent); L[K144Off.TMemo] = K144Off.Of(t, ref t._m); L[K144Off.TSortgroup] = K144Off.Of(t, ref t.SortGroup);
+        L[K144Off.MVer] = K144Off.Of(m, ref m.Ver); L[K144Off.MWvself] = K144Off.Of(m, ref m.WvSelf); L[K144Off.MWvparentver] = K144Off.Of(m, ref m.WvParentVer); L[K144Off.MWv] = K144Off.Of(m, ref m.Wv);
+        L[K144Off.MWvepoch] = K144Off.Of(m, ref m.WvEpoch); L[K144Off.MWvparent] = K144Off.Of(m, ref m.WvParent); L[K144Off.MLtwkey] = K144Off.Of(m, ref m.LtwKey); L[K144Off.MPoskey] = K144Off.Of(m, ref m.PosKey);
+        L[K144Off.MLtw] = K144Off.Of(m, ref m.Ltw); L[K144Off.MPos] = K144Off.Of(m, ref m.Pos);
+    }
+    /// <summary>Kit 14.4 cprep: the getters' own shortcut is on (the C code's first test of a memo).</summary>
+    internal static bool K144HotCfg => HotCfgOn;
+#endif
 
     /// <summary>fid1-fixup D6: <see cref="WorldStamp"/> for callers that cache something derived from the world matrix (Triggers2D's shapes).</summary>
     internal long ChainStamp => WorldStamp();
@@ -674,7 +836,7 @@ public class NTransform : NComponent
     {
         get
         {
-            var mm = M_(); long k = WorldStamp(); if (mm.W2lKey == k) return mm.W2l;
+            var mm = ColdOf(M_()); long k = WorldStamp(); if (mm.W2lKey == k) return mm.W2l;
             var r = M.Inverse(LocalToWorld); mm.W2l = r; mm.W2lKey = k; return r;
         }
     }
@@ -682,7 +844,7 @@ public class NTransform : NComponent
     {
         get
         {
-            var mm = M_(); long k = WorldStamp(); if (mm.RotKey == k) return mm.Rot;
+            var mm = ColdOf(M_()); long k = WorldStamp(); if (mm.RotKey == k) return mm.Rot;
             var q = LocalRotation; for (var p = Parent; p != null; p = p.Parent) q = M.QMul(p.LocalRotation, q);
             mm.Rot = q; mm.RotKey = k; return q;
         }
@@ -706,7 +868,7 @@ public class NTransform : NComponent
     {
         get
         {
-            var mm = M_(); long k = WorldStamp(); if (mm.LossyKey == k) return mm.Lossy;
+            var mm = ColdOf(M_()); long k = WorldStamp(); if (mm.LossyKey == k) return mm.Lossy;
             var s = LocalScale;
             for (var p = Parent; p != null; p = p.Parent)
             {   // Vector3.Scale(p.LocalScale, s) = (a.x * b.x, a.y * b.y, a.z * b.z)
@@ -722,7 +884,7 @@ public class NTransform : NComponent
     internal object LossyScaleBox()
     {
         var v = LossyScale; if (!HotCfgOn) return v;
-        var mm = _m; var bx = mm.Bx ??= new BoxSet();   // (LossyScale made the memo current: LossyKey is this value's key)
+        var mm = ColdOf(_m); var bx = mm.Bx ??= new BoxSet();   // (LossyScale made the memo current: LossyKey is this value's key)
         if (bx.LossyKey != mm.LossyKey || bx.Lossy == null) { bx.Lossy = v; bx.LossyKey = mm.LossyKey; }
         if (Shepherd.Engine.Render.HotCfg.Check) Shepherd.Engine.Render.HotCheck.V3(Shepherd.Engine.Render.HotCheck.Boxes, (Vector3)bx.Lossy, v);
         return bx.Lossy;
@@ -731,7 +893,7 @@ public class NTransform : NComponent
     /// engine's Bounds(position, Vector3.one)); f must be a pure function of the position.</summary>
     internal object PositionBox(Func<Vector3, object> f)
     {
-        var p = Position; var mm = _m; var bx = mm.Bx ??= new BoxSet();   // (Position made the memo current: PosKey is this value's key)
+        var p = Position; var mm = _m; var bx = ColdOf(mm).Bx ??= new BoxSet();   // (Position made the memo current: PosKey is this value's key)
         if (bx.BoundsKey != mm.PosKey || bx.Bounds == null) { bx.Bounds = f(p); bx.BoundsKey = mm.PosKey; }
         else if (Shepherd.Engine.Render.HotCfg.Check) Shepherd.Engine.Render.HotCheck.Same(Shepherd.Engine.Render.HotCheck.Boxes, bx.Bounds, f(p));
         return bx.Bounds;
@@ -770,9 +932,15 @@ public static unsafe class Bits
 public static class Objects
 {
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "m_CachedPtr")] static extern ref IntPtr CachedPtr(UObject o);
+#if !SHEPHERD_NO_K144CPREP
+    /// <summary>Kit 14.4 cprep (Native/K144Off.cs): where a managed UnityEngine.Object keeps m_CachedPtr.</summary>
+    internal static int K144CachedPtrOff(UObject u) => K144Off.Of(u, ref CachedPtr(u));
+#endif
 
     static readonly Dictionary<IntPtr, NObj> ByPtr = new();
-    public static readonly Dictionary<int, NObj> ById = new();
+    /// <summary>The live records by instance id. Kit 14.4 mem (row a): a compact table with the Dictionary's behaviour (<see cref="IdMap"/>;
+    /// SHEPHERD_K144_IDMAP=0 = the Dictionary&lt;int, NObj&gt; of kit 14.3, =check both).</summary>
+    public static readonly IdMap ById = new();
     /// <summary>kit6 mem, lever L4b (vita/notes/kit6-mem.md): the record of a native block is found from the block itself instead of the
     /// pointer dictionary ByPtr (the intro's 188,778 live records: 6.19 MiB of entries + buckets on 32-bit Mono). Bind writes the record's index
     /// in <see cref="_byIdx"/> into the block at +12 (Unity's managed code reads only the instance id at +8; the rest of the block is ours);
@@ -859,6 +1027,7 @@ public static class Objects
         int before = ById.Count; ById[n.InstanceId] = n;
         if (ById.Count != before + 1) SlotsExact = false;   // an existing key overwritten in place (ids are unique: not expected)
         n.Slot = _freeSlots.Count > 0 ? _freeSlots.Pop() : _slotCount++;   // Dictionary's entry for the new key (Registry)
+        if (IdMap.Mode >= 2 && SlotsExact && ById.IndexOf(n.InstanceId) != n.Slot) Log.Warn($"[k144] id table CHECK: the entry of id {n.InstanceId} is {ById.IndexOf(n.InstanceId)}, the slot mirror says {n.Slot}");   // kit 14.4 mem (check mode)
         Registry.Bound(n);
         if (n is NTransform t) t.NrcDirty();   // menu-speed (top hotspots): a new transform is a NotifyRectChanges candidate
         else if (n is NGameObject) GoNameAdd(n.Name);
@@ -904,8 +1073,10 @@ public static class Objects
         else if (Runtime.MenusCfg.TypeMemos && CtorAll.TryGetValue(t, out ctor)) { CtorTypes[k] = t; CtorInfos[k] = ctor; }   // kit #5 menus: every type's, kept
         else
         {
+            long fu = Runtime.K143FirstUse.Start();   // kit 14.3 ui: the lookup's time (measurement only)
             ctor = t.GetConstructor(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic, Type.EmptyTypes); CtorTypes[k] = t; CtorInfos[k] = ctor;
             if (Runtime.MenusCfg.TypeMemos) CtorAll[t] = ctor;
+            Runtime.K143FirstUse.Done(Runtime.K143FirstUse.Ctor, fu);
         }
         if (ctor == null) return;
         try { ctor.Invoke(o, null); } catch (Exception e) { Log.Exception(e, $"ctor {o.GetType().FullName}"); }
@@ -914,6 +1085,7 @@ public static class Objects
     public static void Kill(NObj n)
     {
         if (n.Destroyed) return;
+        Runtime.K15Dead.Kills++;   // kit 15 memdive: the early release's signal (Runtime/K15Dead.cs)
         if (n is NGameObject && n.Slot >= 0) GoNameRemove(n.Name);   // (counted at its Bind)
         if (n is NGameObject kg) Runtime.TagIndex.Killed(kg);   // kit #8 speed: out of the tag index
         n.Destroyed = true;
@@ -926,6 +1098,7 @@ public static class Objects
         if (ById.Remove(n.InstanceId)) _freeSlots.Push(n.Slot);
         Registry.Killed(n);
         if (n is NTransform kt) kt.RecycleMemo();   // kit #9 engine (SHEPHERD_K9_RECYCLE)
+        else if (Runtime.K15Dead.Refs && n is NBehaviour kb) { Anim.AnimatorRuntime.K15Killed(kb); if (n is NMono km) Runtime.K12PressX.K15Killed(km); }   // kit 15 memdive: the engine's caches forget the dead record now
         GiveBlock(n.Ptr);
         n.Ptr = IntPtr.Zero;
     }
@@ -958,7 +1131,7 @@ public static class Objects
     internal static long PurgeCaches(bool all, int frame)
     {
         long bytes = 0;
-        if (all) { while (!BlockSlab && _freeBlocks.Count > 0) { Marshal.FreeHGlobal(_freeBlocks.Pop()); bytes += 24; } bytes += NTransform.PurgeMemos() * 368L; }
+        if (all) { while (!BlockSlab && _freeBlocks.Count > 0) { Marshal.FreeHGlobal(_freeBlocks.Pop()); bytes += 24; } bytes += NTransform.PurgeMemos() * NTransform.MemoBytesNow; }
         lock (SnapPool)
         {
             if (all || frame - _bigRent > 300) while (SnapPool.Count > 0) bytes += 16 + 4L * SnapPool.Pop().Length;
@@ -1046,6 +1219,8 @@ public static class Objects
         readonly NObj[] _a; readonly int _n;
         internal Snap(NObj[] a, int n) { _a = a; _n = n; }
         public int Count => _n;
+        /// <summary>Kit 14.1 render: member i (0 &lt;= i &lt; Count), read without an enumerator.</summary>
+        internal NObj this[int i] => _a[i];
         public Enumerator GetEnumerator() => new(_a, _n);
         public struct Enumerator : IDisposable
         {

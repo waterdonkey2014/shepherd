@@ -49,6 +49,14 @@ public static partial class PhysWorld
 
     // ---------------- membership hooks (facades) ----------------
     public static long[] HookCalls = new long[8];
+    /// <summary>Kit 14.4 logic (the trigger step, BRIEF-14-4 track logic row a; vita/notes/kit14-4-logic.md): a stamp of everything
+    /// <see cref="AttachedRecord"/>'s answer for a collider depends on -- the collider's GameObject's transform (ConvertToRect:
+    /// <see cref="TransformReplaced"/>), every ancestor link (NTransform.Parent's setter: <see cref="ParentChanging"/>, called for every transform
+    /// with a 2D collider or body in its subtree; a destroyed subtree: <see cref="SubtreeGone"/>) and which ancestor GameObject holds a live
+    /// Rigidbody2D (<see cref="Added"/> at load / Instantiate / AddComponent, <see cref="Destroying"/> in Objects.Kill, where Destroyed is set).
+    /// Every one of those hooks moves it; PhysDispatch keeps each pair's two attached bodies while it stands still (SHEPHERD_K144_TRIGSTEP;
+    /// =check compares every kept answer with the walk). Nothing else reads it.</summary>
+    public static long AttachVer;
     public enum Hook { Activated, Deactivated, Enabled, Added, Destroying, Reparented, Layer, AnimatedField }
     static void Count(Hook h) { if (PhysConfig.CheckHooks) HookCalls[(int)h]++; }
     /// <summary>Lifecycle.BecameActive / BecameInactive, for a GameObject whose transform has PhysInterest (its colliders and body join or
@@ -64,7 +72,7 @@ public static partial class PhysWorld
     /// <summary>A physics record joined a GameObject (load, AddComponent, Instantiate): its PhysInterest bit is set here.</summary>
     public static void Added(NComponent c)
     {
-        Count(Hook.Added);
+        Count(Hook.Added); AttachVer++;
         if (Sim) Queue(c);
         if (Sim6 && c is NCollider3D k) Phys3D.Queue(k);   // physics Stage 6
         if (Sim4 && c is NCollider2D { Kind: PhysRecords.Kind2D.Composite } && TransformOf(c.Go) is { } tc) QueueSubtree(tc);   // Stage 4a: its used colliders give up their own shapes
@@ -80,11 +88,11 @@ public static partial class PhysWorld
     }
     /// <summary>Loader.CreateGameObject, after it put the transform first: the interest of a GameObject whose physics components joined it
     /// before its transform did.</summary>
-    public static void Assembled(NGameObject go) { if (TransformOf(go) is { } t) Recompute(t); }
+    public static void Assembled(NGameObject go) { AttachVer++; if (TransformOf(go) is { } t) Recompute(t); }
     /// <summary>Lifecycle.DestroyNow (before the record dies) and Objects.Kill of a physics record.</summary>
-    public static void Destroying(NObj n) { Count(Hook.Destroying); if (n is NComponent c) Detached(c); if (Sim) Queue(n); if (Sim4 && n is NCollider2D { Kind: PhysRecords.Kind2D.Composite } dc && TransformOf(dc.Go) is { } dt) QueueSubtree(dt); if (Sim2 && n is NCollider2D k && k.PS != null) PhysDispatch.Leaving(k); if (Sim6 && n is NCollider3D k3) Phys3D.Destroying(k3); }
+    public static void Destroying(NObj n) { Count(Hook.Destroying); AttachVer++; if (n is NComponent c) Detached(c); if (Sim) Queue(n); if (Sim4 && n is NCollider2D { Kind: PhysRecords.Kind2D.Composite } dc && TransformOf(dc.Go) is { } dt) QueueSubtree(dt); if (Sim2 && n is NCollider2D k && k.PS != null) PhysDispatch.Leaving(k); if (Sim6 && n is NCollider3D k3) Phys3D.Destroying(k3); }
     /// <summary>Transform.SetParent (the parent link itself is kept by NTransform.Parent's setter: <see cref="ParentChanging"/>).</summary>
-    public static void Reparented(NTransform t) { Count(Hook.Reparented); if (Sim) QueueSubtree(t); if (Sim6) Phys3D.Subtree(t); }
+    public static void Reparented(NTransform t) { Count(Hook.Reparented); AttachVer++; if (Sim) QueueSubtree(t); if (Sim6) Phys3D.Subtree(t); }
     /// <summary>GameObject.set_layer of an interested GameObject (LightingManagerVolume.Start sets layer 21 at run time).</summary>
     public static void LayerChanged(NGameObject go) { Count(Hook.Layer); if (Sim) QueueGo(go); if (Sim2) foreach (var c in go.Components) if (c is NCollider2D k && k.PS != null) PhysDispatch.Recreated(k); if (Sim6) Phys3D.QueueGo(go); }
     /// <summary>AnimatorRuntime writing a collider's or body's field (its bag key).</summary>
@@ -112,7 +120,7 @@ public static partial class PhysWorld
     /// ancestors and joins the new ones.</summary>
     public static void ParentChanging(NTransform t, NTransform oldParent, NTransform newParent)
     {
-        int d = t.PhysDesc; DescMoves++;
+        int d = t.PhysDesc; DescMoves++; AttachVer++;
         for (var p = oldParent; p != null; p = p.Parent) p.PhysDesc -= d;
         for (var p = newParent; p != null; p = p.Parent) p.PhysDesc += d;
     }
@@ -120,15 +128,15 @@ public static partial class PhysWorld
     /// the ancestors lose the subtree's count.</summary>
     public static void SubtreeGone(NTransform root)
     {
-        int d = root.PhysDesc; if (d == 0) return;
+        AttachVer++; int d = root.PhysDesc; if (d == 0) return;
         for (var p = root.Parent; p != null; p = p.Parent) p.PhysDesc -= d;
     }
     /// <summary>A physics component left its GameObject (destroyed, removed): the transform's bits are re-derived.</summary>
-    public static void Detached(NComponent c) { if (TransformOf(c.Go) is { } t && !t.Destroyed) Recompute(t); }
+    public static void Detached(NComponent c) { AttachVer++; if (TransformOf(c.Go) is { } t && !t.Destroyed) Recompute(t); }
     /// <summary>Lifecycle.ConvertToRect replaced old by rt (same GameObject, same parent, the children moved over through the setter).</summary>
     public static void TransformReplaced(NTransform old, NTransform rt)
     {
-        int bits = old.PhysInterest;
+        AttachVer++; int bits = old.PhysInterest;
         if (bits != 0) { old.PhysInterest = 0; AddDesc(old, -1); }
         int rest = old.PhysDesc; if (rest != 0) { for (var p = old; p != null; p = p.Parent) p.PhysDesc -= rest; }   // (0 once the children moved)
         if (bits != 0) { rt.PhysInterest = bits; AddDesc(rt, 1); }
@@ -199,7 +207,11 @@ public static partial class PhysWorld
     }
 
     /// <summary>The exit line(s) (Boot.Run): what stage 0 built and saw.</summary>
-    public static string Summary()
+#if SHEPHERD_EBOOT
+    public static string Summary() => string.Concat(SummaryPieces());
+#else
+    public static string Summary() => !Diag.SimStats.K15 ? SummaryOld() : string.Concat(SummaryPieces());
+    internal static string SummaryOld()   // (kit 14.4's text, as it was built: SHEPHERD_K15_REPORTS=0 and the check arm's reference)
     {
         if (!On) return "[phys] level none (kit #4): no typed physics records, no hooks, no loop slots";
         int interested = 0; long desc = 0;
@@ -217,10 +229,40 @@ public static partial class PhysWorld
              (PhysConfig.CheckLazy ? $"; check lazy: {NTransform.HcCheckFrames} frames, {NTransform.HcChecked} transforms compared, {NTransform.HcMismatches} mismatches" +
                                      (NTransform.HcCheckW ? $" (lazyw: {NTransform.HcCheckWrites} seeded writes)" : "") : "");
         if (Sim) s += "\n" + Summary1();
-        if (Sim2) s += "\n" + PhysDispatch.Summary() + "\n" + Summary2();
+        if (Sim2) s += "\n" + PhysDispatch.SummaryOld() + "\n" + Summary2();
         if (Sim3) s += "\n" + Summary3();
         if (Sim4) s += "\n" + Stage4Summary();   // physics Stage 4a
         if (Sim6) s += "\n" + Phys3D.Summary();
         return s;
+    }
+#endif
+    /// <summary>Kit 15 memdive (verify round): <see cref="Summary"/>'s text as small pieces (concatenated they are its string; the Mac's
+    /// SHEPHERD_K15_REPORTS=check compares) -- ~8,000 characters on the walk + fight, one large object at the end (VLX vj / vk-walk-fill8k). Boot's
+    /// PhysExit writes them with Log.InfoPieces: the same engine.log bytes.</summary>
+    internal static List<string> SummaryPieces()
+    {
+        var p = new List<string>(16);
+        if (!On) { p.Add("[phys] level none (kit #4): no typed physics records, no hooks, no loop slots"); return p; }
+        int interested = 0; long desc = 0;
+        foreach (var o in Registry.Transforms.Items()) if (o is NTransform t && !t.Destroyed) { if (t.PhysInterest != 0) interested++; if (t.Parent == null) desc += t.PhysDesc; }
+        var s = $"[phys] {(Sim ? "stage 1" : "stage 0")} (level {PhysConfig.Level}): typed records built {PhysRecords.Built} (filled from data {PhysRecords.Filled}, runtime adds {PhysRecords.RuntimeAdds}, " +
+                $"clones {PhysRecords.Copies}); transforms with PhysInterest {interested} (root PhysDesc sum {desc}; interest flips {InterestFlips}, subtree moves {DescMoves}); " +
+                $"loop slots A {SlotA} / B {SlotB} / C {SlotC}; dirty hook calls {DirtyCalls}";
+        if (PhysConfig.CheckHooks) s += $"; hooks: {string.Join(", ", Enum.GetNames(typeof(Hook)).Select((n, i) => n + " " + HookCalls[i]))}";
+        if (PhysConfig.CheckSync) s += $"; sync check: {SyncSteps} steps, {SyncChanged} interested-transform changes, {SyncMisses} MISSED by the dirty hook" +
+                                       (SyncMisses > 0 ? $" (by GameObject: {string.Join(", ", _missNames.OrderByDescending(k => k.Value).Take(8).Select(k => $"'{k.Key}' {k.Value}"))})" : "") +
+                                       $", {SyncDirtyOnly} dirty without a change";
+        if (PhysConfig.CheckTree) s += $"; tree check: {TreeFrames} frames, {TreeChecked} transform visits, PhysInterest mismatches {TreeBadInterest}, PhysDesc mismatches {TreeBadDesc}";
+        p.Add(s);
+        p.Add($"\n[hc] hasChanged (kit #9): {(NTransform.HcLazy ? "lazy" : "eager (SHEPHERD_LAZY_HASCHANGED=0: kit #8)")}; MarkChanged calls {NTransform.HcMarks}, walk visits {NTransform.HcVisits} (into physics interest only), " +
+             $"parent-change rebases {NTransform.HcRebases} ({NTransform.HcRebaseVisits} visits), hasChanged reads {NTransform.HcReads}, writes {NTransform.HcWrites}" +
+             (PhysConfig.CheckLazy ? $"; check lazy: {NTransform.HcCheckFrames} frames, {NTransform.HcChecked} transforms compared, {NTransform.HcMismatches} mismatches" +
+                                     (NTransform.HcCheckW ? $" (lazyw: {NTransform.HcCheckWrites} seeded writes)" : "") : ""));
+        if (Sim) { p.Add("\n"); p.Add(Summary1()); }
+        if (Sim2) { p.Add("\n"); PhysDispatch.SummaryPieces(p); p.Add("\n"); p.Add(Summary2()); }
+        if (Sim3) { p.Add("\n"); p.Add(Summary3()); }
+        if (Sim4) { p.Add("\n"); p.Add(Stage4Summary()); }   // physics Stage 4a
+        if (Sim6) { p.Add("\n"); p.Add(Phys3D.Summary()); }
+        return p;
     }
 }

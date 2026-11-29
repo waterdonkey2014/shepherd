@@ -41,6 +41,10 @@ public static class UnityRandom
     static int StartSeed() => int.TryParse(Environment.GetEnvironmentVariable("SHEPHERD_UNITY_RANDOM_SEED"), out var s) ? s : 1234;
     /// <summary>Random.seed's getter in Unity: the first state word (kit #9 fidelity, second review: the oracle's k9-seed-mpb probe).</summary>
     public static int Seed => (int)_s0;
+    /// <summary>Kit 15 tools (the P2 rig's device leg, Diag/StateHash.cs): the generator's four state words mixed into one 64-bit value -- what
+    /// every draw so far left (read only; the eboots count no calls).</summary>
+    internal static ulong StateMix() => Mix(Mix(Mix(Mix(0x9E3779B97F4A7C15UL, _s0), _s1), _s2), _s3);
+    static ulong Mix(ulong h, ulong v) { h ^= v + 0x9E3779B97F4A7C15UL + (h << 6) + (h >> 2); h *= 0xBF58476D1CE4E5B9UL; return h ^ (h >> 31); }
     public static void InitState(int seed) { _s0 = (uint)seed; _s1 = _s0 * 1812433253u + 1u; _s2 = _s1 * 1812433253u + 1u; _s3 = _s2 * 1812433253u + 1u; }
     public static uint Next()
     {

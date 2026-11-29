@@ -38,6 +38,9 @@ public static class PackAssets
         Runtime.K10Io.ConfigurePack();   // kit #10 io: the chunked pack, decode-ahead, lanes, write discipline (SHEPHERD_K10_IO=0 = kit #9)
         Reader = Runtime.K10Io.OpenPack(Dir);
         db.Pack = Reader;
+#if !SHEPHERD_NO_K144AHEAD
+        Runtime.K144Ahead.PackOpen();   // kit 14.4 ahead: the route's trees read and decoded ahead from here on (data only)
+#endif
         db.PackFallback = !Strict && Directory.Exists(db.BundleDir);
         db.PackMiss = Miss; Reader.Miss = Miss;
         TextureDecoder.ReducedImageDecoded = s =>
@@ -67,6 +70,11 @@ public static class PackAssets
         public Stream OpenStreamAt(int offset) { LazyStreams++; return new RangeStream(_f, _o, _skip + offset, Length - offset, 8 << 10); }
         public static int LazyStreams;
         public static int Streams; public static long StreamBytes;
+        /// <summary>kit 14.1 spine (Runtime/SpineReadOnce.cs): bytes [offset, offset + dst.Length) of this record into dst (the read-once comparison;
+        /// not counted in Reads / Streams). Returns how many were read.</summary>
+        public int ReadInto(int offset, Span<byte> dst) => _f.Pack.ReadRawInto(_f, _o, _skip + offset, dst);
+        /// <summary>kit 14.1 spine: the same pack record and range as <paramref name="b"/> (the same bytes by construction).</summary>
+        public bool SameRecord(PackBytes b) => b != null && ReferenceEquals(_f, b._f) && _o.PathId == b._o.PathId && _skip == b._skip && _take == b._take;
     }
 
     /// <summary>kit6 mem (L1b): a forward reader over [skip, skip+length) of a pack object's raw bytes with MemoryStream's results for every call a
@@ -137,11 +145,16 @@ public static class PackAssets
         IntPtr h = IntPtr.Zero;
         if (!sdf && g is ICompressedUpload { Dxt: true } cu && DxtBlocks.BlockBytes(img.Format) > 0)
         {
-            if (Runtime.K6Engine.TexNative && g is ICompressedUploadPtr cp && UploadDxtNative(img, cp, t.FilterMode != 0) is var hd && hd != IntPtr.Zero)
-            { GpuUploads++; GpuUploadBytes += img.Length; key = $"pack DXT{(img.Format == DxtBlocks.UnityDXT1 ? 1 : 5)} {(img.Width == t.Width ? "full" : "reduced")} (from {(Shepherd.Assets.TextureFormat)t.Format})"; Count(key, t); return hd; }
-            var blocks = img.Read();
-            h = cu.CreateCompressedTexture(img.Width, img.Height, img.Format, blocks, t.FilterMode != 0, () => Rgba(img));
-            if (h != IntPtr.Zero) { GpuUploads++; GpuUploadBytes += blocks.Length; key = $"pack DXT{(img.Format == DxtBlocks.UnityDXT1 ? 1 : 5)} {(img.Width == t.Width ? "full" : "reduced")} (from {(Shepherd.Assets.TextureFormat)t.Format})"; Count(key, t); return h; }
+            if (Runtime.K6Engine.TexNative && g is ICompressedUploadPtr cp && UploadDxtNative(img, cp, t.FilterMode != 0, t.Name, out int nb) is var hd && hd != IntPtr.Zero)
+            { GpuUploads++; GpuUploadBytes += nb; key = $"pack DXT{(img.Format == DxtBlocks.UnityDXT1 ? 1 : nb < img.Length ? "1 (an opaque DXT5, kit 14.1)" : "5")} {(img.Width == t.Width ? "full" : "reduced")} (from {(Shepherd.Assets.TextureFormat)t.Format})"; Count(key, t); return hd; }
+            var blocks = img.Read(); int fmt = img.Format;
+            if (fmt == DxtBlocks.UnityDXT5 && Render.K141TexMem.Dxt1 && Dxt1InPlace(blocks, img, t.Name)) { fmt = DxtBlocks.UnityDXT1; Array.Resize(ref blocks, blocks.Length / 2); }   // kit 14.1 texmem row B
+#if !SHEPHERD_EBOOT
+            Render.K143Xfer.Pending = t.Name;   // kit 14.3 pics (as in UploadDxtNative)
+#endif
+            h = cu.CreateCompressedTexture(img.Width, img.Height, fmt, blocks, t.FilterMode != 0, () => Rgba(img));
+            Render.K143Xfer.After(t.Name, img.Width, img.Height, fmt, blocks.Length, h);
+            if (h != IntPtr.Zero) { GpuUploads++; GpuUploadBytes += blocks.Length; key = $"pack DXT{(img.Format == DxtBlocks.UnityDXT1 ? 1 : fmt != img.Format ? "1 (an opaque DXT5, kit 14.1)" : "5")} {(img.Width == t.Width ? "full" : "reduced")} (from {(Shepherd.Assets.TextureFormat)t.Format})"; Count(key, t); return h; }
         }
         if (sdf && Runtime.K6Engine.TexNative && g is IAlphaUploadPtr ap && DxtBlocks.BlockBytes(img.Format) > 0 && Runtime.VitaMemory.Alpha8
             && UploadAlpha8Native(t, img, ap) is var hn && hn != IntPtr.Zero) { GpuAlphaUploads++; GpuUploadBytes += (long)img.Width * img.Height; Count($"pack SDF alpha8 decoded from {(Shepherd.Assets.TextureFormat)img.Format}", t); return hn; }
@@ -202,16 +215,57 @@ public static class PackAssets
     /// <summary>Kit #6 (c): a pack DXT image read into native memory (malloc: newlib on the Vita) and uploaded from there (the same GL call
     /// and bytes as the array path), freed before this returns. Kit #5 read it into a managed array: a 2048 x 2048 DXT5 is a 4-MiB large
     /// object, and the Main Menu's first draw uploads ~11 MiB of them in one frame. Zero = not done (the caller takes the array path).</summary>
-    static IntPtr UploadDxtNative(PackImage img, ICompressedUploadPtr cp, bool linear)
+    static IntPtr UploadDxtNative(PackImage img, ICompressedUploadPtr cp, bool linear, string name, out int uploaded)
     {
         IntPtr b = IntPtr.Zero;
         try
         {
             b = Marshal.AllocHGlobal(img.Length);
             unsafe { img.ReadRange(0, new Span<byte>((void*)b, img.Length)); }
-            return cp.CreateCompressedTexture(img.Width, img.Height, img.Format, b, img.Length, linear);
+            int fmt = img.Format, len = img.Length;
+            // kit 14.1 texmem row B (Render/K141TexMem.cs): an opaque DXT5 goes up as DXT1, converted in this buffer (SHEPHERD_K141_DXT1=0: as before)
+            unsafe
+            {
+                if (fmt == DxtBlocks.UnityDXT5 && Render.K141TexMem.Dxt1)
+                {
+#if !SHEPHERD_EBOOT
+                    byte[] orig = Render.K141TexMem.Dxt1Check ? new Span<byte>((void*)b, len).ToArray() : null;
+#endif
+                    if (Render.K141TexMem.OpaqueDxt5ToDxt1((byte*)b, len))
+                    {
+                        fmt = DxtBlocks.UnityDXT1; len /= 2;
+#if !SHEPHERD_EBOOT
+                        if (orig != null) Render.K141TexMem.Check(name, orig, new ReadOnlySpan<byte>((void*)b, len), img.Width, img.Height);
+#endif
+                    }
+#if !SHEPHERD_EBOOT
+                    else if (orig != null) Render.K141TexMem.AlphaStats(name, orig, img.Width, img.Height);
+#endif
+                }
+            }
+            uploaded = len;
+#if !SHEPHERD_EBOOT
+            Render.K143Xfer.Pending = name;   // kit 14.3 pics: the asset the create is for (the Mac model's lines; not in the eboot)
+#endif
+            var hnd = cp.CreateCompressedTexture(img.Width, img.Height, fmt, b, len, linear);
+            if (Render.K142Pics.Verify) Render.K142Pics.SourceRead(b, len, img.Width, img.Height, fmt, hnd);   // kit 14.2 pics (test arm): the blocks' hash, paired with the texture the create made (off: one bool test)
+            Render.K143Xfer.After(name, img.Width, img.Height, fmt, len, hnd);   // kit 14.3 pics: the Vita host moved / saw refused this upload's GPU copy -> its name in engine.log (three counter reads)
+            return hnd;
         }
         finally { if (b != IntPtr.Zero) Marshal.FreeHGlobal(b); }
+    }
+
+    /// <summary>Kit 14.1 texmem row B on the array path (no native upload): <see cref="Render.K141TexMem.OpaqueDxt5ToDxt1"/> in the array.</summary>
+    static unsafe bool Dxt1InPlace(byte[] blocks, PackImage img, string name)
+    {
+#if !SHEPHERD_EBOOT
+        byte[] orig = Render.K141TexMem.Dxt1Check ? (byte[])blocks.Clone() : null;
+#endif
+        bool ok; fixed (byte* p = blocks) ok = Render.K141TexMem.OpaqueDxt5ToDxt1(p, blocks.Length);
+#if !SHEPHERD_EBOOT
+        if (ok && orig != null) Render.K141TexMem.Check(name, orig, blocks.AsSpan(0, blocks.Length / 2), img.Width, img.Height);
+#endif
+        return ok;
     }
 
     static void Count(string key, NTexture t)
@@ -231,6 +285,12 @@ public static class PackAssets
         if (!On) return;
         Runtime.K10Io.End();   // kit #10 io: pending cache writes, the read log, the lines
         Log.Info($"[pack] {Reader.Stats()}");
+#if !SHEPHERD_NO_K144AHEAD
+        Runtime.K144Ahead.End();   // kit 14.4 ahead: its line; a recorded route written (tool runs)
+#endif
+        Render.K141TexMem.Report();   // kit 14.1 texmem: rows A / B at the end
+        Render.K142Pics.Report();     // kit 14.2 pics (test arm): the DXT uploads' memory checks at the end
+        Render.K143Xfer.Report();     // kit 14.3 pics: the uploads the host moved / saw refused; the Mac model's totals
         Log.Info($"[pack] texture uploads from the pack: {GpuUploads} DXT + {GpuRgbaUploads} RGBA8 + {GpuAlphaUploads} SDF alpha8, {GpuUploadBytes / 1048576.0:F1} MiB; SDF draws of transcoded textures: {SdfOfTranscoded}; MISSING lines: {Misses}; TextAsset reads from the pack: {PackBytes.Reads} ({PackBytes.ReadBytes / 1048576.0:F1} MiB)");
     }
 }

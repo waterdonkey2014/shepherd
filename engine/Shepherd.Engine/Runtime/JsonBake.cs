@@ -50,6 +50,15 @@ public static class JsonBake
     static string TokenPath => Path.Combine(Dir, "catalog.token.json");
 
     static Bake _armed, _loaded;
+    /// <summary>Kit 14.4 boot (row b, K14Catalog.K144.cs): the catalog object filled this start from catalog.json bytes read and hashed whole against the
+    /// bake's content hash (its size and hash); weak -- the stamp only asks whether the object it is handed is this one.</summary>
+    static WeakReference<object> _served; static long _servedBytes; static ulong _servedHash;
+    public static bool ServedFrom(object catalog, out long bytes, out ulong hash)
+    {
+        bytes = _servedBytes; hash = _servedHash;
+        return catalog != null && _served != null && _served.TryGetTarget(out var o) && ReferenceEquals(o, catalog);
+    }
+    static CatalogAhead _ahead;   // kit 14.2 (d): the worker reading catalog.json since Arm (taken by FromToken; dropped at the first frame)
     static string _armedToken;
     static int _warn0;
     static bool _redirectGone;
@@ -125,6 +134,7 @@ public static class JsonBake
             int was = Redirect(null, null);
             Log.Warn($"[jsonbake] the catalog redirect was armed but the game did not read catalog.json before the first frame (disarmed{(was == 1 ? "" : "; it had been taken")})");
         }
+        if (_ahead != null) { _ahead.Dispose(); _ahead = null; }
         _loaded = null;
     }
 
@@ -153,9 +163,12 @@ public static class JsonBake
             string token = TokenHead + "\"catalog.json\",\"bytes\":" + b.DocBytes.ToString(CultureInfo.InvariantCulture) + ",\"hash\":\"" + b.DocHash.ToString("x16", CultureInfo.InvariantCulture) + "\"}";
             bool have = false; try { have = File.Exists(TokenPath) && File.ReadAllText(TokenPath) == token; } catch { }
             if (!have && WriteAtomic(TokenPath, Encoding.ASCII.GetBytes(token)) is { } err) { Log.Warn($"[jsonbake] the token file could not be written ({err}): parsed as before"); return; }
+            // kit 14.2 boot (d): the catalog's card read + hash start NOW on a worker (CatalogAhead) -- the file is opened here, BEFORE the
+            // one-shot redirect is armed, so the redirect still meets the game's own open (SHEPHERD_K142_CATALOG=0 = read in FromToken, kit 14.1)
+            var ahead = CatalogAhead.On ? CatalogAhead.Begin(CatalogPath) : null;
             int r = Redirect(CatalogPath, TokenPath);
-            if (r != 1) { if (r == -2) { _redirectGone = true; Log.Info("[jsonbake] this System.Native has no read redirect: the bake fills from the document the game reads (no parse)"); } else Log.Warn("[jsonbake] the shim refused the redirect (" + r.ToString() + "): parsed as before"); return; }
-            _armed = b; _armedToken = token;
+            if (r != 1) { ahead?.Dispose(); if (r == -2) { _redirectGone = true; Log.Info("[jsonbake] this System.Native has no read redirect: the bake fills from the document the game reads (no parse)"); } else Log.Warn("[jsonbake] the shim refused the redirect (" + r.ToString() + "): parsed as before"); return; }
+            _armed = b; _armedToken = token; _ahead = ahead;
         }
         catch (Exception e) { Log.Warn($"[jsonbake] arming failed ({e.GetBaseException().Message}): parsed as before"); }
     }
@@ -163,6 +176,7 @@ public static class JsonBake
     static bool FromToken(ref string json, ref object target, Type type)
     {
         var b = _armed; string token = _armedToken; _armed = null; _armedToken = null;
+        var ahead = _ahead; _ahead = null;
         int hits = RedirectHits();
         string why = null; double readMs = 0;
         var sw = Stopwatch.StartNew();
@@ -172,7 +186,7 @@ public static class JsonBake
         {
             try
             {
-                var vals = b.ReadValues(CatalogPath, out why);
+                var vals = b.ReadValues(CatalogPath, ahead, out why); ahead = null;   // (ReadValues owns it now: disposed there)
                 readMs = sw.Elapsed.TotalMilliseconds;
                 if (vals != null)
                 {
@@ -188,7 +202,8 @@ public static class JsonBake
                     else
                     {
                         target = t; _loaded = null;
-                        _summary = "[jsonbake] the catalog came from the bake: catalog.json read + hashed in " + readMs.ToString("F0") + " ms (" + b.Split + "; " + b.DocBytes.ToString() + " bytes, " + vals.Count(v => v != null).ToString() + " strings cut from it), filled in " + (sw.Elapsed.TotalMilliseconds - readMs).ToString("F0") + " ms; no " + b.DocBytes.ToString() + "-char document string, no System.Text.Json parse, the game's read took the token (" + hits.ToString() + " redirected open); SHEPHERD_JSONBAKE=0 parses it as in kit #4";
+                        _served = new WeakReference<object>(t); _servedBytes = b.DocBytes; _servedHash = b.DocHash;   // (kit 14.4 boot: every byte read + hashed in ReadValues)
+                        _summary = "[jsonbake] the catalog came from the bake: catalog.json read + hashed in " + readMs.ToString("F0") + " ms (" + b.Split + b.AheadNote + "; " + b.DocBytes.ToString() + " bytes, " + vals.Count(v => v != null).ToString() + " strings cut from it), filled in " + (sw.Elapsed.TotalMilliseconds - readMs).ToString("F0") + " ms; no " + b.DocBytes.ToString() + "-char document string, no System.Text.Json parse, the game's read took the token (" + hits.ToString() + " redirected open); SHEPHERD_JSONBAKE=0 parses it as in kit #4";
                         Log.Info(_summary);
                         Dump(t, "bake");
                         return true;
@@ -197,6 +212,7 @@ public static class JsonBake
             }
             catch (Exception e) { why = $"{e.GetBaseException().GetType().Name}: {e.GetBaseException().Message}"; }
         }
+        ahead?.Dispose();
         Log.Warn($"[jsonbake] the bake was not used ({why}): catalog.json is read and parsed as before");
         TryDelete(BakePath);
         _loaded = null;
@@ -221,6 +237,7 @@ public static class JsonBake
             Fill(t, t.GetType(), b.Root, 0, new StringSource(json));
             if (Log.Warnings != w0) { Log.Warn("[jsonbake] the fill from the document's spans logged warnings: parsed as before"); return false; }
             target = t; _loaded = null;
+            _served = new WeakReference<object>(t); _servedBytes = b.DocBytes; _servedHash = b.DocHash;   // (kit 14.4 boot: the document hashed whole above)
             _summary = "[jsonbake] the catalog was filled from the bake using the " + json.Length.ToString() + "-char document the game read (no redirect in this System.Native, or SHEPHERD_JSONBAKE=noredirect): no System.Text.Json parse; hashed + filled in " + sw.ElapsedMilliseconds.ToString() + " ms";
             Log.Info(_summary);
             Dump(t, "bake from the document");
@@ -621,18 +638,21 @@ public static class JsonBake
         /// as it passes (strings without escapes: their content; numbers / true / false / null: their text). null + why when the file is not
         /// the one the bake was made from (length, content hash, plain ASCII) or cannot be read.</summary>
         /// <summary>The last <see cref="ReadValues"/>' split: card reads, hashing, the rest (cutting the strings), in ms.</summary>
-        public string Split = "";
-        public string[] ReadValues(string path, out string why)
+        public string Split = "", AheadNote = "";
+        /// <summary>Kit 14.2 (d): <paramref name="ahead"/> = the worker reading + hashing the file since Arm (null = the card read here, as kit 14.1).
+        /// Disposed here either way.</summary>
+        public string[] ReadValues(string path, CatalogAhead ahead, out string why)
         {
             why = null;
             var vals = new string[Nodes.Count];
             long t0 = Stopwatch.GetTimestamp();
-            using var r = new Cutter(path);
+            using var r = new Cutter(path, ahead);
             try { return ReadValues(r, vals, out why); }
             finally
             {
                 double f = 1000.0 / Stopwatch.Frequency, all = (Stopwatch.GetTimestamp() - t0) * f;
-                Split = "reads " + (r.ReadTicks * f).ToString("F0") + " ms, hash " + (r.HashTicks * f).ToString("F0") + " ms, cutting the strings " + (all - (r.ReadTicks + r.HashTicks) * f).ToString("F0") + " ms";
+                Split = (ahead != null ? "this thread waited for the worker " : "reads ") + (r.ReadTicks * f).ToString("F0") + " ms, hash " + (r.HashTicks * f).ToString("F0") + " ms, cutting the strings " + (all - (r.ReadTicks + r.HashTicks) * f).ToString("F0") + " ms";
+                AheadNote = ahead != null ? "; " + ahead.Note() : "";
             }
         }
         string[] ReadValues(Cutter r, string[] vals, out string why)
@@ -663,17 +683,30 @@ public static class JsonBake
     /// cut from the bytes (a value across reads is copied into its string piece by piece).</summary>
     sealed unsafe class Cutter : IDisposable
     {
-        const int Chunk = 256 << 10;   // a multiple of 4: only the file's last read can leave a tail of 1-3 bytes
+        public const int Chunk = 256 << 10;   // a multiple of 4: only the file's last read can leave a tail of 1-3 bytes
         readonly FileStream _fs; readonly byte[] _buf = new byte[Chunk];
+        readonly CatalogAhead _ahead;   // kit 14.2 (d): the worker's chunks (read + hashed there), or null = the card read here
         public long Start; public int Len; public bool Eof; public Fnv64 Hash = Fnv64.Start; public uint High;
-        public Cutter(string path) => _fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.None);
-        public void Dispose() => _fs.Dispose();
+        public ReadOnlySpan<byte> BufSpan => _buf.AsSpan(0, Len);   // (the self-test)
+        public Cutter(string path, CatalogAhead ahead = null)
+        {
+            if (ahead != null) _ahead = ahead;
+            else _fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.None);
+        }
+        public void Dispose() { _fs?.Dispose(); _ahead?.Dispose(); }
         /// <summary>Stopwatch ticks spent reading (the card) and hashing, for the log line.</summary>
         public long ReadTicks, HashTicks;
         public bool Next()
         {
             Start += Len; Len = 0;
             long t0 = Stopwatch.GetTimestamp();
+            if (_ahead != null)
+            {   // the same chunk boundaries, bytes and hash as the read below: the worker ran that loop (the wait counts as reading)
+                Len = _ahead.Take(_buf, out Eof);
+                if (Eof) { Hash = _ahead.Hash; High = _ahead.High; }
+                ReadTicks += Stopwatch.GetTimestamp() - t0;
+                return Len > 0;
+            }
             while (Len < Chunk) { int r = _fs.Read(_buf, Len, Chunk - Len); if (r <= 0) { Eof = true; break; } Len += r; }
             long t1 = Stopwatch.GetTimestamp();
             var s = _buf.AsSpan(0, Len); int n4 = Len & ~3;
@@ -727,6 +760,162 @@ public static class JsonBake
         ascii = or < 0x80;
         return f.Value;
     }
+
+    /// <summary>Kit 14.2, track boot, row (d) (vita/notes/kit14-2-boot.md): THE CATALOG'S CARD READ OFF THE BOOT'S CRITICAL PATH. Kit #5's
+    /// token path reads catalog.json (9.9 MB) on the boot's own thread when the game asks for its catalog, in 256 KiB reads, hashing every byte,
+    /// cutting the value strings as they pass: DEVICE kit 14.1 1,387-1,628 ms (reads 949-993, hash 109-247, cutting 312-430). Here a worker
+    /// thread (the latency-tolerant core: CPU3 with the core unlock, else USER_2) opens the file when the game's Addressables settings arrive
+    /// (Arm, before the one-shot redirect is armed, so the redirect still meets the game's own open), reads it with the SAME loop into a ring of
+    /// 256 KiB slots (SHEPHERD_K142_CATALOG_AHEAD_KIB, default 2048 = 8 slots; it waits when the ring is full) and hashes each chunk there, in
+    /// order -- the same chunk boundaries, the same word stream, so the same 64-bit hash and ASCII check. The boot's thread then takes the chunks
+    /// (copied into the Cutter's own buffer: its cutting is unchanged) and only cuts. Exact: the same bytes and the same checks decide the same
+    /// way; a read error on the worker is an IOException where the old read would have thrown one (the parse fallback, as before).
+    /// Memory: the ring (2 MiB of GC heap) from the settings' arrival to the catalog's fill, then garbage. <c>SHEPHERD_K142_CATALOG=0</c> (or
+    /// <c>SHEPHERD_K142_BOOT=0</c>) = kit 14.1: the read in FromToken.</summary>
+    internal sealed class CatalogAhead : IDisposable
+    {
+        public static readonly bool On = Environment.GetEnvironmentVariable("SHEPHERD_K142_CATALOG") != "0" && Environment.GetEnvironmentVariable("SHEPHERD_K142_BOOT") != "0";
+        static readonly int Slots = Math.Clamp((int.TryParse(Environment.GetEnvironmentVariable("SHEPHERD_K142_CATALOG_AHEAD_KIB"), out var kib) ? kib : 2048) / 256, 2, 64);
+        readonly FileStream _fs;
+        byte[][] _buf; readonly int[] _len; readonly bool[] _eof;
+        int _fill, _take, _ready, _readyAtFirstTake = -1;
+        bool _stop, _done; Exception _err;
+        readonly object _lk = new();
+        readonly Thread _t;
+        public Fnv64 Hash = Fnv64.Start; public uint High;
+        readonly long _t0; long _readTicks, _hashTicks, _doneTicks, _firstTake; int _chunks; long _bytes;
+
+        public static CatalogAhead Begin(string path)
+        {
+            try { return new CatalogAhead(path); }
+            catch (Exception e) { Log.Warn("[jsonbake] kit 14.2: the catalog's early read did not start (" + e.GetBaseException().Message + "): read on this thread as before"); return null; }
+        }
+        CatalogAhead(string path)
+        {
+            _fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.None);
+            _buf = new byte[Slots][]; _len = new int[Slots]; _eof = new bool[Slots];
+            for (int i = 0; i < Slots; i++) _buf[i] = new byte[Cutter.Chunk];
+            _t0 = Stopwatch.GetTimestamp();
+            _t = new Thread(Run, ThreadStacks.Helper) { IsBackground = true, Name = "shepherd-catalog" };   // (kit 14.3 mem: 128 KiB = kit 14.2's; the test set SHEPHERD_STACKS=k143 = 64)
+            try { _t.Start(); } catch { _fs.Dispose(); throw; }
+        }
+        void Run()
+        {
+            try { Diag.VitaHost.PinWorker("shepherd-catalog"); } catch { }
+            try
+            {
+                for (;;)
+                {
+                    int slot; byte[] b;
+                    lock (_lk) { while (!_stop && _ready == _buf.Length) Monitor.Wait(_lk); if (_stop) return; slot = _fill; b = _buf[slot]; }
+                    int len = 0; bool eof = false;
+                    long a = Stopwatch.GetTimestamp();
+                    while (len < b.Length) { int r = _fs.Read(b, len, b.Length - len); if (r <= 0) { eof = true; break; } len += r; }   // (Cutter.Next's loop)
+                    long m = Stopwatch.GetTimestamp();
+                    var sp = b.AsSpan(0, len); int n4 = len & ~3;
+                    Hash.Words(MemoryMarshal.Cast<byte, uint>(sp[..n4]), ref High);
+                    for (int i = n4; i < len; i++) { High |= sp[i]; Hash.Word(sp[i]); }
+                    long e = Stopwatch.GetTimestamp();
+                    lock (_lk)
+                    {
+                        _readTicks += m - a; _hashTicks += e - m; _chunks++; _bytes += len;
+                        _len[slot] = len; _eof[slot] = eof; _fill = (slot + 1) % _buf.Length; _ready++;
+                        if (eof) { _done = true; _doneTicks = e; }
+                        Monitor.PulseAll(_lk);
+                    }
+                    if (eof) return;
+                }
+            }
+            catch (Exception ex) { lock (_lk) { _err = ex; Monitor.PulseAll(_lk); } }
+        }
+        /// <summary>The next chunk into <paramref name="dst"/> (waits for the worker): its length, and whether it is the file's last.</summary>
+        public int Take(byte[] dst, out bool eof)
+        {
+            int slot;
+            lock (_lk)
+            {
+                if (_readyAtFirstTake < 0) { _readyAtFirstTake = _ready; _firstTake = Stopwatch.GetTimestamp(); }
+                while (_ready == 0 && _err == null && !_stop) Monitor.Wait(_lk);
+                if (_ready == 0) throw new IOException("the catalog's early read failed: " + (_err?.GetBaseException().Message ?? "stopped"), _err);
+                slot = _take;
+            }
+            int len = _len[slot]; eof = _eof[slot];
+            Buffer.BlockCopy(_buf[slot], 0, dst, 0, len);
+            lock (_lk) { _take = (slot + 1) % _buf.Length; _ready--; Monitor.PulseAll(_lk); }
+            return len;
+        }
+        public string Note()
+        {
+            double f = 1000.0 / Stopwatch.Frequency;
+            lock (_lk)
+                return "kit 14.2: read + hashed on the worker since the settings arrived (SHEPHERD_K142_CATALOG=0 = here): " + _chunks.ToString() + " chunk(s), "
+                    + (_bytes / 1048576.0).ToString("F1") + " MiB, the card " + (_readTicks * f).ToString("F0") + " ms + hashing " + (_hashTicks * f).ToString("F0") + " ms there, "
+                    + (_readyAtFirstTake < 0 ? 0 : _readyAtFirstTake).ToString() + " of " + _buf.Length.ToString() + " slots ready when the catalog was asked for ("
+                    + ((_firstTake - _t0) * f).ToString("F0") + " ms after the start), done " + (_done ? ((_doneTicks - _t0) * f).ToString("F0") + " ms after the start" : "never");
+        }
+        public void Dispose()
+        {
+            lock (_lk) { _stop = true; Monitor.PulseAll(_lk); }
+            try { if (!_t.Join(3000)) Log.Warn("[jsonbake] kit 14.2: the catalog worker did not stop within 3 s"); } catch { }
+            try { _fs.Dispose(); } catch { }
+            _buf = new byte[1][];   // (the ring is garbage now)
+        }
+    }
+
+#if !SHEPHERD_EBOOT
+    /// <summary>Kit 14.2 (d), the Mac self-test (run by `boot gxpcachetest`, GxpCache.K142.cs): the worker's chunks = the in-place read's, chunk
+    /// for chunk (start, length, end flag, bytes), the same final hash and ASCII word, the same strings cut across chunk edges, for files of
+    /// 0 / 3 / one chunk exactly / two chunks + 3 / ~2.6 MiB / ~10 MB, rings of 2 and 8 slots, a slow and a fast reader; a negative control
+    /// (one byte of the file changed) must give another hash.</summary>
+    internal static void SelfTestAhead(Action<bool, string> check, string dir)
+    {
+        Directory.CreateDirectory(dir);
+        var rnd = new System.Random(14);
+        int[] sizes = { 0, 3, Cutter.Chunk, 2 * Cutter.Chunk + 3, 2 * 1024 * 1024 + 654321, 9936183 };
+        foreach (int size in sizes)
+        {
+            var data = new byte[size]; rnd.NextBytes(data); for (int i = 0; i < size; i++) data[i] &= 0x7F;   // (ASCII, as the catalog)
+            string path = Path.Combine(dir, "ahead-" + size.ToString() + ".bin"); File.WriteAllBytes(path, data);
+            foreach (bool slow in new[] { false, true })
+            {
+                string what = size.ToString() + " B, " + (slow ? "a slow reader (the ring fills)" : "a fast reader");
+                using var a = new Cutter(path);
+                var ah = CatalogAhead.Begin(path);
+                if (slow) Thread.Sleep(300);
+                using var b = new Cutter(path, ah);
+                bool same = true; int chunks = 0;
+                for (;;)
+                {
+                    bool na = a.Next(), nb = b.Next(); chunks++;
+                    if (na != nb || a.Start != b.Start || a.Len != b.Len || a.Eof != b.Eof || !a.BufSpan.SequenceEqual(b.BufSpan)) { same = false; break; }
+                    if (slow) Thread.Sleep(5);
+                    if (a.Eof) break;
+                }
+                check(same && a.Hash.Value == b.Hash.Value && a.High == b.High, "catalog worker: " + what + ": " + chunks.ToString() + " chunk(s), the same bytes, hash " + b.Hash.Value.ToString("x16") + (a.Hash.Value == b.Hash.Value ? " =" : " DIFFERS"));
+            }
+            if (size > 3 * Cutter.Chunk)
+            {   // cut strings across the chunk edges (Cut's own Next calls), both ways
+                using var a = new Cutter(path); using var b = new Cutter(path, CatalogAhead.Begin(path));
+                a.Next(); b.Next(); bool same = true; long off = 10; int cuts = 0;
+                while (off + 5000 < size && same) { int n = 1 + rnd.Next(4000); string x = a.Cut(off, n), y = b.Cut(off, n); same = x == y && x != null; off += n + rnd.Next(Cutter.Chunk / 2); cuts++; }
+                check(same, "catalog worker: " + size.ToString() + " B: " + cuts.ToString() + " strings cut across chunk edges, the same text");
+            }
+        }
+        // negative control: one byte changed -> another hash
+        {
+            var data = new byte[2 * Cutter.Chunk + 77]; rnd.NextBytes(data);
+            string p1 = Path.Combine(dir, "neg1.bin"), p2 = Path.Combine(dir, "neg2.bin"); File.WriteAllBytes(p1, data); data[Cutter.Chunk + 5] ^= 1; File.WriteAllBytes(p2, data);
+            using var a = new Cutter(p1); using var b = new Cutter(p2, CatalogAhead.Begin(p2));
+            while (!a.Eof) a.Next(); while (!b.Eof) b.Next();
+            check(a.Hash.Value != b.Hash.Value, "catalog worker, negative control: one byte changed in the second chunk gives another hash (" + a.Hash.Value.ToString("x16") + " vs " + b.Hash.Value.ToString("x16") + ")");
+        }
+        // a worker given up before the catalog is asked for (the first frame came first): it stops, nothing is left running
+        {
+            var ah = CatalogAhead.Begin(Path.Combine(dir, "ahead-9936183.bin")); Thread.Sleep(50); var sw = Stopwatch.StartNew(); ah.Dispose();
+            check(sw.ElapsedMilliseconds < 2000, "catalog worker: disposed unused in " + sw.ElapsedMilliseconds.ToString() + " ms (the first frame's disarm)");
+        }
+    }
+#endif
 
     static void TryDelete(string p) { try { if (File.Exists(p)) File.Delete(p); } catch { } }
     static string WriteAtomic(string path, byte[] b) => Render.GxpCache.WriteAtomic(path, b);

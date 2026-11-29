@@ -1,0 +1,191 @@
+diff -ruN a/src/mono/mono/metadata/loader-internals.h b/src/mono/mono/metadata/loader-internals.h
+--- a/src/mono/mono/metadata/loader-internals.h	2026-11-11 06:12:48
++++ b/src/mono/mono/metadata/loader-internals.h	2026-11-11 06:12:50
+@@ -331,6 +331,10 @@
+ 
+ void *
+ mono_mem_manager_alloc0 (MonoMemoryManager *memory_manager, guint size);
++#ifdef HOST_VITA
++gboolean
++mono_mem_manager_shrink_last (MonoMemoryManager *memory_manager, void *p, guint old_size, guint new_size);   /* kit 14.1 rtmem row E */
++#endif
+ 
+ gpointer
+ mono_mem_manager_alloc0_lock_free (MonoMemoryManager *memory_manager, guint size);
+diff -ruN a/src/mono/mono/metadata/memory-manager.c b/src/mono/mono/metadata/memory-manager.c
+--- a/src/mono/mono/metadata/memory-manager.c	2026-11-11 06:12:47
++++ b/src/mono/mono/metadata/memory-manager.c	2026-11-11 06:50:45
+@@ -321,6 +321,20 @@
+ 	return res;
+ }
+ 
++#ifdef HOST_VITA
++gboolean mono_mempool_shrink_last (MonoMemPool *pool, gpointer p, guint old_size, guint new_size);   /* (mempool.c, kit 14.1 rtmem row E) */
++/* kit 14.1 rtmem row E: the tail of the memory manager's last allocation given back (mono_mempool_shrink_last) */
++gboolean
++mono_mem_manager_shrink_last (MonoMemoryManager *memory_manager, void *p, guint old_size, guint new_size)
++{
++	gboolean r;
++	alloc_lock (memory_manager);
++	r = mono_mempool_shrink_last (memory_manager->_mp, p, old_size, new_size);
++	alloc_unlock (memory_manager);
++	return r;
++}
++#endif
++
+ char*
+ mono_mem_manager_strdup (MonoMemoryManager *memory_manager, const char *s)
+ {
+diff -ruN a/src/mono/mono/metadata/mempool.c b/src/mono/mono/metadata/mempool.c
+--- a/src/mono/mono/metadata/mempool.c	2026-11-11 06:12:06
++++ b/src/mono/mono/metadata/mempool.c	2026-11-11 06:52:53
+@@ -250,6 +250,21 @@
+ 	return target;
+ }
+ 
++#ifdef HOST_VITA
++/* SHEPHERD-VITA kit 14.1, track rtmem, row E (vita/patches/k141-interp.patch): give back the tail of the pool's LAST allocation [p, p + old)
++ * -- it keeps [p, p + new). TRUE = done; FALSE = something was allocated after it (the space stays used, as before). The caller holds the
++ * pool's lock, as for any allocation. */
++gboolean mono_mempool_shrink_last (MonoMemPool *pool, gpointer p, guint old_size, guint new_size);   /* (declared by its one caller, memory-manager.c) */
++gboolean
++mono_mempool_shrink_last (MonoMemPool *pool, gpointer p, guint old_size, guint new_size)
++{
++	if (new_size > old_size || (guint8 *)p + ALIGN_SIZE (old_size) != pool->pos)
++		return FALSE;
++	pool->pos = (guint8 *)p + ALIGN_SIZE (new_size);
++	return TRUE;
++}
++#endif
++
+ /**
+  * mono_mempool_alloc:
+  * \param pool the memory pool to use
+diff -ruN a/src/mono/mono/mini/interp/interp-internals.h b/src/mono/mono/mini/interp/interp-internals.h
+--- a/src/mono/mono/mini/interp/interp-internals.h	2026-11-11 06:07:23
++++ b/src/mono/mono/mini/interp/interp-internals.h	2026-11-11 06:12:50
+@@ -118,6 +118,11 @@
+  * Structure representing a method transformed for the interpreter
+  */
+ typedef struct InterpMethod InterpMethod;
++#ifdef HOST_VITA
++/* SHEPHERD-VITA kit 14.1, track rtmem, row E (vita/patches/k141-interp.patch): smaller interpreter data; the host sets the flags before the runtime starts */
++extern unsigned mono_vita_k141_interp;
++extern volatile gint32 mono_vita_k141_params_shared, mono_vita_k141_code_trimmed, mono_vita_k141_code_untrimmed;
++#endif
+ struct InterpMethod {
+ 	/* NOTE: These first two elements (method and
+ 	   next_jit_code_hash) must be in the same order and at the
+diff -ruN a/src/mono/mono/mini/interp/interp.c b/src/mono/mono/mini/interp/interp.c
+--- a/src/mono/mono/mini/interp/interp.c	2026-11-11 06:07:22
++++ b/src/mono/mono/mini/interp/interp.c	2026-11-11 06:12:24
+@@ -505,6 +505,10 @@
+ 	return imethod;
+ }
+ 
++#ifdef HOST_VITA
++unsigned mono_vita_k141_interp;   /* kit 14.1 rtmem row E (the host's): 1 = param types shared with the signature, 2 = the code buffer right-sized */
++volatile gint32 mono_vita_k141_params_shared, mono_vita_k141_code_trimmed, mono_vita_k141_code_untrimmed;
++#endif
+ InterpMethod*
+ mono_interp_get_imethod (MonoMethod *method)
+ {
+@@ -540,12 +544,28 @@
+ 		imethod->rtype = m_class_get_byval_arg (mono_defaults.string_class);
+ 	else
+ 		imethod->rtype = mini_get_underlying_type (sig->ret);
++#ifdef HOST_VITA
++	/* SHEPHERD-VITA kit 14.1, track rtmem, row E (vita/patches/k141-interp.patch, vita/notes/kit14-1-rtmem.md): with the row on
++	 * (mono_vita_k141_interp & 1, the host's) a method whose every parameter type is its own underlying type points param_types at the
++	 * signature's own params array -- the same MonoType pointers in the same order, read the same way (nothing writes param_types after this;
++	 * tiering copies the pointer). The signature lives as long as the method (its cached signature; a dynamic method keeps its own copy, as before). */
++	gboolean k141_share = (mono_vita_k141_interp & 1) && !method->dynamic && sig->param_count;
++	for (i = 0; k141_share && i < sig->param_count; ++i)
++		if (mini_get_underlying_type (sig->params [i]) != sig->params [i])
++			k141_share = FALSE;
++	if (k141_share) {
++		imethod->param_types = sig->params;
++		mono_atomic_fetch_add_i32 (&mono_vita_k141_params_shared, (gint32) (sig->param_count * sizeof (MonoType *)));
++	} else
++#endif
++	{
+ 	if (method->dynamic)
+ 		imethod->param_types = (MonoType**)mono_dyn_method_alloc0 (method, sizeof (MonoType*) * sig->param_count);
+ 	else
+ 		imethod->param_types = (MonoType**)m_method_alloc0 (method, sizeof (MonoType*) * sig->param_count);
+ 	for (i = 0; i < sig->param_count; ++i)
+ 		imethod->param_types [i] = mini_get_underlying_type (sig->params [i]);
++	}
+ 
+ 	jit_mm_lock (jit_mm);
+ 	InterpMethod *old_imethod;
+diff -ruN a/src/mono/mono/mini/interp/transform.c b/src/mono/mono/mini/interp/transform.c
+--- a/src/mono/mono/mini/interp/transform.c	2026-11-11 06:07:22
++++ b/src/mono/mono/mini/interp/transform.c	2026-11-11 06:41:40
+@@ -4382,6 +4382,13 @@
+ 	int num_il_locals = header->num_locals;
+ 	int num_locals = num_args + num_il_locals;
+ 
++#ifdef HOST_VITA
++	/* kit 14.1 rtmem row E (vita/patches/k141-interp.patch): with mono_vita_k141_interp & 4 both offset tables live in the method's memory manager
++	 * (as its code and tables do) instead of a malloc chunk each (8 bytes of header, 16 at the least); never freed either way, the same values */
++	if ((mono_vita_k141_interp & 4) && td->mem_manager)
++		imethod->local_offsets = num_il_locals ? (guint32*)imethod_alloc0 (td, num_il_locals * sizeof(guint32)) : NULL;
++	else
++#endif
+ 	imethod->local_offsets = (guint32*)g_malloc (num_il_locals * sizeof(guint32));
+ 	td->locals = (InterpLocal*)g_malloc (num_locals * sizeof (InterpLocal));
+ 	td->locals_size = num_locals;
+@@ -4441,6 +4448,11 @@
+ 	td->il_locals_size = offset - td->il_locals_offset;
+ 	td->total_locals_size = offset;
+ 
++#ifdef HOST_VITA
++	if ((mono_vita_k141_interp & 4) && td->mem_manager)   /* (kit 14.1 rtmem row E, above) */
++		imethod->clause_data_offsets = header->num_clauses ? (guint32*)imethod_alloc0 (td, header->num_clauses * sizeof (guint32)) : NULL;
++	else
++#endif
+ 	imethod->clause_data_offsets = (guint32*)g_malloc (header->num_clauses * sizeof (guint32));
+ 	td->clause_vars = (int*)mono_mempool_alloc (td->mempool, sizeof (int) * header->num_clauses);
+ 	for (guint i = 0; i < header->num_clauses; i++) {
+@@ -8723,9 +8735,24 @@
+ 	// super instruction pass
+ 	size = compute_native_offset_estimates (td);
+ 
++#ifdef HOST_VITA
++	/* SHEPHERD-VITA kit 14.1, track rtmem, row E (vita/patches/k141-interp.patch): the code buffer is sized by an estimate (every branch long);
++	 * with the row on (mono_vita_k141_interp & 2) it is the memory manager's last allocation -- the patch-point table first -- and once the
++	 * code is emitted its unused tail is given back (mono_mem_manager_shrink_last: only if nothing was allocated after it). The code, its
++	 * offsets and every table are the same bytes. */
++	gboolean k141_trim = (mono_vita_k141_interp & 2) && !td->rtm->method->dynamic;
++	if (k141_trim && td->patchpoint_data_n) {
++		g_assert (mono_interp_tiering_enabled ());
++		td->patchpoint_data = (int*)imethod_alloc0 (td, (td->patchpoint_data_n * 2 + 1) * sizeof (int));
++		td->patchpoint_data [td->patchpoint_data_n * 2] = G_MAXINT32;
++	}
++#endif
+ 	// Generate the compacted stream of instructions
+ 	td->new_code = ip = (guint16*)imethod_alloc0 (td, size * sizeof (guint16));
+ 
++#ifdef HOST_VITA
++	if (!k141_trim)
++#endif
+ 	if (td->patchpoint_data_n) {
+ 		g_assert (mono_interp_tiering_enabled ());
+ 		td->patchpoint_data = (int*)imethod_alloc0 (td, (td->patchpoint_data_n * 2 + 1) * sizeof (int));
+@@ -8775,6 +8802,15 @@
+ 	}
+ 	td->new_code_end = ip;
+ 	td->in_offsets [td->header->code_size] = GPTRDIFF_TO_INT (td->new_code_end - td->new_code);
++#ifdef HOST_VITA
++	if (k141_trim) {   /* kit 14.1 rtmem row E: the estimate's unused tail given back */
++		guint est = (guint) size * sizeof (guint16), used = (guint) (ip - td->new_code) * sizeof (guint16);
++		if (used < est && mono_mem_manager_shrink_last (td->mem_manager, td->new_code, est, used))
++			mono_atomic_fetch_add_i32 (&mono_vita_k141_code_trimmed, (gint32) (est - used));
++		else if (used < est)
++			mono_atomic_fetch_add_i32 (&mono_vita_k141_code_untrimmed, (gint32) (est - used));
++	}
++#endif
+ 
+ 	// Patch all branches. This might be useless since we iterate once anyway to compute the size
+ 	// of the generated code. We could compute the native offset of each basic block then.

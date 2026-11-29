@@ -32,7 +32,7 @@ public sealed unsafe partial class GlBackend
         }
         return _perspOk;
     }
-    Prog PerspProg(byte p) => p == PPersp ? _persp : p == PSdfX ? _sdfx : _addPersp;
+    Prog PerspProg(byte p) => p == PPersp ? _persp : p == PSdfX ? _sdfx : p == PLitGpu ? _litGpu : _addPersp;   // (kit 14.3 lit: PLitGpu)
     /// <summary>(kit #13 integration, bootc x looks: GlBackend.K13LooksBoot) the PERSP programs came with the boot set: settle them as PerspProgs
     /// would have on first use -- both or neither ('sprite+ADD+PERSP' only while the lit path's sprite+ADD stands), one line either way.</summary>
     bool _k13PerspBoot;

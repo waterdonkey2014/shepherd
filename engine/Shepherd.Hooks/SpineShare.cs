@@ -24,5 +24,17 @@ namespace Shepherd.Hooks
         /// <summary>GetSkeletonData's binary read (kit6 mem L1b): a System.IO.Stream over the TextAsset's bytes, or null = read TextAsset.bytes as
         /// the game does.</summary>
         public static object Open(object textAsset) { var f = OnOpen; return f == null ? null : f(textAsset); }
+
+        // Read once (tools/Rewriter --spine-once): GetSkeletonData asks Reuse(this) just before it would parse. The engine answers with the
+        // SkeletonData another asset built from byte-identical inputs (the asker then takes it as its own: InitializeWithData, no parse, no
+        // modifiers -- the engine answers only when neither asset has a modifier), or null: the parse runs as before. ReuseIds() is then the
+        // number of VertexAttachment ids the skipped parse would have taken (the asker moves the counter by that many, so every later id is
+        // the one it would have been). Ids(counter) is called with the VertexAttachment id counter right before each parse and right after it.
+        public static Func<object, object> OnReuse;
+        public static Func<int> OnReuseIds;
+        public static Action<int> OnIds;
+        public static object Reuse(object asset) { var f = OnReuse; return f == null ? null : f(asset); }
+        public static int ReuseIds() { var f = OnReuseIds; return f == null ? 0 : f(); }
+        public static void Ids(int counter) { OnIds?.Invoke(counter); }
     }
 }

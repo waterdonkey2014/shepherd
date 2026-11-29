@@ -10,6 +10,7 @@
  * plus the owner's audio bake at <root>/ux0/data/shepherd/audiobake (the host's A0 line says whether it found it). */
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/clib.h>
 #include <psp2/audioout.h>
 #include <psp2/audiodec.h>
 #include <string.h>
@@ -24,9 +25,12 @@ static SceUInt64 g_due;
  * file makes that many sceAudioOutOutput calls, from that grain on, fail at once (SCE_AUDIO_OUT_ERROR_NOT_OPENED, 0x80260003) as a
  * refusing port would; the heartbeats' "audio clock ... x real time" must stay 1.00x through them and the [audio] lines count them. */
 static unsigned g_calls, g_fail_from, g_fail_n;
+/* kit 14.1 boot review (test evidence): the grains each opening of a port took, one console line when it is released -- a sound thread that
+ * started but output nothing (a clip played silent) reads "0 grains" */
+static unsigned g_port_grains;
 int sceAudioOutOpenPort (SceAudioOutPortType type, int len, int freq, SceAudioOutMode mode)
 {
-	g_grain = len; g_freq = freq > 0 ? freq : 48000; g_due = 0;
+	g_grain = len; g_freq = freq > 0 ? freq : 48000; g_due = 0; g_port_grains = 0;
 	const char *f = getenv ("VLX_AUDIO_FAIL");
 	if (f && *f) {
 		g_fail_from = (unsigned) strtoul (f, NULL, 10);
@@ -35,7 +39,7 @@ int sceAudioOutOpenPort (SceAudioOutPortType type, int len, int freq, SceAudioOu
 	}
 	return 1;
 }
-int sceAudioOutReleasePort (int port) { return 0; }
+int sceAudioOutReleasePort (int port) { sceClibPrintf ("[vlx] audio port %d released: %u grain(s) output since it opened\n", port, g_port_grains); g_port_grains = 0; return 0; }
 int sceAudioOutSetVolume (int port, SceAudioOutChannelFlag ch, int *vol) { return 0; }
 int sceAudioOutOutput (int port, const void *buf)
 {
@@ -44,6 +48,7 @@ int sceAudioOutOutput (int port, const void *buf)
 	unsigned call = ++g_calls;
 	if (g_fail_n && call >= g_fail_from && call < g_fail_from + g_fail_n)
 		return (int) 0x80260003;
+	g_port_grains++;
 	SceUInt64 now = sceKernelGetProcessTimeWide ();
 	if (!g_due || now > g_due + 100000)
 		g_due = now;

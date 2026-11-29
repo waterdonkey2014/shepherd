@@ -17,7 +17,7 @@ using UnityEngine;
 
 public class OracleMain : MonoBehaviour
 {
-    string _suites, _out = ".", _scenes, _il; ulong _seed = 1; int _n = 100, _first;
+    string _suites, _out = ".", _scenes, _il; ulong _seed = 1; int _n = 100, _first; bool _lifeScene;
 
     void Awake()
     {
@@ -33,6 +33,7 @@ public class OracleMain : MonoBehaviour
                 case "-first": _first = int.Parse(a[i + 1], CultureInfo.InvariantCulture); break;
                 case "-out": _out = a[i + 1]; break;
                 case "-ilsuite": _il = a[i + 1]; break;
+                case "-lifescene": _lifeScene = a[i + 1] == "1"; break;
             }
         }
     }
@@ -73,6 +74,42 @@ public class OracleMain : MonoBehaviour
         {
             var e = ShepherdOracle.Scenes.RunUnity(_scenes, _out, log);
             while (e.MoveNext()) yield return e.Current;
+        }
+        if (_lifeScene)
+        {   // (kit 15 route) Awake / OnEnable order for objects loaded from a scene file (OracleBuild.BuildLifeScene): L0 woken by the load itself,
+            // L1..L5 by SetActive(true) afterwards -> <out>/life-scene.tsv: per root its hierarchy, the callbacks, the instance ids' order
+            var sb = new StringBuilder();
+            ShepherdOracle.LifeLog.Lines.Clear(); ShepherdOracle.LifeLog.Act.Clear(); ShepherdOracle.LifeLog.On = true;
+            ShepherdOracle.LifeLog.Lines.Add("-- load");
+            UnityEngine.SceneManagement.SceneManager.LoadScene("LifeScene", UnityEngine.SceneManagement.LoadSceneMode.Additive);
+            yield return null;
+            ShepherdOracle.LifeLog.On = false;
+            var loadSeq = string.Join(" | ", ShepherdOracle.LifeLog.Lines);
+            var sc = UnityEngine.SceneManagement.SceneManager.GetSceneByName("LifeScene");
+            var roots = new List<GameObject>(sc.IsValid() ? sc.GetRootGameObjects() : new GameObject[0]); roots.Sort((x, y) => string.CompareOrdinal(x.name, y.name));
+            foreach (var root in roots)
+            {
+                string k = root.name;
+                var tree = new StringBuilder();
+                foreach (var t in root.GetComponentsInChildren<Transform>(true))
+                {
+                    tree.Append(t.name).Append('<').Append(t.parent == null ? "-" : t.parent.name).Append(':');
+                    foreach (var p in t.GetComponents<ShepherdOracle.LifeProbe>()) tree.Append(' ').Append(p.Id);
+                    tree.Append(';');
+                }
+                sb.Append(k).Append("\tbuild\t").Append(tree).Append('\n');
+                if (root.activeSelf) sb.Append(k).Append("\tseq\t").Append(loadSeq).Append('\n');
+                else
+                {
+                    ShepherdOracle.LifeLog.Lines.Clear(); ShepherdOracle.LifeLog.On = true; ShepherdOracle.LifeLog.Lines.Add("-- activate");
+                    root.SetActive(true); ShepherdOracle.LifeLog.On = false;
+                    sb.Append(k).Append("\tseq\t").Append(string.Join(" | ", ShepherdOracle.LifeLog.Lines)).Append('\n');
+                }
+                var ps = new List<ShepherdOracle.LifeProbe>(root.GetComponentsInChildren<ShepherdOracle.LifeProbe>(true)); ps.Sort((x, y) => x.GetInstanceID().CompareTo(y.GetInstanceID()));
+                sb.Append(k).Append("\tids\t"); foreach (var p in ps) sb.Append(p.gameObject.name).Append('.').Append(p.Id).Append(p.GetInstanceID() < 0 ? "(-) " : "(+) "); sb.Append('\n');
+            }
+            File.WriteAllText(Path.Combine(_out, "life-scene.tsv"), sb.ToString());
+            log.Append("lifescene: ").Append(roots.Count).Append(" roots\n");
         }
         File.WriteAllText(Path.Combine(_out, "oracle-run.txt"), log.ToString());
         Application.Quit(0);

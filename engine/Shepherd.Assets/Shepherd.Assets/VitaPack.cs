@@ -110,6 +110,7 @@ public sealed partial class PackReader : IDisposable
 
     // ---- stats ----
     public long Reads, BytesRead, WindowHits, TreeDecodes, RawReads, ImageReads, ImageBytes;
+    partial void AheadDispose();   // kit 14.4 ahead (VitaPackAhead.cs; nothing when it is compiled out)
     public double ReadMs, DecodeMs;
 
     readonly SafeFileHandle _h;
@@ -167,6 +168,10 @@ public sealed partial class PackReader : IDisposable
     readonly HashSet<string> _absentFiles = new(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<(int file, long pathId)> _absentObjects = new();
     readonly byte[] _objToc; readonly int _objCount;   // the object index (32 B each) until a file is first opened
+    readonly int[] _tocClasses;   // kit 14.4 mem: the compact index's class ids (ObjectTable.CompactToc: 20 B an object); null = the 32-byte form
+#if !SHEPHERD_K11_TOC
+    readonly PackedToc _packedToc;   // kit 15 mem: the index bit-packed (PackedToc; SHEPHERD_K15_TOC=0 = kit 14.4's compact form); _objToc is null with it
+#endif
     static readonly SerializedType[] s_noTypes = Array.Empty<SerializedType>();
     readonly Dictionary<int, SerializedType> _typeOf = new();
 
@@ -227,6 +232,9 @@ public sealed partial class PackReader : IDisposable
 #if !SHEPHERD_NO_K8
         _tocHash = tocHash;
 #endif
+#if !SHEPHERD_NO_K144AHEAD
+        _aTocHash = tocHash;   // kit 14.4 ahead: the route file's pack identity (every build)
+#endif
         long tocOff = BinaryPrimitives.ReadInt64LittleEndian(hdr.AsSpan(16)), tocSize = BinaryPrimitives.ReadInt64LittleEndian(hdr.AsSpan(24));
         PayloadOffset = BinaryPrimitives.ReadInt64LittleEndian(hdr.AsSpan(32)); PayloadSize = BinaryPrimitives.ReadInt64LittleEndian(hdr.AsSpan(40));
         TocBytes = tocSize;
@@ -279,7 +287,21 @@ public sealed partial class PackReader : IDisposable
             _files[i] = f; _fileByName[f.Name] = i;
         }
         int na = r.I32(); for (int i = 0; i < na; i++) _absentFiles.Add(Str(r.I32()));
+#if !SHEPHERD_K11_TOC
+        // kit 14.4 mem (vita/notes/kit14-4-mem.md): the census's 4.5 MB array nobody owned IS this index (VLX, SHEPHERD_K144_REFS: held by every
+        // file's ObjectTable view); kept in its compact form (ObjectTable.CompactToc), the same answers for every entry; SHEPHERD_K144_TOC=0 = 32 B
+        _objCount = r.I32();
+        {
+            var raw = r.Bytes(_objCount * 32);
+            _packedToc = PackedToc.On ? PackedToc.Make(raw, _objCount) : null;   // kit 15 mem: bit-packed (null: it could not hold them exactly, or SHEPHERD_K15_TOC=0)
+            if (!PackedToc.On) PackedToc.Note = "the pack's object index not packed (SHEPHERD_K15_TOC=0 / SHEPHERD_K15_MEM=0: kit 14.4)";
+            if (_packedToc == null) { _objToc = ObjectTable.CompactPack ? ObjectTable.CompactToc(raw, _objCount, out _tocClasses) : null; _objToc ??= raw.ToArray(); }
+            else ObjectTable.CompactNote = "the pack's object index: kit 15's packed form (below)";
+        }
+        if (_packedToc == null && !ObjectTable.CompactPack) ObjectTable.CompactNote = $"the pack's object index in its 32-byte form ({(long)_objCount * 32 / 1024:N0} KiB; SHEPHERD_K144_TOC=0, kit 14.3)";
+#else
         _objCount = r.I32(); _objToc = r.Bytes(_objCount * 32).ToArray();
+#endif
         int nao = r.I32(); for (int i = 0; i < nao; i++) { int fi = r.I32(); long pid = r.I64(); _absentObjects.Add((fi, pid)); }
         if ((Flags & VitaPackFormat.FlagProperties) != 0) { int np = r.I32(); for (int i = 0; i < np; i++) { var k = Str(r.I32()); _props[k] = Str(r.I32()); } }
         if (ReadAhead && !_v2)
@@ -354,7 +376,8 @@ public sealed partial class PackReader : IDisposable
 #if !SHEPHERD_K11_TOC
             // kit #12 walkb (the TOC view): the file's object table IS its slice of the pack's TOC (_objToc, kept whole by this reader) --
             // kit #11 made one ObjectInfo object per entry here (with ObjectTable.View off, SHEPHERD_K12_TOC=0, the table still does)
-            var objs = ObjectTable.FromPackToc(_objToc, fr.First, fr.Count, PayloadOffset, TypeOfClass);
+            var objs = _packedToc != null ? ObjectTable.FromPacked(_packedToc, fr.First, fr.Count, PayloadOffset, TypeOfClass)   // kit 15 mem
+                                          : ObjectTable.FromPackToc(_objToc, fr.First, fr.Count, PayloadOffset, TypeOfClass, _tocClasses);
 #else
             var objs = new List<ObjectInfo>(fr.Count);
             for (int k = 0; k < fr.Count; k++)
@@ -685,6 +708,24 @@ public sealed partial class PackReader : IDisposable
     public TypeTreeObject ReadTree(SerializedFile f, ObjectInfo o)
     {
         if (!HasTree(o)) throw new InvalidOperationException($"{f.Name}: no value tree in the pack for {ClassIds.Name(o.ClassId)} #{o.PathId} (raw-only record)");
+#if !SHEPHERD_NO_K144AHEAD
+        // kit 14.4 ahead (VitaPackAhead.cs): the route's recording; a tree the ahead worker decoded from this record's bytes is handed out (once)
+        if (!_aChecking) TreeLog?.OnTree(o.ByteStart, (int)o.ByteSize);
+        var ah = _aChecking ? null : _ahead;
+        TypeTreeObject ahead = null;
+        if (ah != null)
+        {
+            ahead = ah.Take(o.ByteStart, (int)o.ByteSize, out bool aEnd);
+            if (aEnd && TreeFeed != null) { TreeFeed.OnWindowEnd(); var nx = _ahead; if (nx != null && nx != ah) { ah = nx; ahead = ah.Take(o.ByteStart, (int)o.ByteSize, out _); } }
+        }
+        if (ahead != null)
+        {
+            if (!ah.Check) return ahead;
+            TypeTreeObject mine; _aChecking = true; try { mine = ReadTree(f, o); } finally { _aChecking = false; }   // (check mode: decoded here too, compared, the reader's own returned)
+            lock (_lock) ah.Compare(ahead, mine, f.Name + " #" + o.PathId.ToString());   // (negctl: the served tree altered first -- the compare must see it)
+            return mine;
+        }
+#endif
         lock (_lock)
         {
             var rec = Bytes(o.ByteStart, (int)o.ByteSize);
@@ -817,9 +858,9 @@ public sealed partial class PackReader : IDisposable
     }
 
 #if SHEPHERD_EBOOT
-    public void Dispose() { lock (_ah) { _ahStop = true; Monitor.PulseAll(_ah); } V2Dispose(); _h.Dispose(); }
+    public void Dispose() { lock (_ah) { _ahStop = true; Monitor.PulseAll(_ah); } AheadDispose(); V2Dispose(); _h.Dispose(); }
 #else
-    public void Dispose() { Sched.Point(Sched.AheadDispose); lock (_ah) { _ahStop = true; Sched.PulseAll(_ah); } V2Dispose(); _h.Dispose(); }
+    public void Dispose() { Sched.Point(Sched.AheadDispose); lock (_ah) { _ahStop = true; Sched.PulseAll(_ah); } AheadDispose(); V2Dispose(); _h.Dispose(); }
 #endif
 
     // ------------------------------------------------------------------ value decoder

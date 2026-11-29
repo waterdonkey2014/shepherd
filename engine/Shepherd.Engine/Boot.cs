@@ -11,30 +11,48 @@ public static class Boot
     public static bool QuitRequested;
     public static int Run(string[] args)
     {
+        Runtime.K15Boot.Init();   // kit 15 boot (row "Boot work during the logos"): the host's hold word -- launcher builds in kit 14.3's overlap; else nothing
         Log.Open(Path.Combine(Program.LogDir, "engine.log"));
+        Runtime.K15Boot.Checkpoint(1);
 #if !SHEPHERD_EBOOT
         // kit #13 speed (Mac only): the NOPIX fix's brute check -- "k13nosample" (exit 0 = every decision = kit #12's) / "k13nosample negctl"
         if (args.FirstOrDefault() == "k13nosample") { long bad = Render.K11World.NoSampleBruteCheck(args.Length > 1 && args[1] == "negctl"); Log.Flush(); return bad == 0 ? 0 : 1; }
 #endif
         Runtime.StrictOriginal.Report();   // kit #7 tests: the [strict] line (SHEPHERD_STRICT_ORIGINAL=1 only)
         Log.Info(Runtime.K8Speed.Describe());   // kit #8 speed track: which rows are on
+        Log.Info(Runtime.K15Engine.Describe());   // kit 15 engine track: which rows are on
+        Log.Info(Runtime.UiLend.Describe());      // canvas renderers keep the mesh's channel arrays (ON / INERT / off)
         Log.Info(Runtime.K9Engine.Describe());  // kit #9 engine track: which rows are on
         Log.Info(Runtime.K9Fidelity.Describe());   // kit #9 fidelity track: Unity's Random + the stand-in fixes (SHEPHERD_K9_FIDELITY=0: kit #8)
-        if (Profile.Vita) Log.Info(Runtime.K10Boot.Describe());   // kit #10 boot track: the boot screen (the game's own loading screen) and when it ends
-        if (Runtime.K12Boot.Master && Environment.GetEnvironmentVariable("SHEPHERD_K12_BOOTSEQ") is { Length: > 0 }) Log.Info(Runtime.K12BootSeq.Describe());   // kit #12 boot: the owner's boot sequence (only when its line is in the env file)
+        // kit 15 boot: with the engine's boot behind the logos (Runtime/K15Boot.cs) these two lines -- the first questions to the host about its loading screen
+        // and the launcher's clips (K10Boot / K12BootSeq decide once, from the boot screen's state) -- wait for the GL gate below, so they see what kit 14.4 saw
+        bool k15 = Runtime.K15Boot.On, k15neg = k15 && Runtime.K15Boot.NegCtl;   // (k15neg: TEST ONLY, the gates' negative control -- the lines asked before the gate)
+        if (!k15 || k15neg) BootScreenLines();
         Log.Info(Runtime.K10Load.Describe());   // kit #10 boot track: loading priority (Unity's background-loading slice; play clock)
         Shepherd.Assets.StringPool.Enable(Runtime.K13Basec.StrPool, !Runtime.K13Basec.StrPoolBoot);   // kit #13 basec: the asset readers' string pool (before any asset is read; from the first frame's end unless =boot; tools never pool)
         Log.Info(Runtime.K13Basec.Describe());   // kit #13 basec: which arm of every row runs
+        Log.Info(Runtime.K15Fixes.Describe());   // kit 15 fixes: the guard band, the loading quotes' zoom (vita/notes/kit15-fixes.md)
+        Log.Info(Runtime.AreaExits.Describe());   // the port's one-way exit table as read (Runtime/AreaExits.cs)
+        Runtime.K15Boot.Checkpoint(2);
         IcallRegistry.Init(Path.Combine(Program.RuntimeManaged, "icalls.json"));
+        if (k15) { Runtime.K15Boot.GlGate(); if (!k15neg) BootScreenLines(); }   // kit 15 boot: the GL gate -- vitaGL and the boot screen are up past it (off: kit 14.4's order above)
         var mode = args.FirstOrDefault() ?? "smoke";
-        int rc = mode switch { "smoke" => Smoke(), "gfxtest" => GfxTest(), "uitest" => UiTest(), "boot" => BootGame(args), "nativetest" => NativeTest(), "respaths" => ResPaths(args), "dumpobj" => DumpObj(args), "shaderdump" => ShaderDump(args), _ => PhysCheckHandles(mode) ? PhysCheckRun(args) : Diag.TriggerTest.Handles(mode) ? Diag.TriggerTest.Run() : Diag.SpineClipFuzz.Handles(mode) ? Diag.SpineClipFuzz.Run(args) : Diag.SpineSkipTest.Handles(mode) ? Diag.SpineSkipTest.Run(args) : Diag.VitaSelfTest.Handles(mode) ? Diag.VitaSelfTest.Run() : Render.RenderTest.Handles(mode) ? Render.RenderTest.Run() : Render.K12UiTest.Handles(mode) ? Render.K12UiTest.Run() : Render.K13PerspTest.Handles(mode) ? Render.K13PerspTest.Run() : Render.GxpCache.Handles(mode) ? Render.GxpCache.SelfTest() : Unknown(mode) };   // "vitatest"
-        if (Profile.Vita) VitaSummary(); else if (Impl.NetIcalls.Created > 0) Log.Info(Impl.NetIcalls.Summary());
-        IcallRegistry.Report(Path.Combine(Program.LogDir, "missing-icalls.txt"));
+        int rc = mode switch { "smoke" => Smoke(), "gfxtest" => GfxTest(), "uitest" => UiTest(), "boot" => BootGame(args), "nativetest" => NativeTest(), "respaths" => ResPaths(args), "dumpobj" => DumpObj(args), "shaderdump" => ShaderDump(args), _ => PhysCheckHandles(mode) ? PhysCheckRun(args) : Diag.TriggerTest.Handles(mode) ? Diag.TriggerTest.Run() : Diag.SpineClipFuzz.Handles(mode) ? Diag.SpineClipFuzz.Run(args) : Diag.SpineSkipTest.Handles(mode) ? Diag.SpineSkipTest.Run(args) : Diag.VitaSelfTest.Handles(mode) ? Diag.VitaSelfTest.Run() : Render.RenderTest.Handles(mode) ? Render.RenderTest.Run() : Render.K12UiTest.Handles(mode) ? Render.K12UiTest.Run() : Render.K13PerspTest.Handles(mode) ? Render.K13PerspTest.Run() : Render.GxpCache.Handles(mode) ? Render.GxpCache.SelfTest() : Render.K142BatchTest.Handles(mode) ? Render.K142BatchTest.Run() : Runtime.K143StartsTest.Handles(mode) ? Runtime.K143StartsTest.Run() : Render.K143GuardTest.Handles(mode) ? Render.K143GuardTest.Run() : Unknown(mode) };   // "vitatest"
+        Diag.K15EndFill.Run();       // kit 15 memdive (TEST ONLY): SHEPHERD_K15_ENDFILL fills the GC heap before the end reports; no-op when unset
+        // (kit 15 memdive, the end reports' guards below: a plain catch that rethrows with SHEPHERD_K15_REPORTS=0, not an exception filter -- a
+        // "catch ... when" takes the whole of Run out of LLVM into Mono's own backend: 10.3 KB of code instead of kit 14.4's 2.6 KB)
+        try { Diag.K15EndFill.Probe(); } catch (OutOfMemoryException) { if (!Diag.SimStats.K15) throw; Diag.SimStats.EndRefused("TEST probe: one large object (SHEPHERD_K15_ENDFILL=<n>,probe)"); }   // (TEST ONLY: the refusal path at the cap)
+        try { if (Profile.Vita) VitaSummary(); else if (Impl.NetIcalls.Created > 0) Log.Info(Impl.NetIcalls.Summary()); }
+        catch (OutOfMemoryException) { if (!Diag.SimStats.K15) throw; Diag.SimStats.EndRefused("the Vita summary lines"); }   // kit 15 memdive: as every end report below
+        try { IcallRegistry.Report(Path.Combine(Program.LogDir, "missing-icalls.txt")); }
+        catch (OutOfMemoryException) { if (!Diag.SimStats.K15) throw; Diag.SimStats.EndRefused("the icall report (missing-icalls.txt)"); }
 #if !SHEPHERD_EBOOT
         Diag.K9IcallAlloc.Write(Program.LogDir);   // kit #9 engine: SHEPHERD_K9_ICALL_ALLOC (Mac measurement)
 #endif
         Diag.SimStats.End();         // V6 SHEPHERD_SIMSTATS: startup/window summary + assembly list; no-op when unset
-        Diag.K7.End();               // kit #7: the profiler's last scene + the Chrome trace (SHEPHERD_K7_PROF / _TRACE); no-op when unset
+        try { Diag.K7.End(); }       // kit #7: the profiler's last scene + the Chrome trace (SHEPHERD_K7_PROF / _TRACE); no-op when unset
+        catch (OutOfMemoryException) { if (!Diag.SimStats.K15) throw; Diag.SimStats.EndRefused("the profiler's end (prof.tsv / the trace)"); }   // kit 15 memdive: a report with no room says so, the run ends as it played
+        try {   // kit 15 memdive (SHEPHERD_K15_REPORTS): the end lines below, to the physics exit -- one that finds no room at the GC cap ends the list with one line, not the run
 #if !SHEPHERD_EBOOT
         Diag.K11Measure.End();       // kit #11 measure: the heat map / green check / census / counters summaries (SHEPHERD_K11_*; Mac / tools builds); no-op when unset
 #endif
@@ -51,18 +69,44 @@ public static class Boot
         if (Render.HotCheck.Summary() is { } hot) Log.Info(hot);   // SHEPHERD_HOTSPOT_CHECK=1 (menu-speed, top hotspots)
         if (Render.K13Speed.Summary() is { } k13speed) Log.Info(k13speed);   // kit #13 speed: what its rows did (one line)
         if (Runtime.RewiredClock.Summary() is { } rewiredClock) Log.Info(rewiredClock);   // headless: Rewired on the frame clock
+        if (Runtime.K142Rewired.Summary() is { } k142rw) Log.Info(k142rw);   // kit 14.2 logic: Rewired without the keyboard
+        if (Runtime.K143Spine.Summary() is { } k143sp) Log.Info(k143sp);   // kit 14.3 spine: the skeleton jobs on the spare cores
+        Log.Info($"[k144] id table at the end: {Native.Objects.ById.Describe()}");   // kit 14.4 mem (row a): Objects.ById (SHEPHERD_K144_IDMAP)
+        Log.Info(Native.NTransform.MemoCensus());   // kit 14.4 mem (measurement): which memo parts the live transforms use
+#if !SHEPHERD_K11_TOC
+        Log.Info("[k144] " + Shepherd.Assets.ObjectTable.CompactNote);   // kit 14.4 mem (row b): the pack's object index (SHEPHERD_K144_TOC)
+        Log.Info("[k15 mem] " + Shepherd.Assets.PackedToc.Note);   // kit 15 mem: the pack's object index bit-packed (SHEPHERD_K15_TOC)
+#endif
+        Log.Info(Native.NTransform.KidsLazy ? $"[k144] child lists made on the first child: {Native.NTransform.KidsMade:N0} made over the run; the shared empty list holds {Native.NTransform.NoKids.Count}, capacity {Native.NTransform.NoKids.Capacity} (both must be 0: a write into it ever grows the capacity)" : "[k144] child lists: one per transform at creation (SHEPHERD_K144_KIDS=0, kit 14.3)");   // kit 14.4 mem (row a)
+#if !SHEPHERD_EBOOT
+        Runtime.Lifecycle.K144TraceEnd();   // kit 14.4 cdispatch: SHEPHERD_K144_CALLTRACE (Mac check)
+#endif
+        if (Runtime.Lifecycle.K144Summary() is { } k144d) Log.Info(k144d);   // kit 14.4 cdispatch: the phase lists' upkeep and the Update loop's plain callbacks
+        if (Render.K144Render.Summary() is { } k144r) Log.Info(k144r);   // kit 14.4 render: the lit model's kept answers (null with the row off)
+        Log.Info(Runtime.K15Mem.Summary());   // kit 15 mem: the track's end line (vita/notes/kit15-mem.md)
+#if !SHEPHERD_EBOOT
+        Runtime.K142Rewired.HashEnd();
+#endif
         if (Diag.Throttle.Summary() is { } throttle) Log.Info(throttle);   // SHEPHERD_FRAME_MS (measurement)
         if (Runtime.SerRulesFast.Summary() is { } serrules) Log.Info(serrules);   // SHEPHERD_SERRULES_FAST=check (kit #5 B4)
         if (Runtime.PlayClock.Summary() is { } clock) Log.Info(clock);   // kit3 play mode: the wall clock's game time vs wall time, clamped frames, fixed steps
         if (Render.G6Cull.Summary() is { } g6) Log.Info(g6);   // kit #7 G6: mesh triangles culled by their shader's Cull state
         if (Render.K11World.Summary() is { } k11) Log.Info(k11);   // kit #11 gpu1: what its switches did over the run (no switch on: no line)
         if (Render.K12Ui.Summary() is { } k12ui) Log.Info(k12ui);   // kit #12 menusa: what its switches did over the run (no switch on: no line)
+        Log.Info(Runtime.K144Fixes.Summary());   // kit 14.4 fixes: what its rows did (one line)
+        if (Runtime.K15Engine.Summary() is { } k15e) Log.Info(k15e);   // kit 15 engine: what its rows did (no row on: no line)
+        if (Runtime.UiLend.Summary() is { } uilend) Log.Info(uilend);   // canvas renderers keep the mesh's channel arrays: what the row did (off / inert: no line)
+        Log.Info(Runtime.K15Fixes.Summary());   // kit 15 fixes: what its rows did (the guard band's census, the quotes' zoom)
+        Log.Info(Runtime.Lifecycle.K15OrderSummary());
+        Log.Info(Runtime.AppInfo.Describe());   // engine release 2026-11-28: the game's own names (app.info), not hard-wired   // kit 15 route: Awake / OnEnable in script execution order (one line)
+        Log.Info(Runtime.AreaExits.Summary());   // the one-way exits seen (one line)
 #if !SHEPHERD_EBOOT
         Render.K12Ui.CsvEnd();   // kit #12 menusa: SHEPHERD_K12_FRAMECSV (Mac measurement only)
 #endif
         if (Runtime.BlackFrameGc.Summary() is { } blackgc) Log.Info(blackgc);   // kit #4 M1: UnloadUnusedAssets' collections on covered frames
 #if !SHEPHERD_NO_K13WALKC
         if (Runtime.K13Unload.Summary() is { } k13u) Log.Info(k13u);   // kit #13 walkc: the asset releases
+        Log.Info(Runtime.K15Dead.Summary());   // kit 15 memdive: the dead references and the loose objects
 #endif
         if (Runtime.MenusCfg.MissSummary() is { } misses) Log.Info(misses);   // kit #5 menus: the Resources misses logged once each
         if (Runtime.FieldCopy.Summary() is { } cloneCheck) Log.Info(cloneCheck);   // kit #5 menus: SHEPHERD_CLONE_CHECK=1
@@ -79,18 +123,33 @@ public static class Boot
         if (Diag.TestAstar.Summary() is { } testAstar) Log.Info(testAstar);   // kit #7 tests: SHEPHERD_TEST_ASTAR (eboots: one line if a Mac test switch was set)
 #if !SHEPHERD_EBOOT
         if (Diag.TestSpine.Summary() is { } testSpine) Log.Info(testSpine);   // kit #7 tests: SHEPHERD_TEST_SPINE
+        if (Diag.K143SpineLog.Summary() is { } k143log) Log.Info(k143log);   // kit 14.3 spine: SHEPHERD_K143_SPINE_LOG (Mac check)
 #endif
+        if (Render.K143Prep.Summary() is { } k143p) Log.Info(k143p);   // kit 14.3 prep (a)
+#if !SHEPHERD_NO_K144CPREP
+        if (Render.K144CPrep.Summary() is { } k144c) Log.Info(k144c);   // kit 14.4 cprep
+#endif
+        if (Runtime.Lifecycle.K143StartTotals() is { } k143s) Log.Info("[k143] the Start pass's queue (SHEPHERD_K143_STARTS=0 = the old list): " + k143s);   // kit 14.3 prep (b)
         if (Runtime.K8Speed.Summary() is { } k8) Log.Info(k8);   // kit #8 speed track: the tag index, skipped empty messages, the log diet
         if (Runtime.K9Engine.Summary() is { } k9) Log.Info(k9);   // kit #9 engine track: what each row did (+ the check modes' differences)
         if (Runtime.K10Load.Summary() is { } k10l) Log.Info(k10l);   // kit #10 boot track: loading priority's extra passes
         if (Runtime.K9Typed.Summary() is { } k9t) Log.Info(k9t);   // kit #9 runtime track: the typed / mirror check modes' verdict
         if (Runtime.K10Cache.Summary() is { } k10) Log.Info(k10);   // kit #10 cache track: the learning cache (hits, writes, evictions) + the learning kinds' statistics
+        } catch (OutOfMemoryException) { if (!Diag.SimStats.K15) throw; Diag.SimStats.EndRefused("the rest of the end lines (engine.log's summaries)"); }
 #if !SHEPHERD_NO_PHYS
-        if (Physics.PhysConfig.On || Physics.PhysConfig.Asked < 0) PhysExit();   // physics stage 0: what the groundwork built and saw (one line; more with SHEPHERD_CHECK_PHYS)
+        try { if (Physics.PhysConfig.On || Physics.PhysConfig.Asked < 0) PhysExit(); }   // physics stage 0: what the groundwork built and saw (one line; more with SHEPHERD_CHECK_PHYS)
+        catch (OutOfMemoryException) { if (!Diag.SimStats.K15) throw; Diag.SimStats.EndRefused("the physics exit line"); }
 #endif
+        if (Diag.SimStats.EndRefusals > 0) try { Log.Info("[k15] end reports: " + Diag.SimStats.EndRefusals + " not made for want of room (each named above); every other report is whole"); } catch (OutOfMemoryException) { }
         Log.Info($"done: {Log.Errors} errors, {Log.Exceptions} exceptions, {Objects.LiveCount} live objects");
         Log.Flush();   // kit #8: the batched engine.log (no-op when flushed per line)
         return rc;
+    }
+    /// <summary>Boot.Run: the boot screen's and the boot sequence's lines (kit #10 / #12 boot; kit 15 boot: past the GL gate when the engine's boot runs behind the logos).</summary>
+    static void BootScreenLines()
+    {
+        if (Profile.Vita) Log.Info(Runtime.K10Boot.Describe());   // kit #10 boot track: the boot screen (the game's own loading screen) and when it ends
+        if (Runtime.K12Boot.Master && Environment.GetEnvironmentVariable("SHEPHERD_K12_BOOTSEQ") is { Length: > 0 }) Log.Info(Runtime.K12BootSeq.Describe());   // kit #12 boot: the owner's boot sequence (only when its line is in the env file)
     }
 #if !SHEPHERD_EBOOT && !SHEPHERD_NO_PHYS
     static bool PhysCheckHandles(string mode) => Physics.PhysCheck.Handles(mode);   // physics: physcheck / physbench (Physics/PhysCheck.cs)
@@ -104,8 +163,15 @@ public static class Boot
     static void PhysExit()
     {
         Physics.PhysWorld.Shutdown();   // physics Stage 1: the trace closed, the outputs flushed
-        Log.Info(Physics.PhysWorld.Summary());
+        if (Diag.SimStats.K15) LogPhysPieces(); else Log.Info(Physics.PhysWorld.Summary());   // (kit 15 memdive verify round: no ~8,000-character string at the end)
         if (Physics.PhysConfig.Check.Length > 0) Log.Info(Physics.PhysGuard.Describe());
+    }
+    static void LogPhysPieces()
+    {
+        var p = Physics.PhysWorld.SummaryPieces(); Log.InfoPieces(p);
+#if !SHEPHERD_EBOOT
+        if (Diag.SimStats.K15Check) Diag.SimStats.CheckLine("the physics exit text", Physics.PhysWorld.SummaryOld(), string.Concat(p));
+#endif
     }
 #endif
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
@@ -179,6 +245,7 @@ public static class Boot
         var presses = (Environment.GetEnvironmentVariable("SHEPHERD_PRESS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(x => x.Split(':')).Select(p => (f: int.Parse(p[0]), k: int.Parse(p[1]))).ToList();
         if (Profile.Vita) VitaMemory.AfterBootInit();   // kit #4 review: the boot's garbage collected at one fixed point (part bootgc; before CP0)
         Diag.VitaHost.Start();          // V6 Stage B: frame-0 checkpoint for the Vita host's log; no-op unless SHEPHERD_VITA_HOST=1
+        Runtime.K15Dead.Register();     // kit 15 memdive: the loose objects' early release joins the memory ladder (the Vita host only; no-op elsewhere)
         int last = 0;
         for (int i = 1; i <= frames && !QuitRequested && !Impl.InputState.QuitRequested; i++)
         {
@@ -214,6 +281,7 @@ public static class Boot
             Diag.K7Prof.Push(Diag.K7Prof.ZDiag);
             Diag.MenuClock.After(i);    // stage 2: m+N frames (relative to the Main Menu scene) for the probes below; no-op unless used
             Diag.SimStats.After(i);
+            Runtime.K15Dead.After(i);   // kit 15 memdive (TEST ONLY): SHEPHERD_K15_RELEASE_AT=<frames> a release point after those frames; no-op when unset
             Diag.MemReport.After(i);
             Diag.ArrayShare.After(i);   // kit4 intro-plan EXPERIMENT: SHEPHERD_EXP_ARRAYSHARE=<frame>:<types>; no-op when unset
             Runtime.SpineShare.After(i); // kit5 mem L1 prototype: SHEPHERD_SPINE_SHARE=1 (+ _CHECK=<frames>); no-op when unset
@@ -222,15 +290,19 @@ public static class Boot
             Runtime.SpineReadShare.After(i);   // kit6 mem L1 guard: SHEPHERD_SPINE_READSHARE_CHECK=<frames>; no-op when unset
             Diag.SpineCensus.After(i);  // kit #7 spine: SHEPHERD_SPINE_CENSUS=<frames> (Mac measurement; not in the eboots); no-op when unset
             Diag.AnimCensus.After(i);   // kit #7 spine: SHEPHERD_ANIM_CENSUS=<frames> (Mac measurement; not in the eboots); no-op when unset
+            Diag.SpineAnimCensus.After(i);   // kit 14.3 mem (b): SHEPHERD_K143_ANIMCENSUS=<from>-<to> (Mac measurement; not in the eboots); no-op when unset
             Diag.SpineBake.After(i);    // kit #7 spine: SHEPHERD_SPINE_BAKE=<dir> / SHEPHERD_SPINE_BAKE_CHECK=<dir> (Mac, test-only; not in the eboots); no-op when unset
             Diag.RecCensus.After(i);    // kit6 mem L4 measurement: SHEPHERD_RECCENSUS=<frame>[,...]; no-op when unset
             Diag.K6Probe.After(i);      // kit #6 engine track: SHEPHERD_K6_PROBE test driver (not in the eboots); no-op when unset
             Diag.MenuProbe.After(i);    // V6 SHEPHERD_MENU_PROBE: selected button / labels as log lines; no-op when unset
+            Diag.StateHash.After(i);    // kit #7 tests: SHEPHERD_STATE_HASH per-frame state checksums (kit 15 tools: the eboots too -- the P2 rig's device leg); no-op when unset
 #if !SHEPHERD_EBOOT
-            Diag.StateHash.After(i);    // kit #7 tests: SHEPHERD_STATE_HASH per-frame state checksums (Mac only; not in the eboots)
             Diag.K11Measure.After(i);   // kit #11 measure (SHEPHERD_K11_*; Mac / tools builds): the frame's heat map / green check / counters, before Present; no-op when unset
             Diag.K8PadMap.After(i);     // kit #8 play: SHEPHERD_K8_PADMAP=<frame> the game's Rewired maps (Mac measurement; not in the eboots); no-op when unset
             Diag.K12UiDump.After(i);    // kit #12 boot: SHEPHERD_K12_UIDUMP=<frames>[:<object>] a UI subtree's meshes / materials / sprites (Mac measurement; not in the eboots); no-op when unset
+            Diag.K144TmpWatch.After(i); // kit 14.4 mem (c): SHEPHERD_K144_TMPWATCH=<from>-<to> the TMP texts' character arrays (Mac measurement; not in the eboots); no-op when unset
+            Runtime.UiLend.After(i);      // SHEPHERD_K151_UISHARE=check: the lent arrays hashed again (Mac check arm; not in the eboots); no-op otherwise
+            Diag.TextTables.After(i);     // SHEPHERD_K151_TEXTTABLES=<frame>[,...] each live text's own tables (Mac measurement; not in the eboots); no-op when unset
 #if !SHEPHERD_NO_K13WALKC
             Diag.K13Bags.Frame(i);      // kit #13 walkc: SHEPHERD_K13_BAGS=<frame> the engine-side data of asset / scene records and the intro's halves (Mac measurement); no-op when unset
             Diag.K13Paths.DeadFrame(i); // kit #13 walkc: SHEPHERD_K13_DEAD=<frame> destroyed records the engine's statics still reach (Mac measurement); no-op when unset
@@ -239,11 +311,15 @@ public static class Boot
 #endif
             if (Profile.Vita) Impl.VitaTouch.After(i);   // kit #5: SHEPHERD_TOUCH_DIAG=1 pointer lines; no-op otherwise
             if (VitaToggles.Live) VitaToggles.Tick();    // kit #6: the PS Vita Settings rows' clock readout, about once a second while they exist
+            else if (VitaToggles.PauseLive) VitaToggles.PauseTick();   // kit 15.1: the Pause Menu's greyed buttons, every frame while it is open
 #if !SHEPHERD_NO_K12MENUSB
             if (K12View.Active) K12View.Frame();         // kit #12: Camera Closer / Closest (the projection's factor, fights), the Cutscene Bars' cull
+#if !SHEPHERD_EBOOT
+            Runtime.K15Quote.TestFrame();                // kit 15 fixes (Mac test only): SHEPHERD_K15_QUOTE_TEST / _STEPS
+#endif
 #endif
             Diag.VitaHost.Frame(i);     // V6 Stage B: checkpoints + heartbeat to the Vita host; no-op unless SHEPHERD_VITA_HOST=1
-            if (presses.Any(x => i >= x.f - 1 && i <= x.f + 8)) ProbeInput(i);
+            if ((Diag.VitaHost.K144Off || presses.Count > 0) && presses.Any(x => i >= x.f - 1 && i <= x.f + 8)) ProbeInput(i);   // (kit 14.4 logic: no closure / enumerator a frame without SHEPHERD_PRESS; =0 kit 14.3)
             Diag.K7Prof.Pop();
             Diag.K7Prof.Push(Diag.K7Prof.ZPresent);
             if (window || Render.Backends.PresentHeadless) g.Present();   // Stage B: the shepgl host's display is real
@@ -251,14 +327,22 @@ public static class Boot
 #if !SHEPHERD_EBOOT
             if (Render.K11PixHash.On) Render.K11PixHash.Frame(i, g);   // kit #11 gpu1: SHEPHERD_K11_PIXHASH per-frame picture hashes (Mac only; not in the eboots)
 #endif
-            if ((every > 0 && (i % every == 0 || i == 1)) || Diag.ShotPlan.Extra(i)) { g.Screenshot(Path.Combine(shots, $"f{i:D5}.png")); Log.Info($"frame {i}: t={UnityEngine.Time.time:F2}s draws={Render.SceneRenderer.LastDraws} tris={Render.SceneRenderer.LastTris} live={Objects.LiveCount} scenes=[{string.Join(", ", Scenes.All.Values.Select(x => x.Name + ":" + x.Roots.Count))}] coroutines={Coroutines.Count}"); rstats?.Shot(i, g); }
+            if ((every > 0 && (i % every == 0 || i == 1)) || Diag.ShotPlan.Extra(i)) { g.Screenshot(Path.Combine(shots, $"f{i:D5}.png"));
+#if !SHEPHERD_EBOOT
+                if (Render.K141Looks.WorldShot && g is Render.GlBackend wgl && wgl.ReadWorldPass() is byte[] wp) Render.Png.Write(Path.Combine(shots, $"f{i:D5}-world.png"), wgl.W, wgl.H, wp);   // kit 14.1 looks (Mac only)
+#endif
+ Log.Info($"frame {i}: t={UnityEngine.Time.time:F2}s draws={Render.SceneRenderer.LastDraws} tris={Render.SceneRenderer.LastTris} live={Objects.LiveCount} scenes=[{string.Join(", ", Scenes.All.Values.Select(x => x.Name + ":" + x.Roots.Count))}] coroutines={Coroutines.Count}"); rstats?.Shot(i, g); }
             Diag.K7Prof.Push(Diag.K7Prof.ZThrottle);
-            Diag.Throttle.After();      // kit3 play mode: SHEPHERD_FRAME_MS=<ms> pads every frame to that much wall time (the device's frame rate on the Mac); no-op unless set
+            Diag.Throttle.After(i);     // kit3 play mode: SHEPHERD_FRAME_MS=<ms> pads every frame to that much wall time (the device's frame rate on the Mac); no-op unless set
             Diag.K7Prof.Pop();
             Runtime.LogDiet.EndFrame(); // kit #8: engine.log's lines of this frame in one write with SHEPHERD_K8_LOG_DIET=batch / ring (opt-in); the default flushes per line (kit #7)
         }
+        Diag.StateHash.End();           // kit 15 tools: the state-hash lines' last buffer (before the host's END: the process may end with it)
         if (Runtime.K10Boot.On) Runtime.K10Boot.Finish(last);   // kit #10 boot track: a boot screen still showing ends with the loop
         Diag.VitaHost.Finish(last);     // V6 Stage B: the end checkpoint (selected menu button); no-op unless SHEPHERD_VITA_HOST=1
+#if !SHEPHERD_EBOOT
+        if (Diag.VitaHost.ProbeLine() is { } k144hb) Log.Info(k144hb);   // kit 14.4 logic: SHEPHERD_K144_HBPROBE (Mac measurement)
+#endif
         rstats?.Summary(g);
         if (Runtime.K12PressX.Summary() is { } k12px) Log.Info(k12px);   // kit #12 boot: Press X to Start's count (only when on)
         DumpUi();
@@ -378,6 +462,9 @@ public static class Boot
             }
             var pat = t.GetField("_pattern", bf)?.GetValue(o); Log.Info($"    pattern={(pat as UnityEngine.Object)?.name} patternTex={(t.GetField("_patternTexture", bf)?.GetValue(o) as UnityEngine.Object)?.name}");
         }
+#if !SHEPHERD_EBOOT
+        Render.K141Looks.FieldDump();   // kit 14.1 looks (Mac only): SHEPHERD_K141_FIELDDUMP's members of its component types
+#endif
         foreach (var cam in Impl.CameraIcalls.AllCameras()) Log.Info($"camera '{cam.Go.Name}' depth={cam.Get("depth")} clear={cam.Get("clearFlags")} ortho={cam.Get("orthographic")} target={cam.Get("targetTexture")} mask={cam.Get("cullingMask")}");
     }
     static int ResPaths(string[] args)

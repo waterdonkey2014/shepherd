@@ -2,4 +2,9 @@
   <!-- Device kit #14, track small (vita/notes/kit14-small.md): -p:ShepherdK14Small=0 (vita/shepherd/build.sh SHEPHERD_K14_SMALL_CODE=0) = kit #13's
        Shepherd.Hooks.dll: the lazy catalog's seam left out. Default: compiled in. -->
   <ItemGroup Condition="'$(ShepherdK14Small)' == '0'"><Compile Remove="AddrLazy.cs" /></ItemGroup>
+  <!-- Kit 14.4 spine (vita/notes/kit14-4-spine.md section 6): SpineAnim.cs (row (b)'s hook seam, called only by the owner-local
+       spine-unity.dll of the Rewriter's opt-in lazy-animation pass, which no device build ships) is left out of the eboots' build
+       (ShepherdEboot=1, which build.sh passes to Shepherd.Engine and so to this project): the device's Shepherd.Hooks.dll stays kit 14.3's,
+       byte for byte, and with it every AOT image that references it. The Mac build keeps it (the census, the Rewriter's pass). -->
+  <ItemGroup Condition="'$(ShepherdEboot)' == '1'"><Compile Remove="SpineAnim.cs" /></ItemGroup>
 </Project>

@@ -44,3 +44,164 @@ Shepherd.Engine.Render.MtBackendGpu:DrawW
 Shepherd.Engine.Render.MtBackendGpu:DrawAddW
 Shepherd.Engine.Render.MtRender/Sink:DrawW
 Shepherd.Engine.Runtime.AsyncOps:TickPassK13
+# kit 14.1 looks (vita/notes/kit14-1-looks.md) -- the per-sprite / per-panel engine methods of the two looks rows the defaults table turns ON
+# (new methods: no trace names them; WorldBlendOf + PassBlend run for every world sprite the owner-local provider claims, ~220 a frame on the
+# menu's crowd; K141Ramp + RampCount + the RampLooks getter for every ramp panel)
+Shepherd.Engine.Render.K141Looks:WorldBlendOf
+Shepherd.Engine.Render.ShaderPolicy:PassBlend
+Shepherd.Engine.Render.SceneRenderer:K141Ramp
+Shepherd.Engine.Render.K141Looks:RampCount
+Shepherd.Engine.Render.DerivedRender:get_RampLooks
+# kit 14.2 gpu (vita/notes/kit14-2-gpu.md) -- the per-draw / per-frame methods of SHEPHERD_K142_MODGRAB (ON in the defaults table: auto): ModGrabRoute
+# for every MOD static-mesh draw (the menus' backdrop, one a frame while it shows), the grab path's halves and quad when the verdict is the grab
+# path (or =2), the idle release at every frame end while the two targets exist or MOD draws were seen. The self-test runs only until it
+# decides (one full try; undecided tries read one band, at most 60 of them in a run): not listed.
+Shepherd.Engine.Render.GlBackend:ModGrabRoute
+Shepherd.Engine.Render.GlBackend:ModGrabBegin
+Shepherd.Engine.Render.GlBackend:ModGrabEnd
+Shepherd.Engine.Render.GlBackend:MgQuad
+Shepherd.Engine.Render.GlBackend:ModGrabIdle
+# kit 14.2 world (vita/notes/kit14-2-world.md, verify round) -- the lit draws on the MT render thread (ON by default with SHEPHERD_MT_RENDER=1): the
+# row's per-draw / per-vertex methods (new: no trace names them; MtBackend.Sprite / Mesh took a parameter, so the identity remap drops them), and
+# the per-draw / per-vertex methods they share with the OFF arm that the remap leaves cold in kit 14.1 too (Project, EmitSprite, Verts, ClipBuf,
+# Captured, CallEnc, the sink's Draw): both arms compiled at the same level. The owner-local lit model's side: engine/Derived/k13-hot-derived.txt.
+Shepherd.Engine.Render.WorldEmitter:EmitMeshNative
+Shepherd.Engine.Render.WorldEmitter:EmitShape
+Shepherd.Engine.Render.WorldEmitter:EmitSprite
+Shepherd.Engine.Render.WorldEmitter:Verts
+Shepherd.Engine.Render.WorldEmitter:ClipBuf
+Shepherd.Engine.Render.SceneRenderer:Project
+Shepherd.Engine.Render.SceneRenderer:LitCaptured
+Shepherd.Engine.Render.MtRender/Sink:Draw
+Shepherd.Engine.Render.MtRender/Sink:DrawLit
+Shepherd.Engine.Render.MtRender/CmdList:PutMesh
+Shepherd.Engine.Render.MtRender/CmdList:PutShape
+Shepherd.Engine.Render.MtRender/CmdList:PutFloats
+Shepherd.Engine.Render.MtRender/CmdList:GetFloats
+Shepherd.Engine.Render.MtBackend:Sprite
+Shepherd.Engine.Render.MtBackend:Mesh
+Shepherd.Engine.Render.MtBackend:Shape
+Shepherd.Engine.Render.MtBackend:ShapeOk
+Shepherd.Engine.Render.MtBackend:LitKeep
+Shepherd.Engine.Render.MtBackend:LitCapture
+Shepherd.Engine.Render.MtBackend:Captured
+Shepherd.Engine.Render.MtBackend:ReplayMesh
+Shepherd.Engine.Render.MtBackend:ReplayShape
+Shepherd.Engine.Render.MtBackend:CallAdd
+Shepherd.Engine.Render.MtBackend:CallEnc
+# kit 14.3 lit (vita/notes/kit14-3-lit.md): the GPU-shaded lit draws' per-draw methods (an opt-in row, SHEPHERD_K143_LITGPU=1: named so that its device arm runs at the level of the code it replaces)
+Shepherd.Engine.Render.MtRender/Sink:DrawLitGpu
+Shepherd.Engine.Render.MtBackend:CallLitGpu
+Shepherd.Engine.Render.GlBackend:DrawLitGpu
+Shepherd.Engine.Render.GlBackend:LitTailSame
+Shepherd.Engine.Render.GlBackend:LitTailPut
+Shepherd.Engine.Render.GlBackend:LitTailSend
+Shepherd.Engine.Render.GlBackend:LitGpuQueue
+Shepherd.Engine.Render.SceneRenderer:LitSplitBegin
+# kit 14.3 prep (vita/notes/kit14-3-prep.md) -- (a) the render prep: the per-record reads on the prep workers and the main thread, the main thread's
+# per-record re-check and apply, the pool's per-chunk methods; (b) the Start pass's queue (per frame, per entry). New methods: no trace names them.
+Shepherd.Engine.Render.SceneRenderer:Peek
+Shepherd.Engine.Render.SceneRenderer:PrepApply
+Shepherd.Engine.Render.SceneRenderer:Recheck
+Shepherd.Engine.Render.SceneRenderer:PrepJob
+Shepherd.Engine.Render.SceneRenderer:PrepChunk
+Shepherd.Engine.Render.SceneRenderer/WCache:PeekKindEnabled
+Shepherd.Engine.Render.SceneRenderer/WCache:PeekSprite
+Shepherd.Engine.Render.SceneRenderer/WCache:PeekKept
+Shepherd.Engine.Native.NTransform:PeekStamp
+Shepherd.Engine.Native.NTransform:PeekLocalToWorld
+Shepherd.Engine.Native.NTransform:PeekPosition
+Shepherd.Engine.Native.NTransform:PeekChainActive
+Shepherd.Engine.Native.NTransform:get_AhStampNow
+Shepherd.Engine.Native.NTransform:get_WritesNow
+Shepherd.Engine.Render.K143Pool:Run
+Shepherd.Engine.Render.K143Pool:Loop
+Shepherd.Engine.Runtime.K143Starts:Next
+Shepherd.Engine.Runtime.K143Starts:Begin
+Shepherd.Engine.Runtime.K143Starts:End
+Shepherd.Engine.Runtime.K143Starts:Enable
+Shepherd.Engine.Runtime.K143Starts:NewT
+Shepherd.Engine.Runtime.K143Starts:LiveAdd
+Shepherd.Engine.Runtime.K143Starts:SortPass
+Shepherd.Engine.Runtime.K143Starts:Less
+Shepherd.Engine.Runtime.K143Starts:get_Live
+Shepherd.Engine.Runtime.Lifecycle:StartsQ
+Shepherd.Engine.Runtime.Lifecycle:K143StartCounts
+Shepherd.Engine.Render.K143Pool:Claim
+Shepherd.Engine.Render.SceneRenderer:MeshBenign
+Shepherd.Engine.Render.SceneRenderer:ShapeCulledBenign
+Shepherd.Engine.Assets.LazyRef:Peek
+Shepherd.Engine.Runtime.K143Starts:ParkAdd
+Shepherd.Engine.Runtime.K143Starts:ParkRemove
+Shepherd.Engine.Runtime.K143Starts:Unpark
+Shepherd.Engine.Runtime.K143Starts:Removed
+Shepherd.Engine.Runtime.K143Starts:Succ
+Shepherd.Engine.Runtime.K143Starts:FirstKeyFrom
+# kit 14.4 mem (vita/notes/kit14-4-mem.md): the compact id table (Objects.ById: every lookup, bind, kill and whole-registry copy), the child
+# list's write accessor, the memo's cold part (new methods: cold by token position otherwise)
+Shepherd.Engine.Native.IdMap:TryGetValue
+Shepherd.Engine.Native.IdMap:ContainsKey
+Shepherd.Engine.Native.IdMap:Find
+Shepherd.Engine.Native.IdMap:E
+Shepherd.Engine.Native.IdMap:Bucket
+Shepherd.Engine.Native.IdMap:get_Item
+Shepherd.Engine.Native.IdMap:set_Item
+Shepherd.Engine.Native.IdMap:Set
+Shepherd.Engine.Native.IdMap:Remove
+Shepherd.Engine.Native.IdMap:RemoveCompact
+Shepherd.Engine.Native.IdMap:get_Count
+Shepherd.Engine.Native.IdMap:get_Values
+Shepherd.Engine.Native.IdMap/ValueView:CopyTo
+Shepherd.Engine.Native.IdMap/ValueView:GetEnumerator
+Shepherd.Engine.Native.IdMap/Enumerator:MoveNext
+Shepherd.Engine.Native.IdMap/Enumerator:get_Current
+Shepherd.Engine.Native.NTransform:get_ChildrenW
+Shepherd.Engine.Native.NTransform:ColdOf
+# kit 14.4 mem, verify round: the id table's chunked bucket heads (every lookup / insert / removal) and its growth; the boot's two one-off
+# passes (the pack's object index made compact and read back: a pass over every object; the manifest hashed in pieces)
+Shepherd.Engine.Native.IdMap:Head
+Shepherd.Engine.Native.IdMap:Rehash
+Shepherd.Engine.Native.IdMap:NewHeads
+Shepherd.Engine.IcallManifest:ContentHashFile
+Shepherd.Assets	Shepherd.Assets.ObjectTable:CompactToc
+# kit 14.4 cdispatch (vita/notes/kit14-4-cdispatch.md): the phase lists' upkeep (per enable / disable / destroy / sort) and the Update loop's plain-callback pass (per Update callback)
+Shepherd.Engine.Runtime.Lifecycle:K144Added
+Shepherd.Engine.Runtime.Lifecycle:K144Removed
+Shepherd.Engine.Runtime.Lifecycle:K144Sorted
+Shepherd.Engine.Runtime.Lifecycle:K144Resolve
+Shepherd.Engine.Runtime.Lifecycle:UpdateLoopK144
+Shepherd.Engine.Runtime.K143Spine:K144Named
+# kit 14.4 cprep (vita/notes/kit14-4-cprep.md): the native drawing prep's managed side -- once per native run (~200 a frame) and once per sort
+Shepherd.Engine.Render.SceneRenderer:CwBegin
+Shepherd.Engine.Render.SceneRenderer:CwEnd
+Shepherd.Engine.Render.SceneRenderer:CwGlobals
+Shepherd.Engine.Render.SceneRenderer:CwRun
+Shepherd.Engine.Render.SceneRenderer:SortWorldK144
+Shepherd.Engine.Render.K144CPrep:Walk
+Shepherd.Engine.Render.K144CPrep:Sort
+Shepherd.Engine.Native.K144Off:Addr
+# kit 14.4 fixes (vita/notes/kit14-4-fixes.md, verify round): the animator's re-check of a write it would skip (each animator pass that skips one)
+Shepherd.Engine.Runtime.K144Fixes:AnimRewrite
+Shepherd.Engine.Anim.AnimatorRuntime:SubDiffers
+# kit 15 mem (vita/notes/kit15-mem.md): the pack's bit-packed object index -- every asset lookup reads it (Find's binary search, each record's
+# fields) -- and its one-off pass over every object at boot; the loading holds' cover count (every draw after a cover)
+Shepherd.Assets	Shepherd.Assets.PackedToc:Get
+Shepherd.Assets	Shepherd.Assets.PackedToc:PathId
+Shepherd.Assets	Shepherd.Assets.PackedToc:Offset
+Shepherd.Assets	Shepherd.Assets.PackedToc:Size
+Shepherd.Assets	Shepherd.Assets.PackedToc:ClassId
+Shepherd.Assets	Shepherd.Assets.PackedToc:TypeIndex
+Shepherd.Assets	Shepherd.Assets.PackedToc:Make
+Shepherd.Assets	Shepherd.Assets.PackedToc:Put
+Shepherd.Assets	Shepherd.Assets.PackedToc:Rd32
+Shepherd.Assets	Shepherd.Assets.PackedToc:Rd64
+Shepherd.Engine.Render.BlackFrame:AllBlack
+Shepherd.Engine.Render.BlackFrame:IsBlack
+Shepherd.Engine.Render.BlackFrame:Draw
+Shepherd.Assets	Shepherd.Assets.PackedToc:Put32
+Shepherd.Assets	Shepherd.Assets.PackedToc:Get32
+Shepherd.Assets	Shepherd.Assets.PackedToc:RecBit
+# kit 15 fixes (vita/notes/kit15-fixes.md) -- the loading quotes zoom's per-renderer test (both UI passes, every drawn UI renderer), the guard band's corner test
+# (every polygon out of the near / far clip)
+Shepherd.Engine.Runtime.K15Quote:Of
+Shepherd.Engine.Render.WorldEmitter:Beyond

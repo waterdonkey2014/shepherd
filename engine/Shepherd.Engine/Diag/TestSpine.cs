@@ -27,11 +27,21 @@ namespace Shepherd.Engine.Diag;
 ///     true) before it writes the job into _backgroundThreadAction (still null), so a check inside that window skipped the join while the
 ///     job ran. Every callback after which the mark moved now joins.
 ///   - an internal failure of this switch never reaches the game's callback: After() catches it, logs one line and turns the switch off.
+/// Kit 14.3 spine (Runtime/K143Spine.cs: the engine's N threads drain the queue once bound):
+///   join   then waits until the queue is empty and no engine thread holds a job (K143Spine.Idle) instead of a sentinel (a sentinel taken by
+///          one of N threads says nothing of the others) -- the same schedule as above, whatever N is.
+///   par    (Mac test runs only) the same, except that the join after an Update-loop callback whose type has handed the queue work before
+///          (learned: the skeleton updaters) is put off until the next Update-loop callback of another type or the Update loop's end
+///          (Lifecycle: BeforeUpdate / EndUpdates): the jobs of a run of consecutive skeleton-updater Updates then run at the same time on
+///          the N threads while the next ones queue theirs. Equal results to join = those jobs did not interfere (the row's race check).
 /// Off (unset / 0): nothing touched. One [test-spine] summary line at the end.</summary>
 [ProfileOnly]
 public static class TestSpine
 {
-    public static readonly bool On = Environment.GetEnvironmentVariable("SHEPHERD_TEST_SPINE") is "join";
+    public static readonly bool On = Environment.GetEnvironmentVariable("SHEPHERD_TEST_SPINE") is "join" or "par";
+    public static readonly bool Par = Environment.GetEnvironmentVariable("SHEPHERD_TEST_SPINE") is "par";
+    static bool _inUpd, _deferred; static Type _curT; static readonly HashSet<Type> _updaters = new();
+    static long _deferrals, _parJoins, _k143Joins, _maxPending; static int _pendingNow;
     static bool _bound, _bindFailed, _refused, _off;
     static volatile bool _gameInit;   // the game's own DispatchThread..cctor ran (its "Dispatch Thread Created" log line reached the engine)
     static int _initFrame = -1, _bindFrame = -1;
@@ -77,6 +87,19 @@ public static class TestSpine
             if (!Bind()) return;
         }
         _checks++;
+        if (Runtime.K143Spine.Active)
+        {   // kit 14.3: the engine's threads drain the queue: wait until it is empty and none of them holds a job
+            bool moved = true;
+            if (_tailSeg != null) { var sg = _tailSeg(); moved = !ReferenceEquals(sg, _markSeg) || _tailIdx(sg) != _markTail; }
+            if (!moved && Runtime.K143Spine.Idle) return;
+            if (Par && _inUpd)
+            {   // a run of skeleton-updater Updates: put the join off (learned: a type whose Update handed work)
+                if (moved) _updaters.Add(_curT);
+                if (_updaters.Contains(_curT)) { _deferred = true; _deferrals++; if (moved) { _pendingNow++; if (_pendingNow > _maxPending) _maxPending = _pendingNow; } if (_tailSeg != null) { _markSeg = _tailSeg(); _markTail = _tailIdx(_markSeg); } return; }
+            }
+            JoinK143();
+            return;
+        }
         var inst = _getInstance(); if (inst == null) return;
         bool enq = true;
         if (_tailSeg != null) { var seg = _tailSeg(); enq = !ReferenceEquals(seg, _markSeg) || _tailIdx(seg) != _markTail; }
@@ -99,6 +122,40 @@ public static class TestSpine
         // the mark now covers every job queued so far, the sentinel included (the main thread is the only enqueuer -- the game's jobs,
         // SkeletonAnimation.ProcessFrame, enqueue nothing -- and it was waiting here)
         if (_tailSeg != null) { _markSeg = _tailSeg(); _markTail = _tailIdx(_markSeg); }
+    }
+
+    static void JoinK143()
+    {
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp(); int spins = 0;
+        Runtime.K143Spine.TestWaiting = true;   // (kit 14.3 verify round: a job the batch schedule lets run only during a join may run while this waits)
+        try
+        {
+            while (!Runtime.K143Spine.Idle)
+            {
+                if (++spins > 50_000_000) { _off = true; _offWhy = "the engine's spine threads did not drain the queue (50M yields)"; Log.Warn($"[test-spine] off: {_offWhy}"); return; }
+                Thread.Yield();
+            }
+        }
+        finally { Runtime.K143Spine.TestWaiting = false; }
+        _joins++; _k143Joins++; _spins += spins; _deferred = false; _pendingNow = 0;
+        _waitMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        if (_tailSeg != null) { _markSeg = _tailSeg(); _markTail = _tailIdx(_markSeg); }
+    }
+    /// <summary>Kit 14.3 (par, Mac only): Lifecycle's Update loop, before each callback: a callback of a type that is not a skeleton updater
+    /// first joins the deferred jobs.</summary>
+    public static void BeforeUpdate(object behaviour)
+    {
+        if (!Par || _off || behaviour == null) return;
+        var t = behaviour.GetType();
+        if (_deferred && !_updaters.Contains(t)) { try { _parJoins++; JoinK143(); } catch (Exception e) { _off = true; _offWhy = e.Message; } }
+        _inUpd = true; _curT = t;
+    }
+    /// <summary>Kit 14.3 (par, Mac only): Lifecycle, right after the Update loop: the deferred jobs joined before anything else runs.</summary>
+    public static void EndUpdates()
+    {
+        if (!Par || _off) return;
+        _inUpd = false; _curT = null;
+        if (_deferred) { try { _parJoins++; JoinK143(); } catch (Exception e) { _off = true; _offWhy = e.Message; } }
     }
 
     static bool Bind()
@@ -145,6 +202,7 @@ public static class TestSpine
 
     public static string Summary() => !On ? null : _refused ? "[test-spine] refused (play clock)" :
         $"[test-spine] join: {(_bound ? $"bound at frame {_bindFrame} (the game created its DispatchThread at frame {_initFrame})" : _gameInit ? "not bound" : "the game never created its DispatchThread")}" +
-        $"{(_off && _offWhy != null ? $"; OFF: {_offWhy}" : "")}; {_checks} callbacks checked ({_early} before the thread existed), {_joins} joins ({_markOnly} seen only by the enqueue mark; {_waitMs:F1} ms waiting, {_spins} yields){(_otherThread > 0 ? $"; {_otherThread} hooks on another thread skipped" : "")}";
+        $"{(_off && _offWhy != null ? $"; OFF: {_offWhy}" : "")}; {_checks} callbacks checked ({_early} before the thread existed), {_joins} joins ({_markOnly} seen only by the enqueue mark; {_waitMs:F1} ms waiting, {_spins} yields){(_otherThread > 0 ? $"; {_otherThread} hooks on another thread skipped" : "")}" +
+        (_k143Joins > 0 || Par ? $"; kit 14.3: {_k143Joins} joins on the engine's spine threads{(Par ? $" (par: {_deferrals} joins put off, {_parJoins} made at the next other callback or the loop's end, up to {_maxPending} skeleton updaters' jobs at once; updater types: {string.Join(", ", _updaters.Select(x => x.Name).OrderBy(x => x))})" : "")}" : "");
 }
 #endif

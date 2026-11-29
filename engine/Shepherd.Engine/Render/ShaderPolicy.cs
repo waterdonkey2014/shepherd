@@ -173,6 +173,17 @@ public static class ShaderPolicy
         if (!textured && !(src == 1 && dst == 0)) return Kind.Skip;            // a blended custom shader with nothing to sample: its output is not texture x tint
         return Kind.Normal;
     }
+    /// <summary>Kit 14.1 looks (K141Looks.WorldBlend): the blend of a draw's shader pass when it is one of the two default blends -- SrcAlpha
+    /// OneMinusSrcAlpha = BLEND, One OneMinusSrcAlpha = BLEND_PREMULTIPLIED (factors fixed in the pass or driven by material floats); any other
+    /// pass, a grab pass or no state = <paramref name="fallback"/>.</summary>
+    public static uint PassBlend(NMaterial mat, uint fallback)
+    {
+        var st = mat?.Shader?.State;
+        if (st == null || st.BlendModesGrab) return fallback;
+        int src = st.Src, dst = st.Dst;
+        if (st.Dynamic) { src = (int)F(mat, st.SrcProp, src); dst = (int)F(mat, st.DstProp, dst); }
+        return (src, dst) switch { (5, 10) => BLENDMODE_BLEND, (1, 10) => BLENDMODE_BLEND_PREMULTIPLIED, _ => fallback };
+    }
     /// <summary>A UI draw: only the BlendModes grab shaders change.</summary>
     public static Kind Ui(NMaterial mat, out uint blend)
     {

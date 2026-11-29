@@ -1,0 +1,14 @@
+# device kit 15, THE LOCKSTEP RUN (the P2 rig's device leg) on Cult of the Lamb (play MT): press NOTHING -- a scripted pad plays the boot, the Main Menu, New Game, the quotes and the intro's first frames, then the app ends by itself at frame 4400 (green, ~7-9 min ESTIMATE). It runs on the TEST clock (every frame = 1/60 s of game time: slower than real time on purpose, like Measure); every 10th frame's state hash and the physics hash (every 50 physics steps) are written for the Mac to compare with its own run of the same objects.
+# VitaShell: copy this file from ux0:data/shepherd/kit15-env/l1-lockstep/ into the TOP of ux0:data/shepherd/ (replace: yes); DELETE it after the step. (pad-lockstep.txt stays where it is.)
+SHEPHERD_TIME=frame
+SHEPHERD_PAD_FILE=/ux0:data/shepherd/kit15-env/l1-lockstep/pad-lockstep.txt
+SHEPHERD_STOP_SCENE=0
+SHEPHERD_STOP_AT=4400
+# Spine in its EXACT order (the kit's default is the game's free schedule, not exact by design: VLX runs of the free schedule land on different intro states run to run)
+SHEPHERD_K144_SPINE_SCENES=*=batch
+SHEPHERD_STATE_HASH=/ux0:data/shepherd/runtime/logs/k15-l1-lockstep/state-hash.txt
+SHEPHERD_STATE_HASH_EVERY=10
+# (no draw-stream hash: recording every draw's vertices met the GC heap's cap in the intro's load under VLX at the device partition, kit15-tools.md)
+SHEPHERD_PHYS_HASH=/ux0:data/shepherd/runtime/logs/k15-l1-lockstep/phys-hash.txt
+SHEPHERD_LOG_DIR=/ux0:data/shepherd/runtime/logs/k15-l1-lockstep
+# END

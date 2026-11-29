@@ -69,6 +69,11 @@ static class RenderIcalls
     [Icall("UnityEngine.Shader::SetGlobalTextureImpl")] static object GSetT(object[] a) { Globals[(int)a[0]] = a[1]; return null; }
     [Icall("UnityEngine.Shader::SetGlobalMatrixImpl_Injected")] static object GSetM(object[] a) { Globals[(int)a[0]] = a[1]; return null; }
     [Icall("UnityEngine.Shader::SetGlobalIntImpl")] static object GSetI(object[] a) { Globals[(int)a[0]] = a[1]; return null; }
+#if !SHEPHERD_EBOOT
+    /// <summary>Kit 14.1 boot (Mac / tools builds only): a global shader float set the way Shader.SetGlobalFloat sets it -- the recordings' time aid
+    /// (Diag.K12BootRec, SHEPHERD_K141_REC_GLOBALTIME).</summary>
+    internal static void SetGlobalFloatForTools(int id, float v) => Globals[id] = v;
+#endif
     /// <summary>Polish round 2: a global shader float (Shader.SetGlobalFloat) for the renderer's FX approximations; d when unset.</summary>
     internal static float GlobalFloat(int id, float d) => Globals.TryGetValue(id, out var v) && v is float f ? f : v is int i ? i : d;
     /// <summary>Fidelity round 1: a global colour / vector (SetGlobalColor stores a Color, SetGlobalVector a Vector4); false when unset.</summary>
@@ -104,12 +109,12 @@ static class RenderIcalls
     }
     [Icall("UnityEngine.Material::CreateWithString")] static object MatStr(object[] a) { Objects.Bind((UObject)a[0], new NMaterial { Shader = ShaderNamed("Hidden/Unknown") }); return null; }
     [Icall("UnityEngine.Material::get_shader")] static object MShader(object[] a) => N<NMaterial>(a[0])?.Shader?.Managed;
-    [Icall("UnityEngine.Material::set_shader")] static object MSetShader(object[] a) { var m = N<NMaterial>(a[0]); if (m != null) m.Shader = N<NShader>(a[1]); return null; }
+    [Icall("UnityEngine.Material::set_shader")] static object MSetShader(object[] a) { var m = N<NMaterial>(a[0]); if (m != null) { m.Shader = N<NShader>(a[1]); m.PVer++; } return null; }   // (kit 14.4 render: PVer)
     [Icall("UnityEngine.Material::get_renderQueue")] static object MQueue(object[] a) { var m = N<NMaterial>(a[0]); return m == null ? 3000 : m.RenderQueue >= 0 ? m.RenderQueue : m.Shader?.RenderQueue ?? 3000; }
     [Icall("UnityEngine.Material::get_rawRenderQueue")] static object MRawQueue(object[] a) => N<NMaterial>(a[0])?.RenderQueue ?? -1;
     [Icall("UnityEngine.Material::set_renderQueue")] static object MSetQueue(object[] a) { var m = N<NMaterial>(a[0]); if (m != null) m.RenderQueue = (int)a[1]; return null; }
     static object Get(object self, int id) { var m = N<NMaterial>(self); return m != null && m.P.TryGetValue(id, out var v) ? v : null; }
-    static object Set(object self, int id, object v) { var m = N<NMaterial>(self); if (m != null) m.P[id] = v; return null; }
+    static object Set(object self, int id, object v) { var m = N<NMaterial>(self); if (m != null) { m.P[id] = v; m.PVer++; } return null; }   // (kit 14.4 render: PVer)
     [Icall("UnityEngine.Material::GetTextureImpl")] static object MGetTex(object[] a) => Get(a[0], (int)a[1]) as Texture;
     [Icall("UnityEngine.Material::SetTextureImpl")] static object MSetTex(object[] a) => Set(a[0], (int)a[1], a[2]);
     [Icall("UnityEngine.Material::GetColorImpl_Injected")] static object MGetCol(object[] a) { var v = Get(a[0], (int)a[1]); a[2] = v is Color c ? c : v is Vector4 q ? (Color)q : Color.white; return null; }
@@ -131,12 +136,12 @@ static class RenderIcalls
     [Icall("UnityEngine.Material::HasTextureImpl")] static object MHasT(object[] a) => true;
     [Icall("UnityEngine.Material::HasVectorImpl")] static object MHasV(object[] a) => true;
     [Icall("UnityEngine.Material::HasIntImpl")] static object MHasI(object[] a) => true;
-    [Icall("UnityEngine.Material::EnableKeyword")] static object MKwOn(object[] a) { N<NMaterial>(a[0])?.Keywords.Add((string)a[1]); return null; }
-    [Icall("UnityEngine.Material::DisableKeyword")] static object MKwOff(object[] a) { N<NMaterial>(a[0])?.Keywords.Remove((string)a[1]); return null; }
+    [Icall("UnityEngine.Material::EnableKeyword")] static object MKwOn(object[] a) { var m = N<NMaterial>(a[0]); if (m != null) { m.Keywords.Add((string)a[1]); m.PVer++; } return null; }   // (kit 14.4 render: PVer)
+    [Icall("UnityEngine.Material::DisableKeyword")] static object MKwOff(object[] a) { var m = N<NMaterial>(a[0]); if (m != null) { m.Keywords.Remove((string)a[1]); m.PVer++; } return null; }
     [Icall("UnityEngine.Material::IsKeywordEnabled")] static object MKwQ(object[] a) => N<NMaterial>(a[0])?.Keywords.Contains((string)a[1]) ?? false;
     [Icall("UnityEngine.Material::GetShaderKeywords")] static object MKws(object[] a) => N<NMaterial>(a[0])?.Keywords.ToArray() ?? Array.Empty<string>();
-    [Icall("UnityEngine.Material::SetShaderKeywords")] static object MSetKws(object[] a) { var m = N<NMaterial>(a[0]); if (m != null) { m.Keywords.Clear(); foreach (var k in (string[])a[1] ?? Array.Empty<string>()) m.Keywords.Add(k); } return null; }
-    [Icall("UnityEngine.Material::CopyPropertiesFromMaterial")] static object MCopyProps(object[] a) { var d = N<NMaterial>(a[0]); var s = N<NMaterial>(a[1]); if (d != null && s != null) foreach (var kv in s.P) d.P[kv.Key] = kv.Value; return null; }
+    [Icall("UnityEngine.Material::SetShaderKeywords")] static object MSetKws(object[] a) { var m = N<NMaterial>(a[0]); if (m != null) { m.PVer++; m.Keywords.Clear(); foreach (var k in (string[])a[1] ?? Array.Empty<string>()) m.Keywords.Add(k); } return null; }   // (kit 14.4 render: PVer)
+    [Icall("UnityEngine.Material::CopyPropertiesFromMaterial")] static object MCopyProps(object[] a) { var d = N<NMaterial>(a[0]); var s = N<NMaterial>(a[1]); if (d != null && s != null) { d.PVer++; foreach (var kv in s.P) d.P[kv.Key] = kv.Value; } return null; }
     [Icall("UnityEngine.Material::GetTagImpl")] static object MTag(object[] a) => (string)a[3];
     [Icall("UnityEngine.Material::get_passCount")] static object MPasses(object[] a) => 1;
     [Icall("UnityEngine.Material::SetOverrideTag")] static object MOverrideTag(object[] a) => null;
@@ -313,7 +318,12 @@ static class RenderIcalls
         if (m != null)
         {
             if (K9Fidelity.FixMesh && !m.BoundsSet) { m.Recalc(); m.BoundsSet = true; }   // (the bounds as of now stay what bounds reads)
-            m.Pos = Array.Empty<Vector3>(); m.Col = null; m.Uv0 = null; m.Normals = null; m.Tan = null; m.Sub = new() { Array.Empty<int>() }; m.SubTopology = new() { 0 }; m.Version++;
+            m.Pos = Array.Empty<Vector3>(); m.Col = null; m.Uv0 = null; m.Normals = null; m.Tan = null; m.Lent = 0;   // (the lent marks go with the arrays)
+            // kit 15 engine (churn): the mesh's own two lists emptied in place (each NMesh owns its lists -- no other record or thread holds them;
+            // readers copy the entries out, RenderIcalls / SceneRenderer) with the same single entry a new list held
+            if (K15Engine.Churn) { m.Sub.Clear(); m.Sub.Add(Array.Empty<int>()); m.SubTopology.Clear(); m.SubTopology.Add(0); }
+            else { m.Sub = new() { Array.Empty<int>() }; m.SubTopology = new() { 0 }; }
+            m.Version++;
             if (Render.K13Looks.Sdf) Render.K13Looks.SetMeshUv1(m, null);   // kit #13 looks: the kept uv2 goes with the other channels (off: no call)
         }
         return null;
@@ -352,6 +362,54 @@ static class RenderIcalls
     /// (V6 stage 2: the animated Spine meshes re-send every channel every frame; nothing keeps a mesh's channel arrays beyond the
     /// current frame — readers get clones, CanvasRenderer.SetMesh clones, DrawWorld reads them within its pass), else a new one.</summary>
     static T[] Owned<T>(T[] cur, int count) => cur != null && cur.Length == count && count > 0 ? cur : new T[count];
+    /// <summary>Runtime/UiLend.cs: the mesh's current array of this channel is handed to a canvas renderer (marked lent: the channel setter
+    /// never writes it in place).</summary>
+#if !SHEPHERD_EBOOT
+    static void Lend(NMesh m, byte bit, Array a) { if (!UiLend.NegCtl) m.Lent |= bit; UiLend.Lend(a); }   // (the Mac's check arm / negative control: Runtime/UiLend.cs)
+#else
+    static void Lend(NMesh m, byte bit, Array a) { m.Lent |= bit; }
+#endif
+    /// <summary>True when the mesh's current array of this channel is also a canvas renderer's: the caller passes null to Owned (a new array)
+    /// and calls <see cref="Unlend"/> once the new array is STORED -- never before, so a throw in between (the allocation, the copy) leaves the
+    /// mark on the array the renderer holds and the next write still cannot reuse it in place.</summary>
+    static bool IsLent(NMesh m, byte bit) => (m.Lent & bit) != 0;
+    /// <summary>The new array is stored: the mark goes. <paramref name="had"/> = the length of the array it replaced (0: none -- the channel
+    /// had been set to null under a stale mark); when it equals the new length the clone path would have written in place, so the new array
+    /// is an allocation the clone path did not make: counted (the end line's net).</summary>
+    static void Unlend(NMesh m, byte bit, int had, int count, int elem)
+    {
+        m.Lent &= (byte)~bit;
+        if (had > 0) { UiLend.Rewrites++; if (had == count) UiLend.RewriteBytes += (long)count * elem; }
+    }
+    /// <summary>The write would store into a lent array exactly the bits it already holds (a mesh sent again unchanged): nothing to
+    /// store, the array stays lent and no new one is made. Only the plain typed sources are compared; anything else takes a new array.</summary>
+    static unsafe bool LentSame(NMesh m, byte bit, Vector3[] cur, Array src, int start, int count)
+    {
+        if ((m.Lent & bit) == 0 || src is not Vector3[] s || start < 0 || count == 0 || cur.Length != count) return false;
+        fixed (Vector3* a = cur, b = s) { if (!Render.K12Ui.SameWords((uint*)a, (uint*)(b + start), count * 3)) return false; }
+        UiLend.SameWrites++; return true;
+    }
+    static unsafe bool LentSame(NMesh m, byte bit, Color32[] cur, Array src, int start, int count)
+    {
+        if ((m.Lent & bit) == 0 || src is not Color32[] s || start < 0 || count == 0 || cur == null || cur.Length != count) return false;
+        fixed (Color32* a = cur, b = s) { if (!Render.K12Ui.SameWords((uint*)a, (uint*)(b + start), count)) return false; }
+        UiLend.SameWrites++; return true;
+    }
+    static unsafe bool LentSame(NMesh m, byte bit, Vector4[] cur, Array src, int start, int count)
+    {
+        if ((m.Lent & bit) == 0 || start < 0 || count == 0 || cur == null || cur.Length != count) return false;
+        if (src is Vector4[] s4) { fixed (Vector4* a = cur, b = s4) { if (!Render.K12Ui.SameWords((uint*)a, (uint*)(b + start), count * 4)) return false; } }
+        else if (src is Vector2[] s2)
+        {   // (the setter stores (x, y, 0, 0): the same bits when x and y match and z and w are +0)
+            fixed (Vector4* a = cur) fixed (Vector2* b = s2)
+            {
+                uint* pa = (uint*)a, pb = (uint*)(b + start);
+                for (int i = 0; i < count; i++) if (pa[4 * i] != pb[2 * i] || pa[4 * i + 1] != pb[2 * i + 1] || pa[4 * i + 2] != 0 || pa[4 * i + 3] != 0) return false;
+            }
+        }
+        else return false;
+        UiLend.SameWrites++; return true;
+    }
     static void CopyChannel(NMesh m, VertexAttribute ch, Array src, int start, int count)
     {
         if (src == null) { if (ch == VertexAttribute.Color) m.Col = null; else if (ch == VertexAttribute.TexCoord0) m.Uv0 = null; else if (ch == VertexAttribute.Tangent) m.Tan = null; else if (ch == VertexAttribute.TexCoord1 && Render.K13Looks.Sdf) Render.K13Looks.SetMeshUv1(m, null); return; }   // (kit #13 looks: uv2 cleared too; off: as before)
@@ -362,10 +420,12 @@ static class RenderIcalls
         {
             case VertexAttribute.Position:
             {
-                bool wasEmpty = m.Pos.Length == 0;
-                var r = Owned(m.Pos, count);
+                if (LentSame(m, UiLend.Pos, m.Pos, src, start, count)) break;   // (a lent array is never empty: the bounds rule below cannot apply)
+                bool wasEmpty = m.Pos.Length == 0, lent = IsLent(m, UiLend.Pos); int had = m.Pos.Length;
+                var r = Owned(lent ? null : m.Pos, count);
                 if (src is Vector3[] v3s && start >= 0) Array.Copy(v3s, start, r, 0, count); else for (int i = 0; i < count; i++) r[i] = src.GetValue(start + i) is Vector3 v ? v : default;
                 m.Pos = r;
+                if (lent) Unlend(m, UiLend.Pos, had, count, 12);
                 if (wasEmpty && m.BoundsSet && K9Fidelity.FixMesh) m.Recalc();   // kit #9 "mesh": vertices on an empty mesh recalculate its bounds (Unity)
                 break;
             }
@@ -377,15 +437,21 @@ static class RenderIcalls
             }
             case VertexAttribute.Color:
             {
-                var r = Owned(m.Col, count);
+                if (LentSame(m, UiLend.Col, m.Col, src, start, count)) break;
+                bool lent = IsLent(m, UiLend.Col); int had = m.Col?.Length ?? 0;
+                var r = Owned(lent ? null : m.Col, count);
                 if (src is Color32[] c32) Array.Copy(c32, start, r, 0, count);
                 else if (src is Color[] cf) for (int i = 0; i < count; i++) r[i] = cf[start + i];
                 else Array.Clear(r);   // (a fresh array was all zero)
-                m.Col = r; break;
+                m.Col = r;
+                if (lent) Unlend(m, UiLend.Col, had, count, 4);
+                break;
             }
             case VertexAttribute.TexCoord0:
             {
-                var r = Owned(m.Uv0, count);
+                if (LentSame(m, UiLend.Uv0, m.Uv0, src, start, count)) break;
+                bool lent = IsLent(m, UiLend.Uv0); int had = m.Uv0?.Length ?? 0;
+                var r = Owned(lent ? null : m.Uv0, count);
                 // menu-speed hop fix: the elements by field stores (were new Vector4(v2.x, v2.y, 0, 0) / new Vector4(v3.x, v3.y, v3.z, 0): an
                 // interpreted constructor call per vertex)
                 bool chk = HopCheck.On;
@@ -393,7 +459,9 @@ static class RenderIcalls
                 else if (start >= 0 && src is Vector3[] a3) for (int i = 0; i < count; i++) { var v3 = a3[start + i]; r[i] = Um.V4(v3.x, v3.y, v3.z, 0f); if (chk) HopCheck.V4(HopCheck.CopyV4, r[i], new Vector4(v3.x, v3.y, v3.z, 0)); }
                 else if (start >= 0 && src is Vector4[] a4) Array.Copy(a4, start, r, 0, count);
                 else for (int i = 0; i < count; i++) r[i] = src.GetValue(start + i) switch { Vector2 v2 => new Vector4(v2.x, v2.y, 0, 0), Vector3 v3 => new Vector4(v3.x, v3.y, v3.z, 0), Vector4 v4 => v4, _ => default };
-                m.Uv0 = r; break;
+                m.Uv0 = r;
+                if (lent) Unlend(m, UiLend.Uv0, had, count, 16);
+                break;
             }
             case VertexAttribute.TexCoord1 when Render.K13Looks.Sdf:
             {   // kit #13 looks (SHEPHERD_K13_SDF=1): TMP's per-glyph scale rides in uv2 (x: the face / outline uv pack, y: the scale, < 0 = bold);
@@ -410,8 +478,12 @@ static class RenderIcalls
                 bool data = false;
                 if (src is Vector4[] t4 && start >= 0) { for (int i = 0; i < count && !data; i++) { var t = t4[start + i]; data = t.z != 0f || t.w != -1f; } }
                 if (!data) { m.Tan = null; break; }
-                var r = Owned(m.Tan, count); Array.Copy((Vector4[])src, start, r, 0, count);
-                m.Tan = r; break;
+                if (LentSame(m, UiLend.Tan, m.Tan, src, start, count)) break;
+                bool lent = IsLent(m, UiLend.Tan); int had = m.Tan?.Length ?? 0;
+                var r = Owned(lent ? null : m.Tan, count); Array.Copy((Vector4[])src, start, r, 0, count);
+                m.Tan = r;
+                if (lent) Unlend(m, UiLend.Tan, had, count, 16);
+                break;
             }
         }
         m.Version++;
@@ -520,10 +592,22 @@ static class RenderIcalls
     {
         Render.K12Ui.SetMeshCalls++;
         int kept = 0;
-        if (Render.K12Ui.Same(m.Pos, c.Pos)) kept++; else { c.Pos = (Vector3[])m.Pos.Clone(); Render.K12Ui.ChCloned++; }
-        if (m.Col == null) c.Col = null; else if (Render.K12Ui.Same(m.Col, c.Col)) kept++; else { c.Col = (Color32[])m.Col.Clone(); Render.K12Ui.ChCloned++; }
-        if (m.Uv0 == null) c.Uv0 = null; else if (Render.K12Ui.Same(m.Uv0, c.Uv0)) kept++; else { c.Uv0 = (Vector4[])m.Uv0.Clone(); Render.K12Ui.ChCloned++; }
-        if (m.Tan == null) c.Tan = null; else if (Render.K12Ui.Same(m.Tan, c.Tan)) kept++; else { c.Tan = (Vector4[])m.Tan.Clone(); Render.K12Ui.ChCloned++; }
+        if (UiLend.Share)
+        {   // Runtime/UiLend.cs: the same rule, except that a channel that would be cloned is the mesh's own array, marked lent
+            // (an empty array is never lent: nothing can be written into it), and that a mesh whose channel holds the same bits as the
+            // renderer's array in an array of its own takes the renderer's array (lent) and lets its own go: one copy again
+            if (ReferenceEquals(m.Pos, c.Pos)) kept++; else if (Render.K12Ui.Same(m.Pos, c.Pos)) { kept++; if (m.Pos.Length > 0) { m.Pos = c.Pos; Lend(m, UiLend.Pos, m.Pos); UiLend.Adopted++; } } else { c.Pos = m.Pos; if (m.Pos.Length > 0) { Lend(m, UiLend.Pos, m.Pos); UiLend.Lent++; UiLend.LentBytes += m.Pos.Length * 12L; } Render.K12Ui.ChCloned++; }
+            if (m.Col == null) c.Col = null; else if (ReferenceEquals(m.Col, c.Col)) kept++; else if (Render.K12Ui.Same(m.Col, c.Col)) { kept++; if (m.Col.Length > 0) { m.Col = c.Col; Lend(m, UiLend.Col, m.Col); UiLend.Adopted++; } } else { c.Col = m.Col; if (m.Col.Length > 0) { Lend(m, UiLend.Col, m.Col); UiLend.Lent++; UiLend.LentBytes += m.Col.Length * 4L; } Render.K12Ui.ChCloned++; }
+            if (m.Uv0 == null) c.Uv0 = null; else if (ReferenceEquals(m.Uv0, c.Uv0)) kept++; else if (Render.K12Ui.Same(m.Uv0, c.Uv0)) { kept++; if (m.Uv0.Length > 0) { m.Uv0 = c.Uv0; Lend(m, UiLend.Uv0, m.Uv0); UiLend.Adopted++; } } else { c.Uv0 = m.Uv0; if (m.Uv0.Length > 0) { Lend(m, UiLend.Uv0, m.Uv0); UiLend.Lent++; UiLend.LentBytes += m.Uv0.Length * 16L; } Render.K12Ui.ChCloned++; }
+            if (m.Tan == null) c.Tan = null; else if (ReferenceEquals(m.Tan, c.Tan)) kept++; else if (Render.K12Ui.Same(m.Tan, c.Tan)) { kept++; if (m.Tan.Length > 0) { m.Tan = c.Tan; Lend(m, UiLend.Tan, m.Tan); UiLend.Adopted++; } } else { c.Tan = m.Tan; if (m.Tan.Length > 0) { Lend(m, UiLend.Tan, m.Tan); UiLend.Lent++; UiLend.LentBytes += m.Tan.Length * 16L; } Render.K12Ui.ChCloned++; }
+        }
+        else
+        {
+            if (Render.K12Ui.Same(m.Pos, c.Pos)) kept++; else { c.Pos = (Vector3[])m.Pos.Clone(); Render.K12Ui.ChCloned++; }
+            if (m.Col == null) c.Col = null; else if (Render.K12Ui.Same(m.Col, c.Col)) kept++; else { c.Col = (Color32[])m.Col.Clone(); Render.K12Ui.ChCloned++; }
+            if (m.Uv0 == null) c.Uv0 = null; else if (Render.K12Ui.Same(m.Uv0, c.Uv0)) kept++; else { c.Uv0 = (Vector4[])m.Uv0.Clone(); Render.K12Ui.ChCloned++; }
+            if (m.Tan == null) c.Tan = null; else if (Render.K12Ui.Same(m.Tan, c.Tan)) kept++; else { c.Tan = (Vector4[])m.Tan.Clone(); Render.K12Ui.ChCloned++; }
+        }
         if (Render.K12Ui.SameFlat(c.Idx, m.Sub)) kept++; else { c.Idx = Flatten(m.Sub); Render.K12Ui.ChCloned++; }
         int want = 2 + (m.Col != null ? 1 : 0) + (m.Uv0 != null ? 1 : 0) + (m.Tan != null ? 1 : 0);
         Render.K12Ui.ChKept += kept;
@@ -676,7 +760,8 @@ static class RenderIcalls
     [Icall("UnityEngine.Canvas::GetDefaultCanvasTextMaterial")] static object CTextMat(object[] a) => _uiText ??= NewMaterial(ShaderNamed("UI/Default Font"), "Default UI Text").Managed;
     static UObject _uiDefault, _uiText;
     [Icall("UnityEngine.Canvas::get_pixelRect_Injected")] static object CPixRect(object[] a) { a[1] = new Rect(0, 0, AppIcalls.ScreenW, AppIcalls.ScreenH); return null; }
-    [Icall("UnityEngine.Canvas::get_renderingDisplaySize_Injected")] static object CDisp(object[] a) { a[1] = Um.V2(AppIcalls.ScreenW, AppIcalls.ScreenH); if (HopCheck.On) HopCheck.V2(HopCheck.Vec, (Vector2)a[1], new Vector2(AppIcalls.ScreenW, AppIcalls.ScreenH)); return null; }   // (hop fix: was new Vector2(..))
+    [Icall("UnityEngine.Canvas::get_renderingDisplaySize_Injected")] static object CDisp(object[] a) { a[1] = K15Engine.Churn ? K15Engine.Box(Um.V2(AppIcalls.ScreenW, AppIcalls.ScreenH)) : Um.V2(AppIcalls.ScreenW, AppIcalls.ScreenH);   // (kit 15 churn: one box while the size stays)
+        if (HopCheck.On) HopCheck.V2(HopCheck.Vec, (Vector2)a[1], new Vector2(AppIcalls.ScreenW, AppIcalls.ScreenH)); return null; }   // (hop fix: was new Vector2(..))
     [Icall("UnityEngine.Canvas::UpdateCanvasRectTransform")] static object CUpdRect(object[] a) => null;
     // k4-display: the property bag as before (AutoProps' get/set), plus Unity's immediate root layout on a new factor (SceneRenderer.LayoutRootCanvasNow)
     [Icall("UnityEngine.Canvas::get_scaleFactor")] static object CScale(object[] a) => Objects.Get(a[0])?.Get("scaleFactor") is { } v ? Conv.To(v, typeof(float)) : 1f;
@@ -716,12 +801,25 @@ static class RenderIcalls
         var c = N<NComponent>(a[0]); var root = c == null ? null : RootCanvasOf(c.Go) ?? c;
         return AutoProps.Read(root?.Managed ?? a[0], "referencePixelsPerUnit", typeof(float));
     }
-    [Icall("UnityEngine.Canvas::get_renderMode")] static object CRenderMode(object[] a)
+    [Icall("UnityEngine.Canvas::get_renderMode")] static object CRenderMode(object[] a) => K15Engine.Churn ? K15Engine.Box(CRenderMode0(a)) : CRenderMode0(a);   // (kit 15 churn: one box per value)
+    static object CRenderMode0(object[] a)
     {
-        if (!K9Fidelity.FixCanvas) return AutoProps.Read(a[0], "renderMode", typeof(RenderMode));
+        if (!K9Fidelity.FixCanvas) return RenderModeOf(a[0]);
         var c = N<NComponent>(a[0]); var root = c == null ? null : RootCanvasOf(c.Go) ?? c;
-        var m = AutoProps.Read(root?.Managed ?? a[0], "renderMode", typeof(RenderMode));
+        var m = RenderModeOf(root?.Managed ?? a[0]);
         return m is RenderMode rm && rm == RenderMode.ScreenSpaceCamera && root != null && root.Get("worldCamera") == null ? RenderMode.ScreenSpaceOverlay : m;
+    }
+    /// <summary>AutoProps.Read(o, "renderMode", RenderMode); kit 15 engine (churn): a stored int / RenderMode in range answered with its shared box
+    /// (Conv.To made a new enum box from the stored int every call -- the same value).</summary>
+    static object RenderModeOf(object o)
+    {
+        if (K15Engine.Churn)
+        {
+            var raw = Objects.Get(o)?.Get("renderMode");
+            if (raw is int i && i >= 0 && i <= 2) return K15Engine.Box((RenderMode)i);
+            if (raw is RenderMode rm) return K15Engine.Box(rm);
+        }
+        return AutoProps.Read(o, "renderMode", typeof(RenderMode));
     }
     [Icall("UnityEngine.Canvas::SetExternalCanvasEnabled")] static object CExt(object[] a) => null;
 

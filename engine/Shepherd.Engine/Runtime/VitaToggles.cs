@@ -258,9 +258,9 @@ public static partial class VitaToggles
     /// <summary>Lifecycle.For (once per type): the Settings menu's controller (its Start: the menu is open, the Reset-All watch begins) and
     /// the Graphics tab (its Start builds the rows).</summary>
 #if SHEPHERD_NO_K12MENUSB
-    public static bool Watches(Type t) => (On || FsFixed) && (t.FullName == GfxType || t.FullName == MenuType);
+    public static bool Watches(Type t) => ((On || FsFixed || GfxLock) && (t.FullName == GfxType || t.FullName == MenuType)) || K15Quote.Watches(t) || PauseWatched(t);   // (kit 15.1: the graphics lock, the Pause Menu)
 #else
-    public static bool Watches(Type t) => ((On || FsFixed) && (t.FullName == GfxType || t.FullName == MenuType)) || K12View.Watches(t);
+    public static bool Watches(Type t) => ((On || FsFixed || GfxLock) && (t.FullName == GfxType || t.FullName == MenuType)) || K12View.Watches(t) || K15Quote.Watches(t) || PauseWatched(t);   // (kit 15 fixes: the quote screen; kit 15.1: the graphics lock, the Pause Menu)
 #endif
 
     /// <summary>Lifecycle's Start pass, right after the Start of a watched type: UISettingsMenuController (the Settings menu opened) or
@@ -268,11 +268,14 @@ public static partial class VitaToggles
     /// made it (one WRN line).</summary>
     public static void AfterStart(object o)
     {
+        if (K15Quote.Watches(o.GetType())) { K15Quote.AfterStart(o); return; }   // kit 15 fixes: the loading quotes' panel (Zoom the loading quotes)
+        if (PauseWatched(o.GetType())) { PauseStart((Component)o); return; }   // kit 15.1: the Pause Menu's Settings / Photo Mode / Twitch greyed
 #if !SHEPHERD_NO_K12MENUSB
         if (K12View.Watches(o.GetType())) { K12View.AfterStart(o); return; }   // kit #12: LetterBox (the Cutscene bars row)
 #endif
         if (o.GetType().FullName == MenuType) { MenuStart((Component)o); return; }
         if (FsFixed) FixFullscreenRow((MonoBehaviour)o);
+        if (GfxLock) FixGfxRows((MonoBehaviour)o);   // kit 15.1: VSync On / Target Frame Rate 60, greyed
         if (!On) return;
 #if !SHEPHERD_NO_K12MENUSB
         if (K12Layout && _k12Panel != null) return;   // kit #12: the rows live in the PS Vita tab (built at its first show: K12TabShow)
@@ -297,6 +300,7 @@ public static partial class VitaToggles
         if (Live) CheckReset();   // (a menu closed and a new one opened within a second: the old one's Reset All, if any, first)
         _menu = menu; _gameAsm ??= menu.GetType().Assembly;
         if (FsFixed) FixFullscreenData();
+        if (GfxLock) FixGfxData();   // kit 15.1
         _gfxData = GraphicsData();
         _next = Time.Realtime + 1.0;
         Live = true;
@@ -827,6 +831,7 @@ public static partial class VitaToggles
         // row of the tab, and the once-a-second pass alone left this one selectable for up to a second (OnFsChanged guards the value even
         // then). One property read a frame while the Settings menu is open; it only ever greys.
         if (_fsRow != null && _fsRow.interactable) SetInteractable(_fsRow, false);
+        if (GfxLock || PauseGrey) K151Tick();   // kit 15.1: the graphics lock's rows and the Pause Menu's buttons, the same rule
 #if !SHEPHERD_NO_K12MENUSB
 #if !SHEPHERD_EBOOT
         if (K12Dump.Dir != null) K12Dump.Tick(_menu);   // kit #12 (Mac / tools only): the Settings menu's tree at the listed frames
@@ -840,12 +845,14 @@ public static partial class VitaToggles
         if (now < _next) return;
         _next = now + 1.0;
         bool reset = CheckReset();
+        if (reset && GfxLock) FixGfxData();   // kit 15.1: the game's Reset All made a new Graphics setting (VSync Off by default)
         if (_menu == null)
         {   // the Settings menu closed (its last Reset All, if any, taken above)
             Live = false; _menu = null; _tog = _speed = _clock = _ovl = null; _togRow = _speedRow = _ovlRow = null; _clockText = _clockHelper = _gfxData = null;
             _rearTog = _paceTog = _bakSel = null; _rearRow = _paceRow = _bakRow = null;   // kit #8
             K10Forget();                                                                   // kit #10
             _fsSel = null; _fsRow = null;
+            K151Forget();   // kit 15.1
 #if !SHEPHERD_NO_K12MENUSB
             K12ForgetRows(false);                                                          // kit #12
 #endif

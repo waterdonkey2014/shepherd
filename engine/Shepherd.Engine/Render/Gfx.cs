@@ -12,11 +12,11 @@ public sealed unsafe class Gfx : IRenderBackend
     public string Name => Backends.SdlName;
     public RenderStats Stats { get; } = new();   // SDL batches internally; only DrawsIn/Tris are known here
     readonly RenderStats _cur = new();
-    public Gfx(int w, int h, bool headless, string title = "Shepherd — Cult of the Lamb")
+    public Gfx(int w, int h, bool headless, string title = null)
     {
         W = w; H = h; Headless = headless;
         if (!SDL_Init(INIT_VIDEO | INIT_EVENTS | INIT_GAMEPAD)) throw new Exception("SDL_Init: " + Error);
-        Window = SDL_CreateWindow(title, w, h, headless ? WINDOW_HIDDEN : WINDOW_RESIZABLE);
+        Window = SDL_CreateWindow(title ?? Runtime.AppInfo.Title, w, h, headless ? WINDOW_HIDDEN : WINDOW_RESIZABLE);
         if (Window == IntPtr.Zero) throw new Exception("SDL_CreateWindow: " + Error);
         Renderer = SDL_CreateRenderer(Window, null);
         if (Renderer == IntPtr.Zero) throw new Exception("SDL_CreateRenderer: " + Error);

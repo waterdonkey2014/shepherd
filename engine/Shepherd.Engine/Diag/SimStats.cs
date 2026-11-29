@@ -96,7 +96,7 @@ public static class SimStats
     /// (Integration review: the device master switch SHEPHERD_K11_DEVICE=0 turns this off too -- the host also writes SHEPHERD_K11_PLAYER=0 whenever its
     /// player build is off, so the C half and this half always agree.)</summary>
     public static readonly bool Player = Environment.GetEnvironmentVariable("SHEPHERD_K11_PLAYER") == "1" && Environment.GetEnvironmentVariable("SHEPHERD_K11_DEVICE") != "0";
-    static bool Keep(int f) => !Player || (f >= From && f <= To) || f == 1 || f == HeapAt;
+    static bool Keep(int f) => !(Player || VitaHost.K144Quiet) || (f >= From && f <= To) || f == 1 || f == HeapAt;   // (kit 14.4 logic: a quiet start -- a plain one -- keeps the window's rows only, as kit #11's player build: no row list growing to ~8,192 rows / ~0.3 MiB of the GC heap by the fight)
     /// <summary>(kit #11 review fix) The frame whose counters <see cref="Before"/> took (-1 none): <see cref="After"/> adds a row only for it. A
     /// relative window (m+N) learns its frames from MenuClock.After, which runs BETWEEN Before and After -- so until the Main Menu is seen,
     /// Before takes the counters of every frame (the menu may arrive in it: an m+0 window / heap frame starts there), and After never builds a
@@ -107,7 +107,7 @@ public static class SimStats
     {
         if (!On) return;
         _cur = frame;
-        if (frame == From) { _winStart = (Minor, Major); ProfMarks.WindowStart(); Render.MtRender.WindowStart(); }
+        if (frame == From) { _winStart = (Minor, Major); ProfMarks.WindowStart(); Render.MtRender.WindowStart(); Render.K142Menu.WindowStart(); }   // (kit 14.2 menu: the rows' window line; off: one bool test)
         if (!Keep(frame) && !((FromAt.Rel || HeapAtAt.Rel) && MenuClock.MenuFrame < 0)) { _snap = -1; if (GcPause) _pause0 = PauseUs(); return; }   // (kit #11 player build: the pause only)
         _snap = frame;
         _f0 = Stopwatch.GetTimestamp(); _a0 = GC.GetAllocatedBytesForCurrentThread(); _gMinor0 = Minor; _gMajor0 = Major;
@@ -116,7 +116,7 @@ public static class SimStats
 
     public static void After(int frame)
     {
-        if (!On) return;
+        if (!On || _ended) return;
         if (!Keep(frame) || _snap != frame)
         {   // (kit #11 player build: outside the window only the frame's GC pause and the Main Menu stamp -- no row)
             float g = GcPause ? (uint)(PauseUs() - _pause0) / 1000f : 0f;
@@ -131,8 +131,9 @@ public static class SimStats
         if (frame == To) ProfMarks.WindowEnd();
         if (frame >= From && frame <= To) Render.MtRender.WindowFrame();
         if (frame == To) Render.MtRender.WindowEnd();   // menu-speed multicore stage: [mt] lines (render thread busy / main thread waits; SHEPHERD_MT_CPU=1 per-thread CPU)
+        if (frame == To) Render.K142Menu.WindowEnd(From, To);   // kit 14.2 menu: what canvas batching / animated UI did inside the window (both off: one bool test)
         bool keepRow = RowCap <= 0 || Rows.Count < RowCap || (frame >= From && frame <= To);
-        if (keepRow) Rows.Add((frame, Ms(t1 - _f0), Ms(Render.SceneRenderer.LastFrameTicks), a1 - _a0, Minor - _gMinor0, Major - _gMajor0));
+        if (keepRow) Rows.Add((frame, Ms(t1 - _f0 - VitaHost.JoinTicks), Ms(Render.SceneRenderer.LastFrameTicks), a1 - _a0 - VitaHost.JoinAlloc, Minor - _gMinor0, Major - _gMajor0));   // (kit 14.4 logic: a heartbeat sent at the render join is a diagnostic, kept out of the frame's row -- its time and its bytes -- as the frame-end ones were; 0 otherwise)
         if (GcPause && keepRow)
         {   // (a plain array beside Rows: no new value-tuple instantiation in the eboot)
             int k = Rows.Count - 1;
@@ -229,12 +230,152 @@ public static class SimStats
         : $"CoreCLR {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}";
 
     /// <summary>End of the run (Boot): startup summary, the whole-boot table, the assembly list.</summary>
+    /// <summary>Kit 15 memdive (vita/notes/kit15-memdive.md, "End-of-run reports never run out of memory"; SHEPHERD_K15_REPORTS=1|0, default ON, 0 =
+    /// kit 14.4's End below): the same lines and the same files, made without one large object. A clean session ended red here on the device:
+    /// with the GC heap at its cap the frames table's 4,096-character pieces (strings over sgen's 8,000-byte small-object limit), the
+    /// sorted copy of every frame time and the assembly list's builder each needed a new 1 MiB large-object section that the pool no longer had.
+    /// Now: the table and the assembly list go row by row through a small writer; the distribution sorts the rows in place AFTER the table is
+    /// written (the same values in the same ascending order: the same mean, percentiles and maximum). A report that still finds no room says so
+    /// in one line and the run goes on to its END.</summary>
+    internal static readonly bool K15 = Environment.GetEnvironmentVariable("SHEPHERD_K15_REPORTS") != "0";
+    /// <summary>SHEPHERD_K15_REPORTS=check (a test arm; room is not its concern): the new path's files and its distribution line against the old
+    /// path's, made from the same rows in the same run -- one [k15] line each, "equal" or the first difference.</summary>
+    internal static readonly bool K15Check = Environment.GetEnvironmentVariable("SHEPHERD_K15_REPORTS") == "check";
+#if !SHEPHERD_EBOOT
+    static string OldFramesTable()
+    {
+        var sb = new StringBuilder(GcPause ? "frame\tms\trender_ms\talloc_bytes\tminor_gcs\tmajor_gcs\tgc_pause_ms\n" : "frame\tms\trender_ms\talloc_bytes\tminor_gcs\tmajor_gcs\n");
+        for (int i = 0; i < Rows.Count; i++)
+        {
+            var r = Rows[i];
+            sb.Append(r.f).Append('\t').Append(r.ms.ToString("F3")).Append('\t').Append(r.render.ToString("F3")).Append('\t').Append(r.alloc).Append('\t').Append(r.minor).Append('\t').Append(r.major);
+            if (GcPause) sb.Append('\t').Append(_gcMs[i].ToString("F3"));
+            sb.Append('\n');
+        }
+        return sb.ToString();
+    }
+    /// <summary>The check arm's reference: kit 14.4's End lines (its expressions, copied; nothing logged) after the lines already in Out, and its assemblies.txt.</summary>
+    static string OldTexts(out string asmText)
+    {
+        var o = new List<string>(Out);
+        if (Player) o.Add("player build (SHEPHERD_K11_PLAYER=1): rows only inside the window " + From + ".." + To + " + frame 1 / the heap frame -- 'all frames' and simstats-frames.tsv cover those; SHEPHERD_K11_PLAYER=0 = every frame (kit #10)");
+        else if (VitaHost.K144Quiet) o.Add("quiet diagnostics (kit 14.4, a plain start or SHEPHERD_K144_DIAG=quiet): rows only inside the window " + From + ".." + To + " + frame 1 / the heap frame -- 'all frames' and simstats-frames.tsv cover those; SHEPHERD_K144_DIAG=0 = every frame (kit 14.3)");
+        o.Add($"startup: Main entered {_mainUtc:yyyy-MM-ddTHH:mm:ss.fff}Z (unix ms {new DateTimeOffset(_mainUtc).ToUnixTimeMilliseconds()}); asset layer up +{_assetsMs:F0} ms; " +
+              $"frame 1 done +{_frame1Ms:F0} ms; Main Menu scene present at frame {_menuSceneFrame} (+{_menuSceneMs:F0} ms); run total +{SinceMain:F0} ms over {Rows.Count} frames; " +
+              $"all frames {Dist(Rows.Select(r => r.ms))}; allocated over the run {Rows.Sum(r => r.alloc) / 1048576.0:F1} MiB (main thread, frames only); GCs {Minor} minor + {Major} major" + (GcPause ? "; GC pauses in the frames " + PauseSum().ToString("F0") + " ms (stop-the-world)" : ""));
+        if (MenuProbe.On) o.Add($"menu: last probe selected='{MenuProbe.LastSelected}' label='{MenuProbe.LastLabel}'");
+        var asm = new StringBuilder("# assemblies loaded at exit: name\tversion\tfile_bytes\tlocation\n");
+        long total = 0; int n = 0;
+        foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (a.IsDynamic) continue;
+            var loc = a.Location; long len = 0; try { if (!string.IsNullOrEmpty(loc)) len = new FileInfo(loc).Length; } catch { }
+            total += len; n++;
+            var an = a.GetName(); asm.Append(an.Name).Append('\t').Append(an.Version).Append('\t').Append(len).Append('\t').Append(loc).Append('\n');
+        }
+        asmText = asm.ToString();
+        o.Add($"assemblies loaded: {n}, {MiB(total)} of DLL files (IL + metadata; per-assembly IL bytes: vita/v6/tools/AsmSize) -> runtime/logs/assemblies.txt");
+        var sb = new StringBuilder(); foreach (var l in o) sb.Append(l).Append(Environment.NewLine);
+        return RunMs(sb.ToString());
+    }
+    /// <summary>"run total +N ms" with N masked (no Regex: loading its assembly here would change assemblies.txt).</summary>
+    static string RunMs(string t)
+    {
+        int i = t.IndexOf("run total +", StringComparison.Ordinal); if (i < 0) return t;
+        int j = i + 11; while (j < t.Length && char.IsAsciiDigit(t[j])) j++;
+        return t.Substring(0, i + 11) + "(masked)" + t.Substring(j);
+    }
+    internal static void CheckLine(string what, string want, string got)
+    {
+        if (want == got) { Log.Info($"[k15] reports CHECK: {what}: equal ({want.Length:N0} characters)"); return; }
+        int i = 0; while (i < want.Length && i < got.Length && want[i] == got[i]) i++;
+        Log.Info($"[k15] reports CHECK: FAIL {what}: differs at character {i:N0} (old {want.Length:N0}, new {got.Length:N0} characters)");
+    }
+#endif
+    static void EndK15()
+    {
+        try
+        {
+            var dir = Program.LogDir; int n = Rows.Count;
+#if !SHEPHERD_EBOOT
+            string oldTable = K15Check ? OldFramesTable() : null, oldDist = K15Check ? Dist(Rows.Select(r => r.ms)) : null;
+            string oldAsm = null, oldTxt = K15Check ? OldTexts(out oldAsm) : null;   // (verify round: simstats.txt and assemblies.txt too)
+#endif
+            using (var w = new StreamWriter(Path.Combine(dir, "simstats-frames.tsv"), false))
+            {
+                w.Write(GcPause ? "frame\tms\trender_ms\talloc_bytes\tminor_gcs\tmajor_gcs\tgc_pause_ms\n" : "frame\tms\trender_ms\talloc_bytes\tminor_gcs\tmajor_gcs\n");
+                for (int i = 0; i < n; i++)
+                {
+                    var r = Rows[i];
+                    w.Write(r.f.ToString()); w.Write('\t'); w.Write(r.ms.ToString("F3")); w.Write('\t'); w.Write(r.render.ToString("F3")); w.Write('\t'); w.Write(r.alloc.ToString()); w.Write('\t');
+                    w.Write(r.minor.ToString()); w.Write('\t'); w.Write(r.major.ToString());
+                    if (GcPause) { w.Write('\t'); w.Write(_gcMs[i].ToString("F3")); }
+                    w.Write('\n');
+                }
+            }
+            long alloc = 0; for (int i = 0; i < n; i++) alloc += Rows[i].alloc;
+            double pause = GcPause ? PauseSum() : 0;   // (before the sort: _gcMs is in frame order; a sum, so the order does not matter)
+            string dist = "n/a";
+            if (n > 0)
+            {
+                _ended = true;   // (the rows leave frame order here: nothing reads them by frame after this)
+                Rows.Sort(static (x, y) => x.ms.CompareTo(y.ms));
+                double sum = 0; for (int i = 0; i < n; i++) sum += Rows[i].ms;
+                double Pq(double q) => Rows[Math.Min(n - 1, (int)Math.Round(q * (n - 1)))].ms;
+                dist = $"mean {sum / n:F2} p50 {Pq(0.5):F2} p95 {Pq(0.95):F2} p99 {Pq(0.99):F2} max {Rows[n - 1].ms:F2} ms (n={n})";
+            }
+#if !SHEPHERD_EBOOT
+            if (K15Check) { CheckLine("simstats-frames.tsv", oldTable, File.ReadAllText(Path.Combine(dir, "simstats-frames.tsv"))); CheckLine("the all-frames distribution", oldDist, dist); }
+#endif
+            if (Player) W("player build (SHEPHERD_K11_PLAYER=1): rows only inside the window " + From + ".." + To + " + frame 1 / the heap frame -- 'all frames' and simstats-frames.tsv cover those; SHEPHERD_K11_PLAYER=0 = every frame (kit #10)");
+            else if (VitaHost.K144Quiet) W(QuietLine());
+            W($"startup: Main entered {_mainUtc:yyyy-MM-ddTHH:mm:ss.fff}Z (unix ms {new DateTimeOffset(_mainUtc).ToUnixTimeMilliseconds()}); asset layer up +{_assetsMs:F0} ms; " +
+              $"frame 1 done +{_frame1Ms:F0} ms; Main Menu scene present at frame {_menuSceneFrame} (+{_menuSceneMs:F0} ms); run total +{SinceMain:F0} ms over {n} frames; " +
+              $"all frames {dist}; allocated over the run {alloc / 1048576.0:F1} MiB (main thread, frames only); GCs {Minor} minor + {Major} major" + StartupTail(pause));
+            if (MenuProbe.On) W($"menu: last probe selected='{MenuProbe.LastSelected}' label='{MenuProbe.LastLabel}'");
+            long total = 0; int na = 0;
+            using (var w = new StreamWriter(Path.Combine(dir, "assemblies.txt"), false))
+            {
+                w.Write("# assemblies loaded at exit: name\tversion\tfile_bytes\tlocation\n");
+                foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (a.IsDynamic) continue;
+                    var loc = a.Location; long len = 0; try { if (!string.IsNullOrEmpty(loc)) len = new FileInfo(loc).Length; } catch { }
+                    total += len; na++;
+                    var an = a.GetName(); w.Write(an.Name); w.Write('\t'); w.Write(an.Version?.ToString()); w.Write('\t'); w.Write(len.ToString()); w.Write('\t'); w.Write(loc); w.Write('\n');
+                }
+            }
+            W($"assemblies loaded: {na}, {MiB(total)} of DLL files (IL + metadata; per-assembly IL bytes: vita/v6/tools/AsmSize) -> runtime/logs/assemblies.txt");
+            File.WriteAllLines(Path.Combine(dir, "simstats.txt"), Out);
+#if !SHEPHERD_EBOOT
+            if (K15Check) { CheckLine("assemblies.txt", oldAsm, File.ReadAllText(Path.Combine(dir, "assemblies.txt"))); CheckLine("simstats.txt (the run's total ms masked: read at another moment)", oldTxt, RunMs(File.ReadAllText(Path.Combine(dir, "simstats.txt")))); }
+#endif
+        }
+        catch (OutOfMemoryException) { EndRefused("the frame statistics (simstats)"); }
+        catch (Exception e) { Log.Exception(e, "SimStats.End"); }
+    }
+    static string QuietLine() => "quiet diagnostics (kit 14.4, a plain start or SHEPHERD_K144_DIAG=quiet): rows only inside the window " + From + ".." + To + " + frame 1 / the heap frame -- 'all frames' and simstats-frames.tsv cover those; SHEPHERD_K144_DIAG=0 = every frame (kit 14.3)";
+    static string StartupTail(double pauseSum) => (GcPause ? "; GC pauses in the frames " + pauseSum.ToString("F0") + " ms (stop-the-world)" : "");
+    static bool _ended;
+    /// <summary>One line for a report that found no room (nothing built for it: a constant text and the report's name).</summary>
+    internal static void EndRefused(string what)
+    {
+        EndRefusals++;
+        try { Log.Info("[k15] end report NOT MADE -- no room for it with the GC heap at its cap (not a failure of the run): " + what); } catch (OutOfMemoryException) { }
+    }
+    internal static int EndRefusals;
+
     public static void End()
     {
         if (!On) return;
+#if SHEPHERD_EBOOT
+        EndK15();   // (the eboots carry the new path only: the same bytes -- the Mac's SHEPHERD_K15_REPORTS=check arm compares the two; code room)
+#else
+        if (K15) { EndK15(); return; }
         try
         {
             if (Player) W("player build (SHEPHERD_K11_PLAYER=1): rows only inside the window " + From + ".." + To + " + frame 1 / the heap frame -- 'all frames' and simstats-frames.tsv cover those; SHEPHERD_K11_PLAYER=0 = every frame (kit #10)");
+            else if (VitaHost.K144Quiet) W("quiet diagnostics (kit 14.4, a plain start or SHEPHERD_K144_DIAG=quiet): rows only inside the window " + From + ".." + To + " + frame 1 / the heap frame -- 'all frames' and simstats-frames.tsv cover those; SHEPHERD_K144_DIAG=0 = every frame (kit 14.3)");
             W($"startup: Main entered {_mainUtc:yyyy-MM-ddTHH:mm:ss.fff}Z (unix ms {new DateTimeOffset(_mainUtc).ToUnixTimeMilliseconds()}); asset layer up +{_assetsMs:F0} ms; " +
               $"frame 1 done +{_frame1Ms:F0} ms; Main Menu scene present at frame {_menuSceneFrame} (+{_menuSceneMs:F0} ms); run total +{SinceMain:F0} ms over {Rows.Count} frames; " +
               $"all frames {Dist(Rows.Select(r => r.ms))}; allocated over the run {Rows.Sum(r => r.alloc) / 1048576.0:F1} MiB (main thread, frames only); GCs {Minor} minor + {Major} major" + (GcPause ? "; GC pauses in the frames " + PauseSum().ToString("F0") + " ms (stop-the-world)" : ""));
@@ -266,5 +407,6 @@ public static class SimStats
             File.WriteAllLines(Path.Combine(dir, "simstats.txt"), Out);
         }
         catch (Exception e) { Log.Exception(e, "SimStats.End"); }
+#endif
     }
 }

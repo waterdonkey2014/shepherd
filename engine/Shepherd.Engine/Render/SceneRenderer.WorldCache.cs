@@ -138,6 +138,62 @@ public static partial class SceneRenderer
             return _order;
         }
         static bool EnabledOrig(NRenderer r) => !(r.Get("enabled") is { } en && !(en is bool eb ? eb : (bool)Conv.To(en, typeof(bool))));
+
+        // ---- kit 14.3 prep (SceneRenderer.K143Prep.cs): the same reads as the accessors above, made without any write (any thread, while the
+        // world is not written; never with HotCfg.Check, whose comparisons the accessors make): false = an accessor would write (re-read the bag,
+        // look a record up, resolve a LazyRef), and the pass reads the renderer itself ----
+        /// <summary><see cref="Kind"/> and <see cref="Enabled"/>.</summary>
+        internal bool PeekKindEnabled(NRenderer r, out int kind, out bool en)
+        {
+            kind = _kind; en = _en;
+            return ReferenceEquals(_managed, r.Managed) && _ver == r.PropsVer && (_valid & VEn) != 0;
+        }
+        /// <summary><see cref="Sprite"/> + <see cref="NSpriteOf"/>, <see cref="Color"/>, <see cref="Flips"/>, <see cref="Material"/> (the kept
+        /// sharedMaterials' first entry in m0): a SpriteRenderer's reads up to its cull, in the pass's order. The caller checked PeekKindEnabled.</summary>
+        internal bool PeekSprite(out Sprite sp, out NSprite ns, out Color col, out bool fx, out bool fy, out NMaterial mat, out Material m0, out Assets.LazyRef lr)
+        {
+            sp = _sp; ns = _ns; fx = _fx; fy = _fy; mat = _mat; col = _hasCol ? _col : Um.White; lr = null;
+            var sh = _shared; m0 = sh != null && sh.Length > 0 ? sh[0] : null;
+            const ushort need = VSp | VCol | VFl | VSh;
+            if ((_valid & need) != need) return false;
+            if (_spLive)
+            {   // (Sprite's LazyRef, resolved every frame: RefTo = the loader's ResolveRef = LazyRef.Resolve, its memo when current)
+                lr = _sv as Assets.LazyRef;
+                if (lr == null || Conv.ResolveRef == null || !lr.Peek(out var u)) return false;
+                sp = u as Sprite;
+            }
+            if (sp is null) return false;
+            if (!(ns != null && ReferenceEquals(sp, ns.Managed) && Bound(ns, sp))) return false;
+            return sh != null && _matSet && ReferenceEquals(m0, _m0) && (m0 is null || mat != null && Bound(mat, m0));
+        }
+        /// <summary><see cref="Blend"/>, <see cref="Layer"/> and <see cref="Order"/> of a kept SpriteRenderer (the shader name the blend was read for in sn).</summary>
+        internal bool PeekKept(NMaterial mat, out uint blend, out string sn, out float layer, out float order)
+        {
+            sn = mat?.ShaderName ?? "Sprites/Default"; blend = _blend; layer = _layer; order = _order;
+            const ushort need = VOrd | VLay;
+            return ReferenceEquals(sn, _shName) && (_valid & need) == need && ReferenceEquals(SortingLayerValue, _layFn) && Assets.Loader.SortingLayers.Count == _layN;
+        }
+
+#if !SHEPHERD_NO_K144CPREP
+        // ---- kit 14.4 cprep (vita/shepherd/k144_cprep.c): the three Peek methods above are what the native drawing prep does on these fields
+        // (a change to one of them is a change to the C file); the records an item made there needs are handed back from here ----
+        /// <summary>Where the native drawing prep reads this record's fields (Native/K144Off.cs).</summary>
+        internal static unsafe void K144Layout(int* L)
+        {
+            var w = new WCache();
+            L[K144Off.WVer] = K144Off.Of(w, ref w._ver); L[K144Off.WValid] = K144Off.Of(w, ref w._valid); L[K144Off.WKind] = K144Off.Of(w, ref w._kind); L[K144Off.WEn] = K144Off.Of(w, ref w._en);
+            L[K144Off.WSplive] = K144Off.Of(w, ref w._spLive); L[K144Off.WHascol] = K144Off.Of(w, ref w._hasCol); L[K144Off.WFx] = K144Off.Of(w, ref w._fx); L[K144Off.WFy] = K144Off.Of(w, ref w._fy);
+            L[K144Off.WManaged] = K144Off.Of(w, ref w._managed); L[K144Off.WSv] = K144Off.Of(w, ref w._sv); L[K144Off.WSp] = K144Off.Of(w, ref w._sp); L[K144Off.WNs] = K144Off.Of(w, ref w._ns);
+            L[K144Off.WCol] = K144Off.Of(w, ref w._col); L[K144Off.WShared] = K144Off.Of(w, ref w._shared); L[K144Off.WM0] = K144Off.Of(w, ref w._m0); L[K144Off.WMat] = K144Off.Of(w, ref w._mat);
+            L[K144Off.WMatset] = K144Off.Of(w, ref w._matSet); L[K144Off.WShname] = K144Off.Of(w, ref w._shName); L[K144Off.WBlend] = K144Off.Of(w, ref w._blend); L[K144Off.WOrder] = K144Off.Of(w, ref w._order);
+            L[K144Off.WLayer] = K144Off.Of(w, ref w._layer); L[K144Off.WLayfn] = K144Off.Of(w, ref w._layFn); L[K144Off.WLayn] = K144Off.Of(w, ref w._layN); L[K144Off.WPassidx] = K144Off.Of(w, ref w.PassIdx);
+        }
+        /// <summary>The sprite record and the material record <see cref="PeekSprite"/> answered with (the native prep validated them in the same call).</summary>
+        internal NSprite K144Ns => _ns;
+        internal NMaterial K144Mat => _mat;
+        /// <summary>The valid bits' values the C code tests (VEn 1, VSp 2, VCol 4, VFl 8, VSh 16, VOrd 32, VLay 64).</summary>
+        internal const int K144ValidBits = VEn | VSp << 4 | VCol << 8 | VFl << 12 | VSh << 16 | VOrd << 20 | VLay << 24;
+#endif
     }
 
     /// <summary>Objects.Get(u) would return n: n is alive and u's m_CachedPtr is n's block (Bind sets both, Kill clears both; a live record's

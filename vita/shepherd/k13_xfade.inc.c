@@ -56,6 +56,16 @@ typedef struct {
 	int state [2][3];          /* per display buffer: the box it holds: a, b, w (state [i][0] = -1: unknown) */
 	int negctl;                /* SHEPHERD_K13_XFADE_NEGCTL=1 (TEST ONLY): one byte of every blended box flipped -- the check must FAIL */
 	unsigned seeded, segs_shown, fades, box_draws, blends, decodes, decode_us_max, box_us_max, check_out_bad, check_box_bad, bad_decode;
+	/* device kit 14.1 (below, "THE EMBLEMS MOVE") */
+	int move;                                     /* 1 = the box plays each emblem's take (every allowed emblem has one) */
+	char mfile [K13XF_MAX][48]; unsigned mck [K13XF_MAX];   /* the takes (XFADE.txt "motion" lines) */
+	unsigned mJ [K13XF_MAX];                      /* pictures per take */
+	const unsigned *midx [K13XF_MAX];             /* each take's index in the VRAM block: off, len | key, CRC-32 per picture */
+	const unsigned char *mz [K13XF_MAX];          /* each take's data in the VRAM block */
+	int tk_em [2]; unsigned tk_pic [2];          /* the take buffers (scratch [0] / [1]): the emblem and picture each holds (-1: none) */
+	int st_pic [2];                               /* per display buffer: the take picture its box holds (with state [buf] = (emblem, -1, 0)); -1 = unknown */
+	unsigned mbytes, mv_full, mv_incr, mv_starts, mv_wraps, mv_decode_us_max;
+	unsigned mload_read_us, mload_ck_us, mv_pmax;  /* (review) the takes' read + checksum time on the main thread; the highest take picture shown */
 } K13Xfade;
 static K13Xfade g_k13xf;
 
@@ -94,6 +104,9 @@ static int k13xf_read (const K11Set *s, const char *dir)
 	}
 	const char *groups = getenv ("SHEPHERD_K13_XFADE_GROUPS");
 	int ver = 0, skipped = 0;
+	char mo_name [2 * K13XF_MAX][32], mo_file [2 * K13XF_MAX][48];   /* kit 14.1: the takes' lines, matched to the allowed emblems below */
+	unsigned mo_ck [2 * K13XF_MAX];
+	int mo_n = 0;
 	for (char *line = (char *) data, *nl; line && *line; line = nl) {
 		nl = strchr (line, '\n');
 		if (nl) *nl++ = 0;
@@ -107,6 +120,10 @@ static int k13xf_read (const K11Set *s, const char *dir)
 		if (sscanf (line, "hold %u", &u1) == 1) { x->hold = u1; continue; }
 		if (sscanf (line, "fade %u", &u1) == 1) { x->fade = u1; continue; }
 		if (sscanf (line, "check %47s %x", b, &ck) == 2) { x->check_ck = ck; continue; }
+		if (sscanf (line, "motion %31s %47s %x", a, b, &ck) == 3) {   /* kit 14.1 (a kit 14 host skips the line: no pattern of its own matches it) */
+			if (mo_n < 2 * K13XF_MAX && !strchr (b, '/') && !strstr (b, "..")) { snprintf (mo_name [mo_n], sizeof mo_name [0], "%s", a); snprintf (mo_file [mo_n], sizeof mo_file [0], "%s", b); mo_ck [mo_n++] = ck; }
+			continue;
+		}
 		if (sscanf (line, "emblem %31s %47s %15s %x", a, b, g, &ck) == 4 && x->n < K13XF_MAX) {
 			if (strchr (b, '/') || strstr (b, "..")) continue;
 			int allowed = !strcmp (g, "base") || (groups && strstr (groups, g));
@@ -139,6 +156,23 @@ static int k13xf_read (const K11Set *s, const char *dir)
 	if (x->fade >= x->hold) x->fade = x->hold / 2;
 	e = getenv ("SHEPHERD_K13_XFADE_NEGCTL");
 	x->negctl = e && !strcmp (e, "1");
+	{   /* kit 14.1: the moving takes -- ASKED FOR (SHEPHERD_K141_XFMOVE=1) and only when every allowed emblem has one (else the stills, one line says why).
+	     * Review (kit 14.1): NOT a default row -- the takes move the emblem's time while everything outside the box is still the frozen-time recording (the
+	     * corner icon's watercolour is time-driven too), a screen the game never shows; until that is solved the takes are a look arm only */
+		const char *mv = getenv ("SHEPHERD_K141_XFMOVE"), *mm = getenv ("SHEPHERD_K141_BOOT");
+		int have = 0;
+		for (int i = 0; i < x->n; i++)
+			for (int j = 0; j < mo_n; j++)
+				if (!strcmp (mo_name [j], x->name [i])) { snprintf (x->mfile [i], sizeof x->mfile [0], "%s", mo_file [j]); x->mck [i] = mo_ck [j]; have++; break; }
+		if ((mv && !strcmp (mv, "0")) || (mm && !strcmp (mm, "0")))
+			LOG ("K141 boot screen emblems: still (SHEPHERD_K141_XFMOVE=0 / SHEPHERD_K141_BOOT=0: kit 14's crossfade of stills)");
+		else if (!(mv && !strcmp (mv, "1"))) {
+			if (mo_n) LOG ("K141 boot screen emblems: still -- the set carries moving takes, a look arm only (SHEPHERD_K141_XFMOVE=1 plays them: the emblems move while the rest "
+			               "of the screen stays the frozen-time recording)");
+		} else if (have < x->n)
+			LOG ("K141 boot screen emblems: still -- %s (%d of %d allowed emblems have a take: vita/tools/bootscreen_xfade.py motion makes them)", mo_n ? "a take is missing" : "the set has no moving takes", have, x->n);
+		else x->move = 1;
+	}
 	e = getenv ("SHEPHERD_K13_XFADE_SEED");
 	if (e && *e) x->seeded = (unsigned) strtoul (e, NULL, 10) | 1u;
 	/* the first emblem: kit #11's draw (or the test's), then shuffled blocks of every allowed emblem, never the same one twice in a row */
@@ -173,12 +207,175 @@ static int k13xf_readat (const char *p, unsigned off, void *dst, unsigned n)
 	sceIoClose (fd);
 	return ok && got == n ? 0 : -1;
 }
+/* ---------------------------------------------------------------- device kit 14.1, track boot (vita/notes/kit14-1-boot.md): THE EMBLEMS MOVE
+ * The emblem's material scrolls its clouds by a global shader time (its speed x its direction x the time). A loading screen between two scenes
+ * has no script left that advances that time, so kit #12's recordings -- made on such a screen -- caught each emblem as a still; the game's
+ * loading screens in play (the script alive) move. With a TAKE per allowed emblem (XFADE.txt "motion" lines, vita/tools/bootscreen_xfade.py
+ * motion: the emblem recorded with the time moving, 30 pictures a second of real time, each picture a zlib run list against the one before it,
+ * keyframes at picture 0 and picture `loop`), the box plays the takes instead of the stills: the first emblem from picture 0 (its fade-in, in
+ * step with the stream's intro) on, every later emblem from its keyframe `loop` when its fade-in begins; the crossfade blends the two takes as
+ * they move. An emblem never loops within its 9 s (its 1 s fade-in + its 8 s), and one shown again starts its take again -- unseen, since it
+ * fades in from another emblem. (A take shorter than loop + fade + hold -- made for a shorter hold -- is refused: the stills, one line.)
+ *  NOT A DEFAULT ROW (kit 14.1 review): only the box moves; outside it the stream is the frozen-time recording, and the corner icon's watercolour is
+ *   time-driven too (MEASURED-M: ~760-800 of its pixels differ between a moving and a frozen run at the same frame), so the screen with the takes
+ *   is one the game never shows. The takes play only when asked for (SHEPHERD_K141_XFMOVE=1): a look arm.
+ *  MEMORY: one VRAM block, as the stills': every allowed take's file whole (its index and its pictures), the two take buffers (the box's RGBA
+ *   each: where the two shown takes are kept current) and the check list; no main RAM. Given back with the screen.
+ *  CPU: a box whose display buffer holds the same take two pictures back gets only the last two pictures' runs, written straight in (MEASURED-M:
+ *   ~140 pixels change a picture); else the take buffer is copied (rows of uncached reads + writes); a fade blends the two take buffers (kit
+ *   #13's blend). The take files are read whole at the screen's start and their checksums taken through the stack (no read back from VRAM) -- on
+ *   the MAIN thread, before the screen's thread starts (its first picture and the engine's boot wait for it: the start line gives both times).
+ *  CHECK (SHEPHERD_K10_BOOTSCREEN_CHECK=1): every shown box = its picture's CRC-32 (the take's index) or the blend's computed again channel by
+ *   channel; outside the box the stream's, as kit #13.
+ * Switches: SHEPHERD_K141_XFMOVE=1 plays the takes (unset, 0, or SHEPHERD_K141_BOOT=0 = kit 14's crossfade of stills); a set without takes, a take that
+ * is not usable (its checksum, its header, the recording it was made for, no keyframe at `loop`, fewer pictures than the schedule) or no VRAM for them
+ * = the stills, one line says why. */
+#define K141_SHM 0x314D4853u   /* "SHM1" */
+#define K141_KEY 0x80000000u   /* an index length's top bit: a keyframe */
+static int k141_read (z_stream *s, void *dst, unsigned n)
+{
+	s->next_out = (Bytef *) dst; s->avail_out = n;
+	while (s->avail_out) {
+		int rc = inflate (s, Z_NO_FLUSH);
+		if (rc == Z_STREAM_END) break;
+		if (rc != Z_OK) return -1;
+	}
+	return s->avail_out ? -1 : 0;
+}
+/* picture p of emblem e's take, its run list written into d1 (the box's rows at pitch q1) and, unless NULL, d2 (pitch q2): writes only (the rows
+ * go through a stack run, d1 / d2 may be VRAM); 0 = ok (the runs inside the box, the stream ended where its last run did, zlib's Adler-32) */
+static int k141_apply (int e, unsigned p, unsigned char *d1, unsigned q1, unsigned char *d2, unsigned q2)
+{
+	K13Xfade *x = &g_k13xf;
+	const unsigned *ie = x->midx [e] + 3u * p;
+	unsigned off = ie [0], len = ie [1] & ~K141_KEY, npx = x->bw * x->bh, pos = 0, nr = 0;
+	unsigned char run [K13XF_RUN * 4u];
+	z_stream s;
+	memset (&s, 0, sizeof s);
+	s.zalloc = k10bs_zalloc; s.zfree = k10bs_zfree; s.opaque = &g_k10bs;
+	g_k10bs.zused = 0;
+	if (inflateInit (&s) != Z_OK) return -1;
+	s.next_in = (Bytef *) (x->mz [e] + off); s.avail_in = len;
+	int ok = k141_read (&s, &nr, 4u) == 0;
+	for (unsigned r = 0; ok && r < nr; r++) {
+		unsigned short sc [2];
+		if (k141_read (&s, sc, 4u) || pos + sc [0] + sc [1] > npx) { ok = 0; break; }
+		pos += sc [0];
+		for (unsigned cnt = sc [1]; ok && cnt;) {
+			unsigned row = pos / x->bw, col = pos % x->bw, n = x->bw - col;
+			if (n > cnt) n = cnt;
+			if (n > K13XF_RUN) n = K13XF_RUN;
+			if (k141_read (&s, run, n * 4u)) { ok = 0; break; }
+			memcpy (d1 + (size_t) row * q1 + col * 4u, run, n * 4u);
+			if (d2) memcpy (d2 + (size_t) row * q2 + col * 4u, run, n * 4u);
+			pos += n; cnt -= n;
+		}
+	}
+	if (ok) {   /* the stream ends here (its Adler-32 checked), with no byte more */
+		unsigned char extra;
+		s.next_out = &extra; s.avail_out = 1;
+		ok = inflate (&s, Z_FINISH) == Z_STREAM_END && s.avail_out == 1;
+	}
+	inflateEnd (&s);
+	return ok ? 0 : -2;
+}
+static int k141_key (int e, unsigned p) { return (g_k13xf.midx [e] [3u * p + 1u] & K141_KEY) != 0; }
+/* take buffer `slot` made to hold emblem e at picture p: the pictures after the one it holds, else from the nearest keyframe (0 or `loop`); 0 = ok */
+static int k141_take (int slot, int e, unsigned p)
+{
+	K13Xfade *x = &g_k13xf;
+	if (x->tk_em [slot] == e && x->tk_pic [slot] == p) return 0;
+	unsigned from = x->tk_em [slot] == e && x->tk_pic [slot] < p ? x->tk_pic [slot] + 1u : p >= x->loop ? x->loop : 0u;
+	if (from != x->tk_pic [slot] + 1u || x->tk_em [slot] != e) x->mv_starts++;
+	SceUInt64 t0 = sceKernelGetProcessTimeWide ();
+	x->tk_em [slot] = -1;   /* (unknown while it changes) */
+	for (unsigned q = from; q <= p; q++)
+		if (k141_apply (e, q, x->scratch [slot], x->bw * 4u, NULL, 0)) { x->bad_decode++; return -1; }
+	x->tk_em [slot] = e; x->tk_pic [slot] = p;
+	unsigned us = (unsigned) (sceKernelGetProcessTimeWide () - t0);
+	if (us > x->mv_decode_us_max) x->mv_decode_us_max = us;
+	return 0;
+}
+static int k141_slot (int e) { return g_k13xf.tk_em [0] == e ? 0 : g_k13xf.tk_em [1] == e ? 1 : -1; }
+/* every allowed emblem's take file whole into one VRAM block (+ the two take buffers + the check list); 0 = ready, else why */
+static int k141_load (char *why, size_t wn)
+{
+	K13Xfade *x = &g_k13xf;
+	unsigned hdr [16], flen [K13XF_MAX], need = 0, raw = x->bw * x->bh * 4u;
+	for (int i = 0; i < x->n; i++) {
+		char p [160];
+		snprintf (p, sizeof p, "%s/%s", x->dir, x->mfile [i]);
+		unsigned fl = 0;
+		if (file_size (p, &fl) != 0 || k13xf_readat (p, 0, hdr, 64) || hdr [0] != K141_SHM || hdr [1] != 1u || hdr [2] != 64u || k10shb_fnv32 (hdr, 60) != hdr [15]
+		    || hdr [3] != x->bx || hdr [4] != x->by || hdr [5] != x->bw || hdr [6] != x->bh || hdr [11] != x->set_ck [i] || hdr [12] > x->loop || hdr [7] <= x->loop + 1u
+		    || hdr [8] != 64u || hdr [9] != 64u + hdr [7] * 12u || fl != hdr [9] + hdr [10]) {
+			snprintf (why, wn, "%s is not usable (header, box, pictures, or a recording it was not made from: re-run bootscreen_xfade.py motion)", x->mfile [i]);
+			return -1;
+		}
+		if (hdr [7] < x->loop + x->fade + x->hold) {   /* review fix: a take shorter than this boot's schedule would wrap inside an emblem -- a visible seam */
+			snprintf (why, wn, "%s has %u pictures, fewer than this schedule's %u (loop %u + fade %u + hold %u: made for a shorter hold -- re-run bootscreen_xfade.py motion)",
+			          x->mfile [i], hdr [7], x->loop + x->fade + x->hold, x->loop, x->fade, x->hold);
+			return -1;
+		}
+		x->mJ [i] = hdr [7]; flen [i] = fl;
+		need += (fl + 15u) & ~15u;
+	}
+	unsigned blk = need + 2u * raw + x->frames * 4u + 64u;
+	if (!(x->blk = shepgl_vram_alloc (blk, 256))) { snprintf (why, wn, "no VRAM for the takes (%u KiB)", blk / 1024u); return -1; }
+	x->blk_len = blk; x->mbytes = need;
+	unsigned at = 0;
+	x->mload_read_us = x->mload_ck_us = 0;
+	for (int i = 0; i < x->n; i++) {   /* each file whole into the block (1 MiB reads), its checksum taken through the stack (VRAM is uncached: burst reads) */
+		char p [160];
+		snprintf (p, sizeof p, "%s/%s", x->dir, x->mfile [i]);
+		unsigned char *f = x->blk + at, chunk [4096];
+		SceUInt64 t0 = sceKernelGetProcessTimeWide ();   /* (review: this runs on the main thread, before the screen's first picture -- the start line says how long) */
+		if (k13xf_readat (p, 0, f, flen [i])) { snprintf (why, wn, "%s did not read whole", x->mfile [i]); goto bad; }
+		SceUInt64 t1 = sceKernelGetProcessTimeWide ();
+		x->mload_read_us += (unsigned) (t1 - t0);
+		unsigned h = 2166136261u;
+		for (unsigned o = 0; o < flen [i]; o += sizeof chunk) {
+			unsigned n = flen [i] - o < sizeof chunk ? flen [i] - o : (unsigned) sizeof chunk;
+			memcpy (chunk, f + o, n);
+			for (unsigned k = 0; k < n; k++) { h ^= chunk [k]; h *= 16777619u; }
+		}
+		x->mload_ck_us += (unsigned) (sceKernelGetProcessTimeWide () - t1);
+		if (h != x->mck [i]) { snprintf (why, wn, "%s: its checksum is not XFADE.txt's (damaged or stale: re-run bootscreen_xfade.py motion)", x->mfile [i]); goto bad; }
+		memcpy (hdr, f, 64);
+		x->midx [i] = (const unsigned *) (f + 64); x->mz [i] = f + hdr [9];
+		if (!k141_key (i, 0) || !k141_key (i, x->loop)) { snprintf (why, wn, "%s: no keyframe at picture 0 / %u", x->mfile [i], x->loop); goto bad; }
+		at += (flen [i] + 15u) & ~15u;
+	}
+	x->scratch [0] = x->blk + at; x->scratch [1] = x->blk + at + raw; at += 2u * raw;
+	x->scratch_em [0] = x->scratch_em [1] = -1;
+	x->tk_em [0] = x->tk_em [1] = -1; x->st_pic [0] = x->st_pic [1] = -1;
+	x->check_crc = (unsigned *) (x->blk + at);
+	if (g_k10bs.check) {   /* (tests) the stream's outside-the-box CRCs, as the stills' */
+		char p [160];
+		unsigned xh [4];
+		snprintf (p, sizeof p, "%s/xf-check.bin", x->dir);
+		if (k13xf_readat (p, 0, xh, 16) || xh [0] != 0x31434658u || xh [2] != x->frames || k13xf_readat (p, 16, x->check_crc, x->frames * 4u)
+		    || k10shb_fnv32 (x->check_crc, x->frames * 4u) != xh [3]) { snprintf (why, wn, "xf-check.bin is not usable (CHECK mode)"); goto bad; }
+	}
+	return 0;
+bad:
+	shepgl_vram_free (x->blk); x->blk = NULL; x->blk_len = 0;
+	x->scratch [0] = x->scratch [1] = NULL;
+	return -1;
+}
+
 /* after the screen's frame buffers exist: every allowed emblem's still + the first emblem's intro into one VRAM block; 0 = ready */
 static int k13xf_load (const K10ShbHeader *h)
 {
 	K13Xfade *x = &g_k13xf;
 	if (!x->on) return -1;
 	if (h->frames != x->frames || h->loop_start != x->loop || h->checksum != x->play_ck) { snprintf (x->why, sizeof x->why, "the drawn recording does not match XFADE.txt (frames / loop)"); x->on = 0; return -1; }
+	if (x->move) {   /* kit 14.1: the takes; any refusal = the stills below (one line says why) */
+		char why [160];
+		if (k141_load (why, sizeof why) == 0) return 0;
+		LOG ("K141 boot screen emblems: still -- %s", why);
+		x->move = 0;
+	}
 	unsigned hdr [16], idx [64 * 3], need = 0, raw = x->bw * x->bh * 4u, lens [K13XF_MAX], offs [K13XF_MAX], nfs [K13XF_MAX], doffs [K13XF_MAX];
 	for (int i = 0; i < x->n; i++) {   /* pass 1: the headers and index entries -> the sizes */
 		char p [160];
@@ -361,11 +558,73 @@ static unsigned k13xf_blend_crc (const unsigned char *a, const unsigned char *b,
 	}
 	return (unsigned) c;
 }
+/* kit 14.1: one shown picture with the takes (k13xf_picture's schedule: the intro, then hold - fade pictures of one emblem and fade pictures of a
+ * blend into the next) */
+static void k141_picture (K10BootScreen *b, unsigned char *fb, int buf, unsigned k, int prev)
+{
+	K13Xfade *x = &g_k13xf;
+	SceUInt64 t0 = sceKernelGetProcessTimeWide ();
+	if (k13xf_touch (&b->r [k]) || (prev >= 0 && k13xf_touch (&b->r [prev]))) { x->state [buf][0] = -1; x->st_pic [buf] = -1; }   /* (the stream drew into the box) */
+	int ea, eb = -1;
+	unsigned pa, pb = 0, w = 0, u = 0;
+	if (!b->loops && k < x->loop) { ea = x->first; pa = k; }   /* the stream's intro: the first emblem's take from picture 0 (its fade-in) */
+	else {
+		unsigned t = b->shown - x->loop, seg = t / x->hold;
+		u = t % x->hold;
+		ea = x->seq [seg % K13XF_SEQ]; eb = x->seq [(seg + 1) % K13XF_SEQ];
+		w = u < x->hold - x->fade ? 0u : (u - (x->hold - x->fade) + 1u) * 256u / (x->fade + 1u);
+		if (u == 0) { x->segs_shown++; if (seg) x->fades++; }
+		pa = x->loop + (seg ? x->fade : 0u) + u;   /* (the first emblem goes on from its intro; a later one began at `loop` with its fade-in) */
+		if (w) pb = x->loop + (u - (x->hold - x->fade));
+	}
+	if (pa >= x->mJ [ea]) { pa = x->loop + (pa - x->loop) % (x->mJ [ea] - x->loop); if (pa == x->loop) x->mv_wraps++; }   /* (a guard: k141_load refuses a take shorter than the schedule) */
+	if (w && pb >= x->mJ [eb]) pb = x->loop + (pb - x->loop) % (x->mJ [eb] - x->loop);
+	if (pa > x->mv_pmax) x->mv_pmax = pa;
+	if (w && pb > x->mv_pmax) x->mv_pmax = pb;
+	int sa = k141_slot (ea);
+	if (sa < 0) sa = k141_slot (eb) == 0 ? 1 : 0;
+	unsigned want_crc = 0;
+	int have_want = 0;
+	if (k141_take (sa, ea, pa) == 0) {
+		if (w) {   /* the fade: the next emblem's take (prepared after the last fade) moves too, the two blended */
+			int sb = sa == 0 ? 1 : 0;
+			if (k141_take (sb, eb, pb) == 0) {
+				k13xf_blend (fb, (const unsigned *) x->scratch [sa], (const unsigned *) x->scratch [sb], w); x->blends++;
+				if (x->negctl) fb [((size_t) x->by * 960u + x->bx + x->bw / 2u) * 4u] ^= 1u;   /* (TEST ONLY: the check's negative control) */
+				x->state [buf][0] = ea; x->state [buf][1] = eb; x->state [buf][2] = (int) w; x->st_pic [buf] = -1;
+				x->box_draws++;
+				if (b->check) { want_crc = k13xf_blend_crc (x->scratch [sa], x->scratch [sb], w); have_want = 1; }
+			}
+		} else {
+			unsigned char *box = fb + ((size_t) x->by * 960u + x->bx) * 4u;
+			int sp = x->state [buf][0] == ea && x->state [buf][1] == -1 ? x->st_pic [buf] : -1, ok = 0;
+			if (sp >= 0 && (unsigned) sp + 2u == pa && !k141_key (ea, pa - 1u) && !k141_key (ea, pa))   /* the buffer holds this take two pictures back: two pictures' runs */
+				ok = !k141_apply (ea, pa - 1u, box, 3840u, NULL, 0) && !k141_apply (ea, pa, box, 3840u, NULL, 0);
+			else if (sp >= 0 && (unsigned) sp + 1u == pa && !k141_key (ea, pa))
+				ok = !k141_apply (ea, pa, box, 3840u, NULL, 0);
+			if (ok) x->mv_incr++;
+			else { k13xf_copy (fb, x->scratch [sa]); x->mv_full++; }
+			if (x->negctl) fb [((size_t) x->by * 960u + x->bx + x->bw / 2u) * 4u] ^= 1u;   /* (TEST ONLY) */
+			x->state [buf][0] = ea; x->state [buf][1] = -1; x->state [buf][2] = 0; x->st_pic [buf] = (int) pa;
+			x->box_draws++;
+			if (b->check) { want_crc = x->midx [ea][3u * pa + 2u]; have_want = 1; }
+			if (eb >= 0 && u >= 2u && k141_slot (eb) < 0) k141_take (sa == 0 ? 1 : 0, eb, x->loop);   /* the next take ready early: right after a fade, never at the next one */
+		}
+	}
+	unsigned us = (unsigned) (sceKernelGetProcessTimeWide () - t0);
+	if (us > x->box_us_max) x->box_us_max = us;
+	if (b->check) {
+		if (k13xf_out_crc (fb) != x->check_crc [k]) x->check_out_bad++;
+		if (!have_want || k13xf_box_crc (fb) != want_crc) x->check_box_bad++;
+	}
+}
+
 /* one shown picture: the box of display buffer `buf` (which now holds stream frame k, drawn over picture `shown` - 2) made what the schedule
  * wants; called after the stream's rectangles, before the check and the plugin names */
 static void k13xf_picture (K10BootScreen *b, unsigned char *fb, int buf, unsigned k, int prev)
 {
 	K13Xfade *x = &g_k13xf;
+	if (x->move) { k141_picture (b, fb, buf, k, prev); return; }   /* kit 14.1: the takes */
 	SceUInt64 t0 = sceKernelGetProcessTimeWide ();
 	if (k13xf_touch (&b->r [k]) || (prev >= 0 && k13xf_touch (&b->r [prev]))) x->state [buf][0] = -1;   /* (the stream drew into the box) */
 	unsigned want_crc = 0;
@@ -406,6 +665,16 @@ static void k13xf_picture (K10BootScreen *b, unsigned char *fb, int buf, unsigne
 static void k13xf_start_line (void)
 {
 	K13Xfade *x = &g_k13xf;
+	if (x->move) {   /* kit 14.1 */
+		unsigned jmin = ~0u, jmax = 0;
+		for (int i = 0; i < x->n; i++) { if (x->mJ [i] < jmin) jmin = x->mJ [i]; if (x->mJ [i] > jmax) jmax = x->mJ [i]; }
+		LOG ("K141 boot screen emblems MOVE (look arm, SHEPHERD_K141_XFMOVE=1): %d takes of %u..%u pictures at %u/s (the first emblem '%s' from its fade-in, every later one from picture %u as it fades in), "
+		     "the box %ux%u at %u,%u; %u pictures each (%.1f s), the last %u (%.1f s) a crossfade of the two moving takes; %u KiB of VRAM (the takes %u + 2 take buffers %u%s); "
+		     "the takes read in %.1f ms + checked in %.1f ms on the main thread before the screen's first picture (in the set-up time); the rest of the screen: the frozen-time recording",
+		     x->n, jmin, jmax, g_k10bs.fps, x->name [x->first], x->loop, x->bw, x->bh, x->bx, x->by, x->hold, x->hold / (double) g_k10bs.fps, x->fade, x->fade / (double) g_k10bs.fps,
+		     x->blk_len / 1024u, x->mbytes / 1024u, 2u * x->bw * x->bh * 4u / 1024u, g_k10bs.check ? " + the check list" : "", x->mload_read_us / 1000.0, x->mload_ck_us / 1000.0);
+		return;
+	}
 	char order [200];
 	int o = 0;
 	for (int i = 0; i < x->n && i < 8 && o < (int) sizeof order - 40; i++) o += snprintf (order + o, sizeof order - (size_t) o, "%s%s", i ? ", " : "", x->name [x->seq [i]]);
@@ -422,6 +691,9 @@ static void k13xf_end_line (void)
 {
 	K13Xfade *x = &g_k13xf;
 	if (!x->on) return;
+	if (x->move)   /* kit 14.1 */
+		LOG ("K141 boot screen emblems: %u box draws: %u by two pictures' runs, %u copies of a take buffer, %u blends; %u take start(s), %u seam(s), the highest take picture shown %u (takes of %u..); the box max %.1f ms, a take's update max %.1f ms",
+		     x->box_draws, x->mv_incr, x->mv_full, x->blends, x->mv_starts, x->mv_wraps, x->mv_pmax, x->mJ [0], x->box_us_max / 1000.0, x->mv_decode_us_max / 1000.0);
 	LOG ("K13 boot screen crossfade: %u emblem(s) shown, %u crossfade(s) begun; %u box draws (%u blends), the box max %.1f ms; %u still(s) inflated, max %.1f ms%s%s",
 	     x->segs_shown, x->fades, x->box_draws, x->blends, x->box_us_max / 1000.0, x->decodes, x->decode_us_max / 1000.0,
 	     x->bad_decode ? " -- WARN: a box did not inflate / check (a damaged .shx: re-run bootscreen_xfade.py make)" : "",

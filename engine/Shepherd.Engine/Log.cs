@@ -28,6 +28,21 @@ public static class Log
         lock (Gate) { if (_file == null || !Runtime.LogDiet.Dirty) return; Runtime.LogDiet.Dirty = false; Runtime.LogDiet.Flushes++; try { _file.Flush(); } catch (Exception) { } }
     }
     public static void Info(string m) => Write("   ", m);
+    /// <summary>Kit 15 memdive (verify round): Info(string.Concat(pieces)) without the concatenated string -- the same file bytes (the line's head,
+    /// the pieces, the line's end) and the same console echo (the line's first 400 characters): a long end line stays small objects at a full heap.</summary>
+    public static void InfoPieces(List<string> pieces)
+    {
+        var head = $"[{Runtime.Time.FrameCount,5}]     ";
+        lock (Gate)
+        {
+            if (_file != null) { _file.Write(head); foreach (var x in pieces) _file.Write(x); _file.WriteLine(); Runtime.LogDiet.Dirty = true; }
+            if (!Echo) return;
+            int n = head.Length; foreach (var x in pieces) n += x.Length;
+            var e = new System.Text.StringBuilder(head, 402);
+            for (int i = 0; i < pieces.Count && e.Length < 400; i++) e.Append(pieces[i], 0, Math.Min(pieces[i].Length, 400 - e.Length));
+            Console.WriteLine(n > 400 ? e.ToString() + "…" : e.ToString());
+        }
+    }
     public static void Warn(string m) { Warnings++; Write("WRN", m); }
     public static void Error(string m) { Errors++; Write("ERR", m); }
     public static void Exception(Exception e, string where)

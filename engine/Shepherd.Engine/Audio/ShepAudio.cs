@@ -480,8 +480,12 @@ static unsafe class ShepAudio
         double* rt = stackalloc double[6];
         if (_out == "rtfile") _rtStop(_sys, rt);
         double f = Stopwatch.Frequency / 1000.0;
-        var ms = FrameMs.ToArray(); Array.Sort(ms);
-        float P(double q) => ms.Length == 0 ? 0 : ms[Math.Min(ms.Length - 1, (int)(q * ms.Length))];
+        // kit 15 memdive (verify round, "End-of-run reports never run out of memory"; SHEPHERD_K15_REPORTS=0 = the copy): the update times sorted
+        // IN PLACE (the same values in the same ascending order, the same sort: the same percentiles) instead of copied to an array -- a walk's
+        // 18,200 floats are 72 KB, a large object that a full heap refused at the end (VLX vi-walk-fill8k: the run's red END)
+        IList<float> ms;
+        if (Shepherd.Engine.Diag.SimStats.K15) { FrameMs.Sort(); ms = FrameMs; } else { var a = FrameMs.ToArray(); Array.Sort(a); ms = a; }
+        float P(double q) => ms.Count == 0 ? 0 : ms[Math.Min(ms.Count - 1, (int)(q * ms.Count))];
         sb.Append($"[audio] end: {_frames} Studio updates, output {_out}{(_wav != null ? " " + _wav : "")}, {v[23]:F0} frames mixed ({v[23] / _rate:F2} s)");
         if (_out == "rtfile")
             sb.Append($"\n[audio] rt output (the Vita's sceAudioOut pace): {rt[0]:F0} frames = {rt[1]:F3} s of audio in {rt[2]:F3} s of wall time ({rt[3]:F4}x), worst lateness {rt[4] * 1000:F2} ms, {rt[5]:F0} late grain(s)");

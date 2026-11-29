@@ -50,6 +50,9 @@ public sealed class Registry
     bool _used;                            // read at least once: classifies the log from then on (else left out of Trim)
     /// <summary>Bumped whenever the member set changes (a user keeps something derived from the members).</summary>
     public int Version { get { Drain(); return _version; } }
+    /// <summary>Kit 14.1 render: the version without a drain (the member set as last classified: equal to a later Version only while no record
+    /// was inserted or removed in between).</summary>
+    internal int RawVersion => _version;
     int _version;
     Registry(Kind k, Type t = null, int bit = -1)
     {

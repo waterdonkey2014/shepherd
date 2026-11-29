@@ -17,8 +17,16 @@
 __attribute__((used)) unsigned int _newlib_heap_size_user = 64u * 1024u * 1024u;
 __attribute__((used)) const SceSize sceUserMainThreadStackSize = 1024 * 1024;
 
+#ifdef GLTEST_BLENDPROBE
+/* kit 14.2 gpu: the blend probe writes where the hardware probes write (read-logs.sh lists ux0:data/shepherd-probes/) */
+#define LOG_DIR "ux0:data/shepherd-probes"
+#define LOG_PATH LOG_DIR "/gpu-blend.txt"
+#define LOG_PREV LOG_DIR "/gpu-blend.txt.prev"
+#else
 #define LOG_DIR "ux0:data/shepherd"
 #define LOG_PATH LOG_DIR "/gltest.txt"
+#define LOG_PREV LOG_DIR "/gltest.prev.txt"
+#endif
 static int g_screen;
 static int c_arm = -1, c_bus = -1, c_gpu = -1, c_xbar = -1;
 
@@ -33,8 +41,8 @@ void plat_log_open(void)
 	sceIoMkdir("ux0:data", 0777);
 	sceIoMkdir(LOG_DIR, 0777);
 	/* keep the previous run's log (it may be the only record of a crash) before starting a fresh one */
-	sceIoRemove(LOG_DIR "/gltest.prev.txt");
-	sceIoRename(LOG_PATH, LOG_DIR "/gltest.prev.txt");
+	sceIoRemove(LOG_PREV);
+	sceIoRename(LOG_PATH, LOG_PREV);
 	write_line("", 1);
 }
 void plat_log_line(const char *line)
@@ -90,14 +98,20 @@ int plat_button(void)
 	sceCtrlPeekBufferPositive(0, &pad, 1);
 	return (pad.buttons & (SCE_CTRL_START | SCE_CTRL_CROSS | SCE_CTRL_CIRCLE)) != 0;
 }
+#ifdef GLTEST_BLENDPROBE
+int plat_exit_wait_frames(void) { return 60 * 30; }    /* a probe exits by itself: ~30 s */
+#else
 int plat_exit_wait_frames(void) { return 60 * 600; }   /* ~10 minutes, then exit anyway */
+#endif
 void plat_exit(int fails)
 {
 	(void)fails;
 	char cl[200], line[240];
 	plat_clocks_str(cl, sizeof cl);
 	snprintf(line, sizeof line, "CLK end %s", cl);   /* every Shepherd Vita app logs the clocks at start and at end */
-	plat_log_line(line);
+#ifndef GLTEST_BLENDPROBE
+	plat_log_line(line);   /* (the blend probe logged it before its PASS / FAIL line, which stays the file's last) */
+#endif
 	plat_clocks_restore();
 	sceKernelExitProcess(0);
 }

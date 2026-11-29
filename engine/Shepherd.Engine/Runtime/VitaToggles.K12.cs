@@ -37,7 +37,7 @@ public static partial class VitaToggles
     static bool K12Desc => K12View.Desc;
     static bool K12About => K12View.About;
     static bool K12Plug => K12View.Plug;
-    static bool K12GameRows => K12View.BarsRow || K12View.CamRow;
+    static bool K12GameRows => K12View.BarsRow || K12View.CamRow || K15Quote.Row;   // (kit 15 fixes: Zoom the loading quotes)
 
     /// <summary>The owner's description texts (2026-10-17), verbatim, by row name (the rows' GameObject names). Rows without one show no strip.</summary>
     static readonly Dictionary<string, string> Desc = new()
@@ -59,6 +59,8 @@ public static partial class VitaToggles
         ["Original Camera in Fights"] = "Returns the camera to its original distance during combat, so the whole room stays in view.",
         ["Cutscene Bars"] = "Shows or hides the black bars during cutscenes. Hiding them shows more of the picture on the Vita's screen.",
         ["Rear Touch"] = "Turns corners of the rear touch pad into L2, R2, L3 and R3, the buttons the Vita doesn't have.",
+        // kit 15 fixes (the row is the owner's words of 16 Nov; this strip text is the track's draft in his plain style -- his to change)
+        ["Zoom the loading quotes"] = "Draws the quotes on the loading screens a little bigger so they read on the Vita's screen. Off shows them at the PC's size.",
     };
 
     static Component _k12Panel;          // the PS Vita tab's panel (the Graphics panel's clone: a GraphicsSettings whose Start never runs)
@@ -70,6 +72,7 @@ public static partial class VitaToggles
     static GameObject _k12Strip; static object _k12StripText; static Selectable _k12Shown; static string _k12StripNow;
     static Transform _k12OrnL, _k12OrnR;                       // the Settings title's TileDivider flourishes (the PS Vita headers' divider art)
     static Component _camSel, _fightTog, _barsTog; static Selectable _camRow, _fightRow, _barsRow;
+    static Component _quoteTog; static Selectable _quoteRow;   // kit 15 fixes: Zoom the loading quotes
     static Component _aboutSel, _plugSel; static Selectable _plugRow; static string _plugNow;
     static PropertyInfo _navInst, _navCur;
     const float StripH = 112f;           // the strip's height in canvas units (the panel is 960 x 789); the lists' end spacers are as tall
@@ -89,19 +92,25 @@ public static partial class VitaToggles
         {
             var gfx = Get(menu, "_graphicsSettings") as Component; _k12Game = Get(menu, "_gameSettings") as Component;
             Component nav = null;
-            foreach (var c in menu.GetComponentsInChildren<MonoBehaviour>(true)) if (c != null && c.GetType().Name == "SettingsTabNavigatorBase") { nav = c; break; }
+            if (K143Settings.On) nav = K143Settings.FirstNamed(menu, "SettingsTabNavigatorBase");   // kit 14.3 ui: the same first match, no array of the menu's ~5,000 behaviours
+            else foreach (var c in menu.GetComponentsInChildren<MonoBehaviour>(true)) if (c != null && c.GetType().Name == "SettingsTabNavigatorBase") { nav = c; break; }
             if (gfx == null || nav == null) throw new InvalidOperationException("the Graphics tab or the tab navigator not found");
+            long tNav = System.Diagnostics.Stopwatch.GetTimestamp();   // (kit 14.3 ui: the build's parts, timed for its log line)
             var tabsF = nav.GetType().GetField("_tabs", I); var tabs = (Array)tabsF.GetValue(nav);
             Component gfxTab = null; Transform last = null;
             foreach (Component t in tabs) { if (t == null) continue; last = t.transform; if (ReferenceEquals(Get(t, "_menu"), gfx)) gfxTab = t; }
             if (gfxTab == null || last == null) throw new InvalidOperationException("the Graphics tab's button not found");
             _k12OrnL = _k12OrnR = null;
-            foreach (var im in menu.GetComponentsInChildren<Image>(true))
+            if (K143Settings.On) K143Settings.Ornaments(menu, out _k12OrnL, out _k12OrnR);   // kit 14.3 ui: the same first two matches, the walk stopped at them
+            else foreach (var im in menu.GetComponentsInChildren<Image>(true))
                 if (im != null && im.sprite != null) { if (im.sprite.name == "TileDivider_Left") _k12OrnL ??= im.transform; else if (im.sprite.name == "TileDivider_Right") _k12OrnR ??= im.transform; }
 
+            long tOrn = System.Diagnostics.Stopwatch.GetTimestamp();
             holder = new GameObject("k12 holder", typeof(RectTransform)); holder.SetActive(false); holder.transform.SetParent(menu.transform, false);
             tabGo = UObject.Instantiate(gfxTab.gameObject, holder.transform, false); tabGo.name = "PS Vita Button";
+            long tTab = System.Diagnostics.Stopwatch.GetTimestamp();
             panelGo = K12ClonePanel(gfx, holder.transform); panelGo.name = "PS Vita Settings";
+            long tPanel = System.Diagnostics.Stopwatch.GetTimestamp();
             if (!tabGo.activeSelf) tabGo.SetActive(true);
             if (!panelGo.activeSelf) panelGo.SetActive(true);   // (wakes when moved into the menu: its Awake hides it, as the game's own panels)
             foreach (var c in tabGo.GetComponentsInChildren<Component>(true)) if (c != null && c.GetType().FullName == "I2.Loc.Localize") UObject.DestroyImmediate(c);
@@ -113,7 +122,9 @@ public static partial class VitaToggles
             nm.Started = true;   // the clone's GraphicsSettings.Start never runs (it prefills the game's rows and sets the accessibility text scale)
             var content = (Get(panel, "_scrollRect") as ScrollRect)?.content;
             if (content == null) throw new InvalidOperationException("the clone's scroll list not found");
+            long tLoc = System.Diagnostics.Stopwatch.GetTimestamp();
             K12Templates(gfx, panel, content);   // three templates (header, Target Frame Rate, VSync) in the clone's list, switched off
+            long tTpl = System.Diagnostics.Stopwatch.GetTimestamp();
             var tab = tabGo.GetComponent(gfxTab.GetType());
             tab.GetType().GetField("_menu", I).SetValue(tab, panel);   // (the clone's button would still open the Graphics panel)
             panelGo.transform.SetParent(gfx.transform.parent, false); panelGo.transform.SetAsLastSibling();
@@ -125,12 +136,17 @@ public static partial class VitaToggles
             if (navRec != null && navRec.Started) K12WireTab(nav, tab, panel);   // (the navigator's Start already ran: wire the new tab as it does)
             AddOnShow(panel, new Action(K12TabShow));
             _k12Panel = panel; _k12Tab = tabGo.transform;
+            long tWire = System.Diagnostics.Stopwatch.GetTimestamp();
             if (_k12Game != null && K12GameRows)
             {
                 if (_k12Game.gameObject.activeInHierarchy) K12GameShow(); else AddOnShow(_k12Game, new Action(K12GameShow));
             }
+            long tGame = System.Diagnostics.Stopwatch.GetTimestamp();
             if (K12Desc) K12MakeStrip(gfx);
+            long tEnd = System.Diagnostics.Stopwatch.GetTimestamp();
             Log.Info("[k12] Settings: the PS Vita tab added after '" + last.name + "' (" + (tabs.Length + 1) + " tabs; its rows at its first show; " + Ms(t0) + ")" +
+                     " [k143 parts: navigator " + Span(t0, tNav) + ", tabs + ornaments " + Span(tNav, tOrn) + ", tab clone " + Span(tOrn, tTab) + ", panel clone " + Span(tTab, tPanel) +
+                     ", tab text + record " + Span(tPanel, tLoc) + ", templates " + Span(tLoc, tTpl) + ", wiring " + Span(tTpl, tWire) + ", Game section " + Span(tWire, tGame) + ", strip " + Span(tGame, tEnd) + "]" +
                      (K12GameRows ? "; the Game tab's PS Vita section at its first show" : "") + (K12Desc ? "; the description strip" : "") +
                      " (SHEPHERD_K12_SETTINGS=0: kit #11's layout)");
         }
@@ -146,6 +162,7 @@ public static partial class VitaToggles
     }
 
     /// <summary>Milliseconds since a Stopwatch timestamp, as log text (the [k12] build lines: what each part of the menu's build cost).</summary>
+    static string Span(long a, long b) => ((b - a) * 1000.0 / System.Diagnostics.Stopwatch.Frequency).ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
     static string Ms(long t0) => ((System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency).ToString("F1", System.Globalization.CultureInfo.InvariantCulture) + " ms";
     static long _k12T;
 
@@ -444,6 +461,7 @@ public static partial class VitaToggles
                 var f = Clone(togRow, holder, "Original Camera in Fights", "Original Camera in Fights"); made.Add(f);
             }
             if (K12View.BarsRow) made.Add(Clone(togRow, holder, "Cutscene Bars", "Cutscene Bars"));
+            if (K15Quote.Row) made.Add(Clone(togRow, holder, "Zoom the loading quotes", "Zoom the loading quotes"));   // kit 15 fixes (the owner's words)
             if (K12Desc) made.Add(K12Spacer(holder));   // (only with the strip: review fix, finding 10)
             foreach (var t in made) t.SetParent(content, false);   // (they wake here, in the shown tab)
             foreach (var t in made)
@@ -452,6 +470,7 @@ public static partial class VitaToggles
                 if (t.name == "Camera") { _camSel = t.GetComponentInChildren(sel.GetType(), true); _camRow = s; }
                 else if (t.name == "Original Camera in Fights") { _fightTog = t.GetComponentInChildren(tog.GetType(), true); _fightRow = s; }
                 else if (t.name == "Cutscene Bars") { _barsTog = t.GetComponentInChildren(tog.GetType(), true); _barsRow = s; }
+                else if (t.name == "Zoom the loading quotes") { _quoteTog = t.GetComponentInChildren(tog.GetType(), true); _quoteRow = s; }
                 if (s != null && Desc.TryGetValue(t.name, out var d)) _k12Text[s] = d;
             }
             _k12Made.AddRange(made);
@@ -459,14 +478,15 @@ public static partial class VitaToggles
             if (_camSel != null) _camSel.GetType().GetField("OnSelectionChanged").SetValue(_camSel, new Action<int>(OnCamera));
             if (_fightTog != null) _fightTog.GetType().GetField("OnValueChanged").SetValue(_fightTog, new Action<bool>(OnFights));
             if (_barsTog != null) _barsTog.GetType().GetField("OnValueChanged").SetValue(_barsTog, new Action<bool>(OnBars));
+            if (_quoteTog != null) _quoteTog.GetType().GetField("OnValueChanged").SetValue(_quoteTog, new Action<bool>(OnQuoteZoom));
             AddOnShow(_k12Game, new Action(() => { if (_camSel != null) K12Grey(true); }));
-            Log.Info("[k12] Settings > Game: PS Vita section added (" + K12View.Choices() + "; " + Ms(t0) + ")");
+            Log.Info("[k12] Settings > Game: PS Vita section added (" + K12View.Choices() + (K15Quote.Row ? (K12View.Any ? ", " : "") + "Zoom the loading quotes " + OnOff(K15Quote.Zoom) : "") + "; " + Ms(t0) + ")");
         }
         catch (Exception e)
         {
             Log.Warn("[k12] Settings > Game: the PS Vita section was not added (" + e.GetBaseException().Message + ")");
             foreach (var t in made) if (t != null) UObject.Destroy(t.gameObject);
-            _camSel = _fightTog = _barsTog = null; _camRow = _fightRow = _barsRow = null;
+            _camSel = _fightTog = _barsTog = null; _camRow = _fightRow = _barsRow = null; _quoteTog = null; _quoteRow = null;
         }
         finally { if (holder != null) UObject.Destroy(holder); }
     }
@@ -488,6 +508,7 @@ public static partial class VitaToggles
         }
         if (_fightTog != null) SetToggleOf(_fightTog, K12View.Fights, show);
         if (_barsTog != null) SetToggleOf(_barsTog, K12View.Bars, show);
+        if (_quoteTog != null) SetToggleOf(_quoteTog, K15Quote.Zoom, show);   // kit 15 fixes
         K12Grey(show);
     }
     /// <summary>'Original Camera in Fights' greyed while Camera is Original (it changes nothing then), the game's way (as Target Frame Rate is
@@ -496,10 +517,11 @@ public static partial class VitaToggles
     {
         bool f = K12View.Cam != 0;
         if (_fightRow != null && (show || !f)) SetInteractable(_fightRow, f);
-        if (show) { SetInteractable(_camRow, true); SetInteractable(_barsRow, true); }
+        if (show) { SetInteractable(_camRow, true); SetInteractable(_barsRow, true); SetInteractable(_quoteRow, true); }
     }
     static void OnCamera(int i) { K12View.SetCam(i); K12Grey(true); Log.Info("[k12] Camera " + K12View.CamName(i)); Save(); }
     static void OnFights(bool on) { K12View.SetFights(on); Log.Info("[k12] Original Camera in Fights " + OnOff(on)); Save(); }
+    static void OnQuoteZoom(bool on) { K15Quote.Set(on); Save(); }   // kit 15 fixes: Zoom the loading quotes
     static void OnBars(bool on)
     {
         if (!on && Render.K13Looks.BarsOnly)
@@ -616,14 +638,20 @@ public static partial class VitaToggles
 
     static void K12Reset()
     {
-        if (!K12View.Any) return;
+        if (K15Quote.Row) K15Quote.Zoom = true;   // kit 15 fixes: Reset All puts Zoom the loading quotes back to its default On
+        if (!K12View.Any) { if (_quoteTog != null) K12Configure(false); return; }
         K12View.SetCam(0); K12View.SetFights(true); K12View.SetBars(true);
         _barsSavedOff = false;   // (kit #13 integration review: Reset All puts the row back to its default On, so the save writes "bars=on" as kit #12's does)
-        if (_camSel != null || _barsTog != null) K12Configure(false);
+        if (_camSel != null || _barsTog != null || _quoteTog != null) K12Configure(false);
     }
     static string _k12Kept = "";   // camera= / camera_fights= / bars= lines while kit #12's rows are off: written back as read
     static bool K12Parse(string key, string val, string line)
     {
+        if (key == "quote_zoom")
+        {   // kit 15 fixes: Zoom the loading quotes (kept as read while the row is off: SHEPHERD_K15_QUOTE_ZOOM=0)
+            if (K15Quote.Row && (val == "on" || val == "off")) K15Quote.Zoom = val == "on"; else _k12Kept += line + "\n";
+            return true;
+        }
         if (key != "camera" && key != "camera_fights" && key != "bars") return false;
         if (!K12View.Any) { _k12Kept += line + "\n"; return true; }
         if (key == "camera") { int i = Array.IndexOf(K12View.CamKeys, val); if (i >= 0 && K12View.CamRow) K12View.Cam = i; else if (!K12View.CamRow) _k12Kept += line + "\n"; }
@@ -637,7 +665,8 @@ public static partial class VitaToggles
     static bool _barsSavedOff;
     static string K12SaveLines() =>
         (K12View.CamRow ? "camera=" + K12View.CamKeys[K12View.Cam] + "\ncamera_fights=" + (K12View.Fights ? "on" : "off") + "\n" : "") +
-        (K12View.BarsRow ? "bars=" + (K12View.Bars && !(Render.K13Looks.BarsOnly && _barsSavedOff) ? "on" : "off") + "\n" : "") + _k12Kept;
+        (K12View.BarsRow ? "bars=" + (K12View.Bars && !(Render.K13Looks.BarsOnly && _barsSavedOff) ? "on" : "off") + "\n" : "") +
+        (K15Quote.Row ? "quote_zoom=" + (K15Quote.Zoom ? "on" : "off") + "\n" : "") + _k12Kept;   // (kit 15 fixes)
 
     /// <summary>The menu closed (<paramref name="destroy"/> false: the objects go with it) or a build failed (true: kit #12's objects destroyed).</summary>
     static void K12ForgetRows(bool destroy)
@@ -646,5 +675,6 @@ public static partial class VitaToggles
         _k12Made.Clear(); _k12HistRows.Clear();
         if (!destroy) { _k12Text.Clear(); _k12Strip = null; _k12StripText = null; _k12Shown = null; _k12StripNow = null; _k12Panel = null; _k12Game = null; _k12Tab = null; _k12Built = _k12GameBuilt = false; }
         _camSel = _fightTog = _barsTog = null; _camRow = _fightRow = _barsRow = null; _aboutSel = _plugSel = null; _plugRow = null; _plugNow = null;
+        _quoteTog = null; _quoteRow = null;   // kit 15 fixes
     }
 }

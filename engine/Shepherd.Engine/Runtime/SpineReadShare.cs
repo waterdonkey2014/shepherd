@@ -52,8 +52,9 @@ public static class SpineReadShare
     /// <summary>Profile.StartVita: the handlers (nothing else happens until the rewritten reader calls in).</summary>
     public static void Install()
     {
+        SpineReadOnce.Install();   // kit 14.1 spine: read once (the --spine-once rewrite's reuse check; it learns each parse's inputs from Begin / End below)
         if (Stream) Shepherd.Hooks.SpineShare.OnOpen = Open;
-        if (!On && !Shadow) { if (Stream) { Shepherd.Hooks.SpineShare.OnBegin = Begin; Shepherd.Hooks.SpineShare.OnEnd = End; } return; }
+        if (!On && !Shadow) { if (Stream || SpineReadOnce.On) { Shepherd.Hooks.SpineShare.OnBegin = Begin; Shepherd.Hooks.SpineShare.OnEnd = End; } return; }
         _h = new int[1024]; _a = new object[1024]; _mask = 1023; _active = true;
         Shepherd.Hooks.SpineShare.Floats = F; Shepherd.Hooks.SpineShare.Ints = I;
         Shepherd.Hooks.SpineShare.OnBegin = Begin; Shepherd.Hooks.SpineShare.OnEnd = End;
@@ -100,9 +101,19 @@ public static class SpineReadShare
     /// finds it busy keeps its own array (exact, as with sharing off for that array) instead of racing the table (a race could end sharing for
     /// the whole session: _broken). With SHEPHERD_SPINE_LAZYSKIN=0 every read is a skeleton read and kit #6's path runs unchanged.</summary>
     static int _busy, _busyKept;
+#if !SHEPHERD_EBOOT
+    /// <summary>Mac only (SHEPHERD_SPINE_READSHARE_TEST_BUSY=&lt;n&gt;): every array whose content hash is a multiple of n is handed back unkept, as a
+    /// table busy on another thread hands it back -- by content, so a parse and a bake build of the same skeleton meet the same "busy" calls
+    /// (kit 14.2 spine: the read-once second asset's per-call answers, checked in the bake's check mode).</summary>
+    static readonly uint BusyEvery = uint.TryParse(Environment.GetEnvironmentVariable("SHEPHERD_SPINE_READSHARE_TEST_BUSY"), out var be) ? be : 0;
+    static bool TestBusy(uint hash) => BusyEvery > 1 && hash % BusyEvery == 0;
+#endif
     static object Intern(object a, int len, uint hash)
     {
         if (_broken) return a;
+#if !SHEPHERD_EBOOT
+        if (TestBusy(hash)) { Interlocked.Increment(ref _busyKept); return a; }
+#endif
         if (!SpineLazySkins.On) return InternOne(a, len, hash);
         if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { Interlocked.Increment(ref _busyKept); return a; }
         try { return InternOne(a, len, hash); }
@@ -123,11 +134,15 @@ public static class SpineReadShare
                 _pShared++; _pBytes += Size32(len);
 #if !SHEPHERD_EBOOT
                 if (Shadow) { _pairs.Add((a, k)); return a; }
+                SpineBake.Interned(a, k);   // kit 14.2 spine item 4: the pack builder's run records the parse's arrays (Mac only)
 #endif
                 return k;
             }
             _h[i] = key; _a[i] = a; _n++; _pKept++;
             if (_n * 4 > _h.Length * 3) Grow();
+#if !SHEPHERD_EBOOT
+            SpineBake.Interned(a, a);
+#endif
             return a;
         }
         catch (Exception e)
@@ -138,8 +153,116 @@ public static class SpineReadShare
         }
     }
 
+    /// <summary>Kit 14.2 spine item 4 (Runtime/SpineBake.cs): would a parse of this asset share its arrays (the handlers on, not stopped, the asset
+    /// not on the skip list)?</summary>
+    internal static bool ActiveFor(string asset) => !_broken && On && _h != null && Array.IndexOf(Skip, asset) < 0;
+    internal static bool Broken => _broken;
+    internal static int BusyKept => Volatile.Read(ref _busyKept);
+    /// <summary>Kit 14.2 spine item 4: the settings a recorded graph depends on, as the engine uses them (the bake's settings line).</summary>
+    internal static int StreamMinBytes => StreamMin;
+    internal static string SkipList => Sorted(Skip);
+    internal static string Sorted(string[] names) { var a = (string[])names.Clone(); Array.Sort(a, StringComparer.Ordinal); return string.Join(",", a); }
+    /// <summary>Kit 14.2 spine item 4: an array of a recorded parse handed to the sharing again, in the parse's order, as the reader handed it in
+    /// (the same table steps as <see cref="InternOne"/>: a content already kept answers the kept array and marks it shared, else the array is
+    /// kept; a busy table on another thread, or a stopped one, hands it back unkept). kept = the table holds the answer.</summary>
+    internal static object InternBaked(object a, out bool kept)
+    {
+        kept = false;
+        if (_broken || _h == null || ((Array)a).Length == 0) return a;
+        uint hash = HashOf(a);
+#if !SHEPHERD_EBOOT
+        if (TestBusy(hash)) { Interlocked.Increment(ref _busyKept); return a; }
+#endif
+        if (SpineLazySkins.On && Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { Interlocked.Increment(ref _busyKept); return a; }
+        try { var r = InternOne(a, ((Array)a).Length, hash); kept = !_broken; return r; }
+        finally { if (SpineLazySkins.On) Volatile.Write(ref _busy, 0); }
+    }
+    /// <summary>Kit 14.2 spine item 4: <see cref="InternBaked"/> for a content still in the bake's read buffer (n 32-bit values: a float[]'s bits or an
+    /// int[]): the kept array with this content (marked shared), else a new array of it, kept -- no array made for a content the table already
+    /// holds. Null = the table cannot take it now (busy on another thread, stopped): the caller makes its own array, unkept, as a parse's
+    /// reader would have been handed back its own.</summary>
+    internal static unsafe object InternBakedSpan(int* p, int n, bool isFloat, out bool kept) => InternBakedSpan(p, n, isFloat, out kept, out _, out _);
+    internal static unsafe object InternBakedSpan(int* p, int n, bool isFloat, out bool kept, out int slot, out int gen)
+    {
+        kept = false; slot = -1; gen = _gen;
+        if (_broken || _h == null || n == 0) return null;
+        uint hash = Hash(p, n, isFloat ? 0x51ED270Bu : 0x2F1A5C3Du);
+#if !SHEPHERD_EBOOT
+        if (TestBusy(hash)) { Interlocked.Increment(ref _busyKept); return null; }
+#endif
+        if (SpineLazySkins.On && Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { Interlocked.Increment(ref _busyKept); return null; }
+        try
+        {
+            _pArrays++;
+            int key = (int)(hash | 1u) & ~2, i = (int)(hash >> 2) & _mask;
+            var want = new ReadOnlySpan<byte>(p, n * 4);
+            for (int s; (s = _h[i]) != 0; i = (i + 1) & _mask)
+            {
+                if ((s & ~2) != key) continue;
+                var k = _a[i];
+                if (((Array)k).Length != n || (isFloat ? k is not float[] : k is not int[])) continue;
+                bool same;   // (through a pointer: no generic AsBytes instance the device's compiled image lacks)
+                fixed (byte* q = &MemoryMarshal.GetArrayDataReference((Array)k)) same = new ReadOnlySpan<byte>(q, n * 4).SequenceEqual(want);
+                if (!same) continue;
+                if ((s & 2) == 0) _h[i] = s | 2;
+                _pShared++; _pBytes += Size32(n); kept = true; slot = i; gen = _gen;
+                return k;
+            }
+            Array a = isFloat ? new float[n] : new int[n];
+            fixed (byte* d = &MemoryMarshal.GetArrayDataReference(a)) Buffer.MemoryCopy(p, d, n * 4L, n * 4L);
+            _h[i] = key; _a[i] = a; _n++; _pKept++; slot = i; gen = _gen;
+            if (_n * 4 > _h.Length * 3) { Grow(); slot = -1; }
+            kept = true; return a;
+        }
+        catch (Exception e)
+        {
+            _broken = true;
+            Log.Warn("[spineshare] stopped sharing (" + e.GetType().Name + ": " + e.Message + "); arrays from here on are the reader's own");
+            return null;
+        }
+        finally { if (SpineLazySkins.On) Volatile.Write(ref _busy, 0); }
+    }
+    /// <summary>Kit 14.2 spine item 4: a later call of the same content in a recorded parse -- what InternOne does when it finds the kept array: marks
+    /// it shared and answers it. With the slot <see cref="InternBakedSpan"/> gave (still valid: no Grow since) no hash is needed; else the content
+    /// is looked up again. Null = the table is busy on another thread (the reader would have been handed back its own array).</summary>
+    internal static object InternBakedAgain(object kept, int slot, int gen)
+    {
+        if (_broken || _h == null) return null;
+        if (SpineLazySkins.On && Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { Interlocked.Increment(ref _busyKept); return null; }
+        bool done = false;
+        try
+        {
+            if (slot >= 0 && gen == _gen && slot < _a.Length && ReferenceEquals(_a[slot], kept))
+            {
+                int s = _h[slot]; if ((s & 2) == 0) _h[slot] = s | 2;
+                _pArrays++; _pShared++; _pBytes += Size32(((Array)kept).Length); done = true;
+                return kept;
+            }
+        }
+        finally { if (SpineLazySkins.On) Volatile.Write(ref _busy, 0); }
+        if (!done) { var r = InternBaked(kept, out var k); return k ? r : null; }
+        return kept;
+    }
+    /// <summary>Kit 14.2 spine item 4, the Mac check mode: the kept array with this content, or the array itself (kept = false); the table unchanged.</summary>
+    internal static object Lookup(object a, out bool kept)
+    {
+        kept = false;
+        if (_h == null || ((Array)a).Length == 0) return a;
+        uint hash = HashOf(a); int len = ((Array)a).Length;
+        int key = (int)(hash | 1u) & ~2, i = (int)(hash >> 2) & _mask;
+        for (int s; (s = _h[i]) != 0; i = (i + 1) & _mask)
+        {
+            if ((s & ~2) != key) continue;
+            var k = _a[i];
+            if (((Array)k).Length == len && Same(k, a)) { kept = true; return k; }
+        }
+        return a;
+    }
+
+    static int _gen;   // kit 14.2 spine item 4: bumped by every Grow (a slot index from before it is stale)
     static void Grow()
     {
+        _gen++;
         int cap = _h.Length * 2; var h = new int[cap]; var a = new object[cap]; int mask = cap - 1;
         for (int j = 0; j < _h.Length; j++)
         {
@@ -166,6 +289,8 @@ public static class SpineReadShare
 
     static void Begin(object asset)
     {
+        SpineReadOnce.Begin(asset);   // kit 14.1 spine: this parse's inputs, a read-once source if it ends with data
+        SpineBake.Begin(asset);       // kit 14.2 spine item 4: the pack builder's recording / the check mode (Mac only; nothing on the Vita)
         _asset = (asset as UnityEngine.Object)?.name ?? "?";
         _active = !_broken && (On || Shadow) && Array.IndexOf(Skip, _asset) < 0;
         SpineLazySkins.Begin(_asset);   // kit #7 L2
@@ -187,6 +312,8 @@ public static class SpineReadShare
         }
         catch { }
         _asset = null; _active = !_broken && (On || Shadow);
+        SpineReadOnce.End(data);   // kit 14.1 spine
+        SpineBake.End(data);       // kit 14.2 spine item 4 (Mac only: recording / check)
         return data;
     }
 
@@ -199,6 +326,8 @@ public static class SpineReadShare
     /// <summary>End of the run: the guard (when "end" is listed) and the totals.</summary>
     public static void Summary()
     {
+        SpineReadOnce.Summary();   // kit 14.1 spine: read-once totals (nothing when the rewrite never called in)
+        SpineBake.Summary();       // kit 14.2 spine item 4: pre-parsed Spine data totals
         if (_h == null && _parses == 0) return;
         if (Array.IndexOf(CheckAt, "end") >= 0 && _h != null) Check("at the end");
         Log.Info("[spineshare] totals: " + _parses + " skeleton reads, " + _tArrays.ToString("N0") + " arrays through the reader, " + _tShared.ToString("N0") + " shared (" + (_tBytes / 1048576.0).ToString("F2") +

@@ -192,8 +192,12 @@ if (vita)
 // a skin's attachments read when the skin is first used; needs --spine-share's streamed read) and --spine-clip (SkeletonClipping.ClipTriangles
 // through Shepherd.Hooks.SpineClip: the engine's native port). The passes edit one module, then it is written once (SpinePasses.Run); with
 // --spine-share alone the output is byte-for-byte kit #6's.
-bool spShare = args.Skip(2).Contains("--spine-share"), spLazy = args.Skip(2).Contains("--spine-lazyskin"), spClip = args.Skip(2).Contains("--spine-clip");
-if ((spShare || spLazy || spClip) && SpinePasses.Run(managed, outDir, rp, spShare, spLazy, spClip) != 0) { Console.Error.WriteLine("spine passes: refused (see above); spine-unity.dll not written"); Environment.Exit(3); }
+// Kit 14.1 (spine track, vita/notes/kit14-1-spine.md): --spine-once (a skeleton parsed once when two assets hold byte-identical inputs; needs
+// --spine-share). Without it every output is what it was.
+bool spShare = args.Skip(2).Contains("--spine-share"), spLazy = args.Skip(2).Contains("--spine-lazyskin"), spClip = args.Skip(2).Contains("--spine-clip"), spOnce = args.Skip(2).Contains("--spine-once");
+// Kit 14.4 (spine track, vita/notes/kit14-4-spine.md): --spine-lazyanim (the hooks at SkeletonData.FindAnimation / get_Animations; opt-in). Without it every output is what it was.
+bool spLazyAnim = args.Skip(2).Contains("--spine-lazyanim");
+if ((spShare || spLazy || spClip || spOnce || spLazyAnim) && SpinePasses.Run(managed, outDir, rp, spShare, spLazy, spClip, spOnce, spLazyAnim) != 0) { Console.Error.WriteLine("spine passes: refused (see above); spine-unity.dll not written"); Environment.Exit(3); }
 if (args.Skip(2).Contains("--addr-lazy") && AddrPasses.Run(managed, outDir, rp) != 0) { Console.Error.WriteLine("--addr-lazy: refused (see above); Unity.Addressables.dll not written"); Environment.Exit(3); }
 File.WriteAllText(Path.Combine(outDir, "icalls.json"), JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = false }));
 Console.WriteLine($"rewrote {icalls.Count} icalls in {mods.Count} assemblies ({unsupported} with span/byref-return parts stubbed) -> {outDir}");

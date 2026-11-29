@@ -217,6 +217,30 @@
 #define SHP_K6_IL_POOL_MB 10u
 #endif
 #define SHP_SAFETY_MB 6u            /* not given to the arena: later kernel/sceIo allocations, pthread-embedded bookkeeping */
+/* kit 14.3 mem, row (c) (vita/notes/kit14-3-mem.md): THREAD STACKS FROM MEASURED USE -- NOT READY, NOT THE DEFAULT (verify round): the default
+ * stays kit 14.2's sizes and memory kept (kit #6's set above + the k14 newlib row's 6 MiB in the play apps). SHEPHERD_STACKS=k143 = the TEST set
+ * (never in a kit env): Mono's other threads (the size Mono gives a thread that asks for none: the finalizer, the thread pool's workers, the
+ * game's dispatch / pathfinding / save writer threads, sgen's worker) 256 -> 64 KiB, the memory kept free for stacks 6 -> 4 MiB in the play
+ * apps, the engine's render thread 512 -> 128 KiB and helpers 128 -> 64 (Runtime/ThreadStacks.cs); the Mono thread keeps 2 MiB. Why it is not
+ * the default: the game's save writer ("MMJsonDataReadWriter Write Thread") was measured once (19.4 KiB, vlx) on 00098 with every game method
+ * INTERPRETED -- the interpreter calls interpreted methods without native recursion (its frames live on its own stack), so that number does
+ * not bound the native frames the same MessagePack formatters take when the game is AOT-compiled (00095 / 00194) or JIT-compiled -- and the
+ * save it wrote was the intro's near-empty 1,105 B (empty collections never enter their element formatters). Kit #6's rule stands: shrink
+ * the unsized threads only after an STK line for the save writer with native game frames and a populated save. The render thread's 55.6 KiB
+ * (device, kits #11-12, 00194 and Play MT) has no named cause. The single knobs win over any set. */
+#ifndef SHP_K143_MONO_STACK_KB
+#define SHP_K143_MONO_STACK_KB 2048u
+#endif
+#ifndef SHP_K143_THREAD_STACK_KB
+#define SHP_K143_THREAD_STACK_KB 64u
+#endif
+#ifndef SHP_K143_STACK_RESERVE_MB
+#define SHP_K143_STACK_RESERVE_MB 4u   /* (the play apps; the others keep kit #6's 10) */
+#endif
+#ifndef SHP_K143_SAFETY_MB
+#define SHP_K143_SAFETY_MB 6u
+#endif
+static unsigned g_safety_mb = SHP_SAFETY_MB;   /* kit 14.3 mem: the safety in force (stacks_config) */
 #define SHP_ARENA_MAX_MB 240u
 #define SHP_CARD_TABLE_MB 8u        /* sgen 32-bit card table: covers the whole 4 GiB address space */
 #define SHP_INTERP_STACKS_MB 10u    /* INTERP_STACK_SIZE = 1 MiB per thread that runs interpreted code (~8 expected) */
@@ -321,6 +345,12 @@ extern const int shepherd_static_symbols_count;
 static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_screen;
 static volatile int g_unhandled_printed, g_fail_count, g_oom_count;
+/* Kit 15 memdive (vita/notes/kit15-memdive.md, "End-of-run reports never run out of memory"; SHEPHERD_K15_REPORTS=1|0, default ON, 0 = kit 14.4):
+ * after the engine's end checkpoint (CPend) the session is over and only the end reports run. An OutOfMemoryException there is a report that
+ * found no room -- the engine catches it and says so in one line -- not a failure of the run: it gets a NOTE line and its own count (the END
+ * line names it) instead of a FAIL line, the OOM count and the red END. Before CPend nothing changes. */
+static int g_k15_reports = 1;          /* (main: SHEPHERD_K15_REPORTS) */
+static volatile int g_k15_end_phase, g_k15_end_oom, g_k15_end_refused, g_k15_end_cap;
 static SceUInt64 g_t0;   /* process time at main (us) */
 #ifdef SHEPHERD_GL
 static int g_gl_state, g_interactive;   /* vitaGL is up (gl_start); menu responses to the pad (kind 3, + kit #9's title press: kind 9) */
@@ -338,6 +368,24 @@ static int g_mem_guard;   /* 1 unless SHEPHERD_MEM_GUARD=0 (main) */
 #endif
 
 static double wall_s (void) { return (double) (sceKernelGetProcessTimeWide () - g_t0) / 1e6; }
+/* kit 14.2 boot (the K142 boot steps line; below main's kit 14.2 block): process time (us) at: 0 host main, 1 partition start, 2 pools done,
+ * 3 release asked, 4 released, 5 vitaGL up, 6 boot screen, 7 IL bundle start, 8 Mono thread, 9 runtime up (H9), 10 Main entered */
+static SceUInt64 g_k142_t [12];
+static void k142_t (int i) { if (i >= 0 && i < 12 && !g_k142_t [i]) g_k142_t [i] = sceKernelGetProcessTimeWide (); }
+/* kit 14.3 boot (b) (below gl_start's header: "THE ENGINE'S START BEHIND THE LOGOS"): 1 = this start runs the runtime's start while the launcher's logos play */
+static int g_k143b_ov, g_k143b_gate_open;
+static SceUID g_k143b_parked;
+static void k143b_card_courtesy (void);   /* before a host card read while the launcher loads its second clip */
+static void k143b_at_gate (void);         /* the Mono thread, right before Main is entered */
+static void k142_steps_line (void);
+/* kit 15 boot (k15_boot.inc.c, below kit 14.3's overlap): 1 = this start runs the engine's boot behind the logos (the runtime does not park at Main's door) */
+static int g_k15b_on;
+static void k15b_door (void);
+static void k15b_thread_end (void);
+static void k15b_line (void);
+static void k15b_note_pin (const char *who);
+static void k15b_premain (void);     /* the Mono thread right before mono_jit_exec: checkpoint 0's second place (the review's finding 6) */
+static void k15b_pace_line (void);   /* after the K8 BOOT line: the launcher's two clips as they played, both arms (the review's finding 3) */
 
 static volatile SceUInt64 g_activity_t;   /* the last line logged by anything but the watchdog (stall_check), or echoed by the engine */
 /* kit #7 measure (k7_measure.h, included below logs_dir): the black box's line rings, its event dump, the Chrome trace's GC ring */
@@ -347,14 +395,21 @@ static void k7_gc_note (SceUInt64 start, unsigned us);
 static void k7_calls_write (const char *tag);
 static void k10a_ilz_path (const char *name, char *path, size_t cap, unsigned *size);   /* device kit #10 aot (k10_aot.inc.c): the preload hook */
 static void k12_vpk_ilz_path (const char *name, char *path, size_t cap, unsigned *size);   /* kit #12 walkb (k12_walkb.inc.c): the VPK's DLLs in ILZ form */
+static int k144_match_image (const char *name, MonoImage *img);   /* kit 14.4 boot (k144_boot.inc.c, row d): a card file from another kit than this app */
+static void k144_match_end (const char *name);
+static int k144v_bytes_check (const char *name, const char *path, const void *data, unsigned size);   /* kit 14.4 boot (row c, fix round): a record-taken pair's bytes */
 static int k10a_ilz_on_now (void);   /* kit #10 integration (boot x aot): compressed IL on this start? (k10_aot.inc.c; k10_ilb.inc.c asks) */
 
+/* activity: 1 = the line counts as activity for the STALL? watchdog (0: the watchdog's own lines); + SHP_LOG_NORING = the line stays out of
+ * the black box's host-line ring (kit 14.2 logic: the watchdog's 5 s CLK line, which would otherwise fill the ring's 48 lines in 4 minutes) */
+#define SHP_LOG_NORING 2
 static void log_line_ex (const char *line, int activity)
 {
 	pthread_mutex_lock (&log_lock);
-	if (activity)
+	if (activity & 1)
 		g_activity_t = sceKernelGetProcessTimeWide ();
-	k7_ring_put (0, line);   /* kit #7: the black box's host-line ring (nothing before k7_init) */
+	if (!(activity & SHP_LOG_NORING))
+		k7_ring_put (0, line);   /* kit #7: the black box's host-line ring (nothing before k7_init) */
 	SceUID fd = sceIoOpen (LOG_FILE, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
 	if (fd >= 0) {
 		sceIoWrite (fd, line, strlen (line));
@@ -369,6 +424,13 @@ static void log_line_ex (const char *line, int activity)
 	pthread_mutex_unlock (&log_lock);
 }
 static void log_line (const char *line) { log_line_ex (line, 1); }
+/* kit 14.4 logic: a quiet heartbeat (kind 10) writes no line but is activity for the STALL? watch, as its P line was */
+static void log_activity (void)
+{
+	pthread_mutex_lock (&log_lock);
+	g_activity_t = sceKernelGetProcessTimeWide ();
+	pthread_mutex_unlock (&log_lock);
+}
 
 static char g_k8_last_fail [192];   /* kit #8 boot track: the FIRST FAIL line of the latest failure, for the clean boot screen's message (k8_fail_screen) */
 static char g_k8_fail_tag [16];     /* its tag ("FAIL G0 "), and how many FAIL lines with the same tag came after it (review fix: it was the last line) */
@@ -395,6 +457,7 @@ static void logf_ (const char *fmt, ...)
 }
 #define LOG(...) logf_ (__VA_ARGS__)
 static void end_run_now (const char *what);   /* (below, at the Mono thread) */
+static void k15_sprof_end (const char *tag);   /* kit 15 tools: the sampling profiler's end (k15_sprof.inc.c; SHEPHERD_K15_SPROF off: nothing) */
 
 /* ---------------------------------------------------------------- memory numbers */
 
@@ -556,6 +619,7 @@ static inline int k9_gc_base_update (int major, int kind, long long heap, volati
 static void k9_gc_scene_note (int frame, const char *note, int64_t alloc_main);   /* kit #9 gc: checkpoint kind 8 (k9_gc.inc.c) */
 static void k9_gc_census_walk (void);   /* kit #9 gc: the object-header census (research; SHEPHERD_GC_CENSUS=1) */
 static void k10_mem_major_walk (void);   /* kit #10 memory (k10_mem.inc.c): the size-class census (test only; SHEPHERD_K10_CENSUS=1) */
+static void k143_census_minor_walk (void);   /* kit 14.3 mem (k10_mem.inc.c): the census at a frame, its heap-as-it-stands walk (SHEPHERD_K10_CENSUS_AT) */
 static void k12_hdr_walk (void);   /* kit #12 walkb (k12_walkb.inc.c): the object-header census (test only; SHEPHERD_K12_HDRCENSUS=1) */
 static unsigned k13_il_vram_type (void);   /* kit #13 walkc (k13_walkc.inc.c): the IL pool's video-memory type (SHEPHERD_K13_IL_CACHED) */
 static unsigned k14_cap_over (void);       /* kit #14 newlib (k14_newlib.inc.c): the MiB the GC heap's cap leaves for the arena's other tenants */
@@ -640,7 +704,8 @@ static void gc_event_cb (MonoProfiler *prof, MonoProfilerGCEvent ev, uint32_t ge
 			k9_gc_census_walk ();   /* kit #9 gc (research, test only): nothing unless SHEPHERD_GC_CENSUS=1 */
 			k10_mem_major_walk ();  /* kit #10 memory (test only): nothing unless SHEPHERD_K10_CENSUS=1 */
 			k12_hdr_walk ();        /* kit #12 walkb (test only): nothing unless SHEPHERD_K12_HDRCENSUS=1 */
-		}
+		} else
+			k143_census_minor_walk ();   /* kit 14.3 mem (test only): nothing unless SHEPHERD_K10_CENSUS_AT's nursery collection is running */
 		break;
 	case MONO_GC_EVENT_POST_START_WORLD: {
 		if (!gcs.stop_t)
@@ -720,6 +785,15 @@ static void exception_throw_cb (MonoProfiler *prof, MonoObject *exc)
 	MonoClass *k = exc ? mono_object_get_class (exc) : NULL;
 	if (!k || strcmp (mono_class_get_name (k), "OutOfMemoryException") || strcmp (mono_class_get_namespace (k), "System"))
 		return;
+	if (g_k15_reports && g_k15_end_phase) {   /* kit 15 memdive: an end report, after the session's last frame */
+		int e = ++g_k15_end_oom;
+		if (e <= 3) {
+			LOG ("NOTE K15 end report: an OutOfMemoryException (#%d) AFTER the session's end checkpoint -- a report found no room at the GC cap; the engine "
+			     "names it and goes on. Not counted against the run (SHEPHERD_K15_REPORTS=0 = kit 14.4: a FAIL line and a red END):", e);
+			log_mem_ex ("end-report", 1);
+		}
+		return;
+	}
 	int n = ++g_oom_count;
 	if (n <= 5) {
 		LOG ("FAIL OutOfMemoryException thrown (#%d): the GC heap limit was hit (max-heap-size=%um; arena %u MiB). It may be caught, the run goes on:",
@@ -764,6 +838,12 @@ static void heap_limit_cb (size_t request, int space, size_t allocated, size_t m
 	 * a log line here: the GC lock is held. */
 	/* (kit #10 memory review fix R3: not while the shared pool's cap has just fallen below what sgen holds and no major has run since --
 	 * k10_guard_spare counts it; never set outside the pool) */
+	if (g_k15_reports && g_k15_end_phase) {   /* kit 15 memdive (verify round): after the session's end checkpoint a refusal at the cap is an end
+	                                           * report's -- the session is over, so it is a NOTE (the K15 end line counts it), not the guard's FAIL MEM */
+		if (++g_k15_end_cap <= 3)
+			LOG ("NOTE K15 end report: sgen refused %u KiB (%s) at the GC heap cap after the session's end checkpoint (not the memory guard's: the session is over)",
+			     (unsigned) (request / 1024), sgen_space_name (space));
+	} else
 	if (g_mem_guard && !g_host_quit && g_interactive - g_title_resp > 0 && !k10_guard_spare ()) {   /* (kit #9 review round 2: the title press does not arm it) */
 		g_host_quit = 1;
 		LOG ("FAIL MEM memory guard: the GC heap reached its %u MiB cap during play -- the app ends this session after the current frame "
@@ -925,8 +1005,13 @@ static void arena_log (const char *event, const MonoVitaArenaStats *s, size_t re
 	if (!strncmp (event, "FAIL", 4) && strcmp (event, "FAIL blocks")) {
 		if (request <= 16384u || k14_cap_over () == 22u)
 			LOG ("FAIL Mono arena exhausted (%u KiB requested): raise SHEPHERD_ARENA_MB or lower max-heap-size in env.txt; sgen exits next", (unsigned) (request / 1024));
-		else if (k14_refusals_named ())
+		else if (k14_refusals_named ()) {
+			if (g_k15_reports && g_k15_end_phase) {   /* kit 15 memdive: asked for by an end report (the NOTE K15 line follows if it becomes an exception) */
+				if (++g_k15_end_refused <= 3)
+					LOG ("NOTE K15 end report: the Mono arena refused %u KiB after the session's end checkpoint (the shared pool is full)", (unsigned) (request / 1024));
+			} else
 			LOG ("FAIL Mono arena refused %u KiB, not a block request sgen halves: the shared pool is full", (unsigned) (request / 1024));
+		}
 	}
 }
 
@@ -981,12 +1066,14 @@ static int read_file_ex (const char *path, void **data, unsigned *size, int il)
 }
 #define read_file(path, data, size) read_file_ex ((path), (data), (size), 0)
 
+static int g_env_file;   /* kit 14.4 logic: an env file was applied in this start (a test start); none = a PLAIN start (engine_env's k144 defaults) */
 static void apply_env_file (void)
 {
 	void *data;
 	unsigned size;
 	if (read_file (DIR_ "/" SHP_ENV_NAME, &data, &size) != 0)
 		return;
+	g_env_file = 1;
 	char *save = NULL;
 	for (char *line = strtok_r ((char *) data, "\r\n", &save); line; line = strtok_r (NULL, "\r\n", &save)) {
 		char *eq = strchr (line, '=');
@@ -1014,13 +1101,67 @@ static unsigned env_uint (const char *k, unsigned lo, unsigned hi, unsigned def)
 	}
 	return (unsigned) v;
 }
+/* kit 14.3 mem (verify round): SHEPHERD_STACKS read ONCE and the same way for every reader -- the host (stacks_config, k14_newlib_config) and the
+ * engine (Runtime/ThreadStacks.cs, VitaPack2's decoder): blanks around the name are ignored, and the environment is rewritten to the set in force
+ * (unset = the default) before the engine starts, so the engine reads what the host decided (no mixed arm from a near-miss value such as
+ * "k142 " or "K142"). A name that is not a set = the default, with one WARN line. */
+enum { STK_SET_DEFAULT = 0, STK_SET_K143 = 1, STK_SET_KIT5 = 2, STK_SET_KIT4 = 3 };
+static int g_stk_set = -1;
+static const char *g_stk_set_asked;   /* (an unknown name as written, for stacks_config's WARN line) */
+static int stacks_set (void)
+{
+	if (g_stk_set >= 0)
+		return g_stk_set;
+	const char *e = getenv ("SHEPHERD_STACKS");
+	char v [16];
+	size_t n = 0;
+	int too_long = 0;
+	if (e) {
+		while (*e == ' ' || *e == '\t')
+			e++;
+		n = strlen (e);
+		while (n && (e [n - 1] == ' ' || e [n - 1] == '\t'))
+			n--;
+	}
+	if (n >= sizeof v) {
+		too_long = 1;
+		n = sizeof v - 1;
+	}
+	if (n)
+		memcpy (v, e, n);
+	v [n] = 0;
+	if (!n || (!too_long && !strcmp (v, "k142")))
+		g_stk_set = STK_SET_DEFAULT;   /* (k142 = the default's name: kit 14.2's sizes) */
+	else if (!too_long && !strcmp (v, "k143"))
+		g_stk_set = STK_SET_K143;
+	else if (!too_long && !strcmp (v, "kit5"))
+		g_stk_set = STK_SET_KIT5;
+	else if (!too_long && !strcmp (v, "kit4"))
+		g_stk_set = STK_SET_KIT4;
+	else {
+		static char asked [40];
+		snprintf (asked, sizeof asked, "%s", getenv ("SHEPHERD_STACKS"));
+		g_stk_set_asked = asked;
+		g_stk_set = STK_SET_DEFAULT;
+	}
+	if (g_stk_set == STK_SET_DEFAULT)
+		unsetenv ("SHEPHERD_STACKS");
+	else
+		setenv ("SHEPHERD_STACKS", g_stk_set == STK_SET_K143 ? "k143" : g_stk_set == STK_SET_KIT5 ? "kit5" : "kit4", 1);
+	return g_stk_set;
+}
 static void stacks_config (void)
 {
-	const char *st = getenv ("SHEPHERD_STACKS");
-	int k4 = st && !strcmp (st, "kit4"), k5 = st && !strcmp (st, "kit5");
-	unsigned mono_kb = env_uint ("SHEPHERD_MONO_STACK_KB", 512, 8192, k4 ? SHP_MONO_STACK / 1024u : k5 ? SHP_K5_MONO_STACK_KB : SHP_K6_MONO_STACK_KB);
-	unsigned thr_kb = env_uint ("SHEPHERD_THREAD_STACK_KB", 64, 1024, k4 ? 1024u : k5 ? SHP_K5_THREAD_STACK_KB : SHP_K6_THREAD_STACK_KB);
+	int set = stacks_set ();
+	int k4 = set == STK_SET_KIT4, k5 = set == STK_SET_KIT5, k143 = set == STK_SET_K143;
+	if (g_stk_set_asked)
+		LOG ("WARN SHEPHERD_STACKS=%s is not a known set (k142, k143, kit5, kit4): the default (kit 14.2's sizes)", g_stk_set_asked);
+	unsigned mono_kb = env_uint ("SHEPHERD_MONO_STACK_KB", 512, 8192, k4 ? SHP_MONO_STACK / 1024u : k5 ? SHP_K5_MONO_STACK_KB : k143 ? SHP_K143_MONO_STACK_KB : SHP_K6_MONO_STACK_KB);
+	unsigned thr_kb = env_uint ("SHEPHERD_THREAD_STACK_KB", 64, 1024, k4 ? 1024u : k5 ? SHP_K5_THREAD_STACK_KB : k143 ? SHP_K143_THREAD_STACK_KB : SHP_K6_THREAD_STACK_KB);
+	/* (the play apps' default reserve comes from the kit #14 newlib row, k14_newlib_config: kit 14.2's 6 MiB by default, the test set's
+	 * SHP_K143_STACK_RESERVE_MB under SHEPHERD_STACKS=k143; the other apps keep kit #6's) */
 	g_stack_reserve_mb = env_uint ("SHEPHERD_STACK_RESERVE_MB", 4, 32, k4 ? SHP_STACK_RESERVE_MB : k5 ? SHP_K5_STACK_RESERVE_MB : SHP_K6_STACK_RESERVE_MB);
+	g_safety_mb = env_uint ("SHEPHERD_STACK_SAFETY_MB", 2, 32, k143 ? SHP_K143_SAFETY_MB : SHP_SAFETY_MB);   /* kit 14.3 mem */
 	g_il_pool_mb = env_uint ("SHEPHERD_IL_POOL_MB", 0, 64, k4 ? 0u : k5 ? SHP_K5_IL_POOL_MB : SHP_K6_IL_POOL_MB);
 	g_mono_stack_req = (mono_kb * 1024u + 4095u) & ~4095u;
 	g_thread_stack = thr_kb * 1024u;
@@ -1029,12 +1170,13 @@ static void stacks_config (void)
 #ifdef SHEPHERD_MAC_CHECK
 	g_sw_on = 0;   /* mac-check: real Mac threads (guard pages, other bounds); the watch is a Vita / vlx measurement */
 #endif
-	LOG ("H1 stacks (kit #6: sized from kit #5's device STK lines): Mono thread %u KiB, Mono's other threads %u KiB (the MT render thread asks for its own: "
+	LOG ("H1 stacks (%s): Mono thread %u KiB, Mono's other threads %u KiB (the MT render thread asks for its own: "
 	     "SHEPHERD_RENDER_STACK_KB, default %u); %u MiB kept free for thread stacks (+ %u safety); IL pool %u MiB%s; stack watch %s "
-	     "(kit #5: 8192 KiB, 256 KiB, render 1024, 16 MiB, IL pool 4 -- SHEPHERD_STACKS=kit5; kit #4: 8192, 1024, 20 MiB, none -- SHEPHERD_STACKS=kit4; "
-	     "knobs SHEPHERD_MONO_STACK_KB / _THREAD_STACK_KB / _STACK_RESERVE_MB / _IL_POOL_MB, SHEPHERD_STACK_WATCH=0)", g_mono_stack_req / 1024, thr_kb,
-	     k4 || k5 ? 1024u : 512u, g_stack_reserve_mb, SHP_SAFETY_MB, g_il_pool_mb,
-	     k4 ? " -- SHEPHERD_STACKS=kit4" : k5 ? " -- SHEPHERD_STACKS=kit5" : "", g_sw_on ? "ON (STK lines: each Mono thread's deepest stack use)" : "off");
+	     "(kit 14.3's TEST set, not ready: 2048 KiB, 64 KiB, render 128, 4 MiB in the play apps -- SHEPHERD_STACKS=k143; kit #5: 8192 KiB, 256 KiB, render 1024, 16 MiB, IL pool 4 -- SHEPHERD_STACKS=kit5; "
+	     "kit #4: 8192, 1024, 20 MiB, none -- SHEPHERD_STACKS=kit4; knobs SHEPHERD_MONO_STACK_KB / _THREAD_STACK_KB / _STACK_RESERVE_MB / _STACK_SAFETY_MB / _IL_POOL_MB, SHEPHERD_STACK_WATCH=0)",
+	     k143 ? "kit 14.3 TEST set (not ready): from measured use" : "kit #6: sized from kit #5's device STK lines", g_mono_stack_req / 1024, thr_kb,
+	     k4 || k5 ? 1024u : k143 ? 128u : 512u, g_stack_reserve_mb, g_safety_mb, g_il_pool_mb,
+	     k4 ? " -- SHEPHERD_STACKS=kit4" : k5 ? " -- SHEPHERD_STACKS=kit5" : k143 ? " -- SHEPHERD_STACKS=k143" : "", g_sw_on ? "ON (STK lines: each Mono thread's deepest stack use)" : "off");
 }
 
 /* kit #5 review (track mem): the stack watch -- each Mono thread's deepest stack use ON THE DEVICE (the Vita has no guard page: a stack
@@ -1250,6 +1392,29 @@ static void stack_watch_mono_start (void)
 	else
 		LOG ("WARN STK watch: no usable stack bounds for the Mono thread (sceKernelGetThreadInfo): no STK lines");
 }
+/* kit 14.3 mem (c): the host's main thread too -- its stack (sceUserMainThreadStackSize, 512 KiB) is fixed at link time and no device line
+ * has ever measured it (vlx: 7 KiB, but vlx's GL is a recorder: vitaGL's init runs on this thread on the device); painted right after
+ * stacks_config, its deepest use from there on is the "STK end: main thread (alive)" line (kit 15 sizes it from the device's).
+ * Verify round: OFF by default (the default = kit 14.2 exactly: no paint of this thread) -- SHEPHERD_STACK_WATCH_MAIN=1 turns it on (a test /
+ * measurement line, never painted on a device before), and only when the kernel's own bounds for this thread contain its stack pointer
+ * (the paint never takes the watch's "stack = its top" second reading here); otherwise one WARN line and no paint. */
+static void stack_watch_main_thread (void)
+{
+	const char *e = getenv ("SHEPHERD_STACK_WATCH_MAIN");
+	if (!g_sw_on || !(e && !strcmp (e, "1")))
+		return;
+	SceKernelThreadInfo info;
+	memset (&info, 0, sizeof (info));
+	info.size = sizeof (info);
+	char *sp = (char *) &info;
+	if (sceKernelGetThreadInfo (sceKernelGetThreadId (), &info) < 0 || !(sp >= (char *) info.stack && sp < (char *) info.stack + info.stackSize)) {
+		LOG ("WARN STK watch: the main thread's kernel bounds do not contain its stack pointer: not painted (SHEPHERD_STACK_WATCH_MAIN=1)");
+		return;
+	}
+	sw_register_self (0, "main thread");
+	LOG ("STK watch: the main thread's stack %u KiB painted (SHEPHERD_STACK_WATCH_MAIN=1: a test line; its deepest use on the STK end line)",
+	     (unsigned) info.stackSize / 1024u);
+}
 static void stack_watch_profiler (MonoProfilerHandle ph)
 {
 	if (!g_sw_on)
@@ -1262,6 +1427,7 @@ static void stack_watch_profiler (MonoProfilerHandle ph)
 static void stack_watch_mono_line (const char *tag, const char *why) { (void) tag; (void) why; }
 static void stack_watch_end_lines (const char *tag) { (void) tag; }
 static void stack_watch_mono_start (void) { }
+static void stack_watch_main_thread (void) { }
 static void stack_watch_profiler (MonoProfilerHandle ph) { (void) ph; }
 #endif
 
@@ -1563,9 +1729,15 @@ static void k9_floatpc_config (void)
 
 /* device kit #10 (track boot): the game's DLLs in one bundle, read in one stream (vita/notes/kit10-boot.md; SHEPHERD_K10_ILBUNDLE=0: kit #9) */
 int shepherd_vita_worker_mask (void);
+#include "k141_rtmem.inc.c"   /* kit 14.1 rtmem: runtime memory rows (row C: compressed IL's never-run bodies on the card) -- vita/notes/kit14-1-rtmem.md */
+#include "k143_ilmem.inc.c"   /* kit 14.3 ilmem: an unpacked IL body is let go once its reader is done -- vita/notes/kit14-3-ilmem.md */
+#include "k144_runonce.inc.c"   /* kit 14.4 runonce: run-once interpreter code let go after the load (vita/notes/kit14-4-runonce.md) */
+#include "k15_interp.inc.c"   /* kit 15 interp: the runtime rows of vita/patches/k15-interp.patch (vita/notes/kit15-interp.md) */
+#include "k15_route.inc.c"   /* kit 15 route: a plain start plays on into the intro (the apps whose walk passed on the device) */
 #include "k10_ilb.inc.c"
 static MonoAssembly *preload_hook (MonoAssemblyName *aname, char **assemblies_path, void *user_data)
 {
+	k143b_card_courtesy ();   /* kit 14.3 boot (b): behind the logos, not while the launcher loads its second clip */
 	const char *name = mono_assembly_name_get_name (aname);
 	const char *culture = mono_assembly_name_get_culture (aname);
 	if (!name || (culture && *culture))
@@ -1574,7 +1746,8 @@ static MonoAssembly *preload_hook (MonoAssemblyName *aname, char **assemblies_pa
 	unsigned size = 0;
 	void *ilb_data = NULL;   /* kit #10: the DLL from the bundle (k10_ilb.inc.c) -- no file call at all */
 	int ilb_ilz = 0, ilz_done = 0;
-	if (k10_ilb_take (name, &ilb_data, &size, path, sizeof (path), &ilb_ilz)) {
+	unsigned ilb_kept = 0;   /* kit 14.1 rtmem row C: the bytes the bundle's reader kept of it (< size: an ILZ entry's head) */
+	if (k10_ilb_take (name, &ilb_data, &size, &ilb_kept, path, sizeof (path), &ilb_ilz)) {
 		/* kit #10 integration (boot x aot): the bundle serves a DLL only in the form the loader reads without it THIS start -- the compressed-IL
 		 * choice (k10a_ilz_path: SHEPHERD_K10_ILZ, the ILZ file present and verified against its original) is made here, once, with the
 		 * original's own size; another form = the entry given back and the loose file read, exactly as without the bundle. (Before: a bundled
@@ -1593,7 +1766,7 @@ static MonoAssembly *preload_hook (MonoAssemblyName *aname, char **assemblies_pa
 			ilz_done = 1;   /* served: path = the form's file (for messages), size = the entry's */
 			if (is_ilz) { snprintf (path, sizeof (path), "%s", zp); k10_ilb_ilz_taken (); }
 		} else {
-			k10_ilb_release (ilb_data, size);
+			k10_ilb_release (ilb_data, ilb_kept);   /* (kit 14.1: the buffer holds the kept bytes) */
 			ilb_data = NULL;
 			k10_ilb_other_form ();
 			if (is_ilz) { snprintf (path, sizeof (path), "%s", zp); size = zs; ilz_done = 1; }   /* the ILZ file, verified above */
@@ -1646,19 +1819,78 @@ static MonoAssembly *preload_hook (MonoAssemblyName *aname, char **assemblies_pa
 	MonoAssembly *already = mono_assembly_loaded (aname);
 	if (already) {
 		pthread_mutex_unlock (&load_lock);
-		if (ilb_data) k10_ilb_release (ilb_data, size);   /* kit #10 */
+		if (ilb_data) k10_ilb_release (ilb_data, ilb_kept);   /* kit #10 (kit 14.1: the kept bytes) */
 		return already;
 	}
 	void *data = NULL;
 	int r;
+	unsigned full = 0;   /* kit 14.1 rtmem row C: > size = the image is the head of an ILZ form this long (the rest stays on the card) */
 	if (ilb_data) {   /* kit #10: read (and checked) by the bundle's thread */
 		data = ilb_data;
 		r = 0;
+		unsigned long long base = 0;
+		if (ilb_kept < size) {   /* kit 14.1 rtmem row C: the reader kept only the head -- the rest is read from the bundle on first use */
+			char ilb_path [sizeof g_ilb.path];
+			snprintf (ilb_path, sizeof ilb_path, "%s", g_ilb.path);
+			if (k10_ilb_where (name, &base) && k141_ilz_register (data, ilb_kept, size, ilb_path, base)) {
+				full = size;
+				size = ilb_kept;
+			} else {   /* (refused: the whole form read again from its own file, as kit 14 -- the bundle's copy is no longer whole) */
+				k10_ilb_release (ilb_data, ilb_kept);
+				ilb_data = data = NULL;
+				SAFE_BEGIN ();
+				r = read_file_ex (path, &data, &size, 1);
+				SAFE_END ();
+			}
+		}
 	} else {
 		SAFE_BEGIN ();
 		r = read_file_ex (path, &data, &size, 1);
 		SAFE_END ();
 		if (r == 0) k10_ilb_verify (name, data, size, !strncmp (path, GAME_MANAGED "-ilz/", sizeof (GAME_MANAGED "-ilz/") - 1));   /* kit #10: VERIFY mode only (integration: + the form read) */
+		if (r == 0) {   /* kit 14.4 boot (c, fix round): a VPK pair the build's record took this start -- the bytes just read must give the record's file
+				 * CRC-32 (as kit 14.3's full read checked the file); else the buffer goes and the original is read instead (kit 14.3's refusal) */
+			int k144b;
+			{
+				SAFE_BEGIN ();
+				k144b = k144v_bytes_check (name, path, data, size);
+				SAFE_END ();
+			}
+			if (k144b < 0) {
+				if (in_il_pool (data)) {
+					if ((char *) data + ((size + 1u + 16u) & ~15u) == g_il_pool + __atomic_load_n (&g_il_pool_used, __ATOMIC_RELAXED))
+						il_pool_rewind ((char *) data, size + 1u);
+				} else
+					free (data);
+				data = NULL;
+				snprintf (path, sizeof (path), "%.*s", (int) sizeof (path) - 1, rooted + 1);   /* app0:managed/<name>.dll (Assembly.Location's file; rooted = "/" + a path of this buffer) */
+				SAFE_BEGIN ();
+				r = read_file_ex (path, &data, &size, 1);
+				SAFE_END ();
+			}
+		}
+		/* kit 14.1 rtmem row C: an ILZ form read from its own file (managed-ilz/, the VPK's app0:managed-ilz/), checked whole above (kit 14.4 boot:
+		 * a VPK pair the build's record took = its bytes just above; a stamped pair = an earlier start's full check or bytes check, as kit 14.3): its
+		 * head kept, the rest read from this file on first use, each block's CRC-32 checked (row off, not an ILZ form, a buffer that cannot shrink in
+		 * place: the whole file, kit 14) */
+		unsigned kept = 0;
+		if (r == 0 && (!strncmp (path, GAME_MANAGED "-ilz/", sizeof (GAME_MANAGED "-ilz/") - 1) || !strncmp (path, K12_VPK_ILZ "/", sizeof (K12_VPK_ILZ "/") - 1))
+		    && k141_ilz_trim ((char **) &data, size, &kept)) {
+			if (k141_ilz_register (data, kept, size, path, 0)) {
+				full = size;
+				size = kept;
+			} else {   /* (refused: the file read again whole) */
+				if (in_il_pool (data)) {
+					if ((char *) data + ((kept + 1u + 16u) & ~15u) == g_il_pool + __atomic_load_n (&g_il_pool_used, __ATOMIC_RELAXED))
+						il_pool_rewind ((char *) data, kept + 1u);
+				} else
+					free (data);
+				data = NULL;
+				SAFE_BEGIN ();
+				r = read_file_ex (path, &data, &size, 1);
+				SAFE_END ();
+			}
+		}
 	}
 	if (r != 0) {
 		pthread_mutex_unlock (&load_lock);
@@ -1667,10 +1899,13 @@ static MonoAssembly *preload_hook (MonoAssemblyName *aname, char **assemblies_pa
 	}
 	MonoImageOpenStatus st = MONO_IMAGE_OK;
 	MonoImage *img = mono_image_open_from_data_with_name ((char *) data, size, 0 /* keep our buffer */, &st, 0, rooted);
-	MonoAssembly *a = img ? mono_assembly_load_from_full (img, rooted, &st, 0) : NULL;
+	int k144_bad = img && k144_match_image (name, img);   /* kit 14.4 boot (d): not the file this app's AOT images were built with -- never handed to Mono */
+	MonoAssembly *a = img && !k144_bad ? mono_assembly_load_from_full (img, rooted, &st, 0) : NULL;
 	if (img)
 		mono_image_close (img);   /* the assembly holds its own reference */
 	if (!a) {
+		if (full)
+			k141_ilz_unregister (data);   /* kit 14.1 rtmem row C: no image may find the head's registration once its buffer is gone */
 		/* the image (if any) is closed and never referenced the buffer as its own. kit #5 review: an IL pool buffer is rewound while
 		 * load_lock is still held -- after the unlock another thread's load could take the pool space just behind it */
 		if (in_il_pool (data)) {
@@ -1681,6 +1916,8 @@ static MonoAssembly *preload_hook (MonoAssemblyName *aname, char **assemblies_pa
 		} else
 			free (data);
 		pthread_mutex_unlock (&load_lock);
+		if (k144_bad)
+			k144_match_end (name);   /* (never returns: the host's clean end) */
 		LOG ("FAIL cannot load %s (image status %d)", path, (int) st);
 		return NULL;
 	}
@@ -1698,10 +1935,35 @@ static MonoAssembly *preload_hook (MonoAssemblyName *aname, char **assemblies_pa
 static SceUInt64 g_cp_t, g_cp_frame_t;
 static int g_cp_frame;
 static volatile int g_last_frame = -1;   /* the frame of the engine's last checkpoint / P line (any kind) */
+static unsigned g_k144_quiet;   /* kit 14.4 logic: quiet heartbeats (kind 10) taken */
 static char g_end_note [700];
 static int g_end_frame = -1;
 
 static void k11_cheap_line (const char *tag);   /* kit #11 walk (k11_walk.inc.c): the C heap's census after the mono: line */
+/* kit 15 boot (vita/notes/kit15-boot.md, row "Interpreter transform cache": its measurement). The interpreter's own counters, which Mono keeps in
+ * every build (interp.c's mono_interp_stats: generate () timed end to end -- the IL read, the tokens resolved, the passes, the code emitted -- and
+ * two of its passes timed alone, by mono_100ns_ticks: each transforming thread's own wall clock, SUMMED over the threads -- not a share of the
+ * boot's wall clock), printed with every mono: line and once more after the engine's K7 BOOT line (the Main Menu). Read with the review's finding 8
+ * (transform.c of the fork): the two passes run only in the OPTIMIZED tier (interp_optimize_code under td->optimized: tier 0 first, optimized after
+ * 1,000 calls -- the k144 runonce line's 'first-tier code made' vs 'optimized tier'), so their share bounds nothing for the tier-0 bulk; the method
+ * count also takes methods that never reach generate () (a delegate's runtime-provided Invoke with no wrapper) and kit 14.4 runonce's transforms
+ * again. Read only (two 32-bit halves of a 64-bit counter may tear: a log line, never a decision). SHEPHERD_K15_TLINE=0: no line. The layout is
+ * .NET 8.0.31's interp-internals.h MonoInterpStats (no Vita patch changes it). */
+typedef struct { long long transform_time, methods_transformed, cprop_time, super_instructions_time; int stloc_nps, movlocs, copy_propagations, constant_folds,
+	ldlocas_removed, killed_instructions, emitted_instructions, super_instructions, added_pop_count, inlined_methods, inline_failures; } K15InterpStats;
+extern K15InterpStats mono_interp_stats __attribute__ ((weak));
+static void k15t_line (const char *tag)
+{
+	static int off = -1;
+	if (off < 0) { const char *e = getenv ("SHEPHERD_K15_TLINE"); off = e && !strcmp (e, "0"); }
+	if (off || !&mono_interp_stats) return;
+	const K15InterpStats *st = &mono_interp_stats;
+	long long n = st->methods_transformed, t = st->transform_time, c = st->cprop_time, si = st->super_instructions_time;
+	LOG ("%s K15T interpreter transforms: %lld methods, %.1f ms (generate () end to end, each transforming thread's own clock summed: not a wall-clock share; %.3f ms "
+	     "a method) | of it the copy propagation pass %.1f ms, the super-instruction pass %.1f ms (the optimized tier only) | inlined %d (refused %d), %d instructions "
+	     "emitted -- kit 15 boot: the transform's own count, read with the k144 runonce line's tiers",
+	     tag, n, t / 1e4, n ? t / 1e4 / (double) n : 0.0, c / 1e4, si / 1e4, st->inlined_methods, st->inline_failures, st->emitted_instructions);
+}
 static void mono_counters_line (const char *tag)
 {
 	MonoVitaRuntimeStats rs;
@@ -1711,6 +1973,7 @@ static void mono_counters_line (const char *tag)
 	     rs.aot_methods, rs.methods, rs.initialized_classes, rs.used_classes, rs.generic_classes, rs.inflated_types, rs.inflated_methods,
 	     (unsigned) rs.vtable_bytes / 1024, (unsigned) rs.static_data_bytes / 1024, (unsigned) rs.imt_bytes / 1024, rs.delegates_created);
 	k11_cheap_line (tag);   /* kit #11 walk: the C heap's census (SHEPHERD_K11_CHEAP=0: none) */
+	k15t_line (tag);   /* kit 15 boot: the interpreter's transform counters (SHEPHERD_K15_TLINE=0: none) */
 	/* V6 stage 2: managed Thread.Yield's back-off (mono-vita-yield.c): the game's Dispatch Thread polls with it */
 	uint64_t yc = 0, yd = 0, yb = 0, yn = 0;
 	mono_vita_get_yield_stats (&yc, &yd, &yb, &yn);
@@ -1719,6 +1982,10 @@ static void mono_counters_line (const char *tag)
 }
 
 #ifdef SHEPHERD_GL
+int shepherd_k141_vgl_spill (char *out, unsigned n) __attribute__ ((weak));   /* kit 14.1 texmem: k10_vglmem.c (device), vita/vlx/vramcheck.inc.c (VLX) */
+void shepherd_k141_vgl_spill_off (int off) __attribute__ ((weak));   /* kit 14.1 texmem: SHEPHERD_K141_VGLSPILL=0 = the spill count off (k10_vglmem.c; none under VLX) */
+int shepherd_k142_pics_line (char *out, unsigned n, int part) __attribute__ ((weak));   /* kit 14.2 pics: vitaGL's GPU transfers / swaps (k142_pics.c; none under VLX) */
+void shepherd_k142_pics_init (void (*log) (const char *line)) __attribute__ ((weak));   /* kit 14.2 pics: the switches + the log, before vglInit */
 /* vitaGL's pools (free/total KiB) + frames handed to the display. On the GL thread only (the engine's, or main after it ended). */
 static void gl_pools_line (const char *tag)
 {
@@ -1727,6 +1994,22 @@ static void gl_pools_line (const char *tag)
 	for (int i = 0; i < 5 && o < (int) sizeof (d); ++i)
 		o += snprintf (d + o, sizeof (d) - o, "%s%s %u/%u", i ? ", " : "", shepgl_pool_name (i), shepgl_pool_kib (i, 0), shepgl_pool_kib (i, 1));
 	LOG ("%s vgl pools free/total KiB: %s | frames shown %u", tag, d, shepgl_swap_count ());
+	/* kit 14.1 texmem (k10_vglmem.c): what vitaGL's GPU allocators put into newlib once its pools were full -- the SPILL, invisible in the line
+	 * above (its "newlib" is vitaGL's own 2 MiB range); VLX: the checked model's figure (vramcheck.inc.c), or no figure */
+	char sp [320];
+	if (shepherd_k141_vgl_spill) {
+		shepherd_k141_vgl_spill (sp, sizeof sp);
+		LOG ("%s vgl spill: %s", tag, sp);
+	} else
+		LOG ("%s vgl spill: not counted (no vgl_memalign wrap in this link)", tag);
+	/* kit 14.2 pics (k142_pics.c): the texture uploads' GPU transfers + the fence, and per swap the data pool, the purge list, vitaGL's collector */
+	if (shepherd_k142_pics_line) {
+		static const char *const nm [3] = { "vgl xfer", "vgl swaps", "vgl xfer refusals" };
+		char kp [900];
+		for (int part = 0; part < 3; part++)
+			if (shepherd_k142_pics_line (kp, sizeof kp, part) > 0)
+				LOG ("%s %s: %s", tag, nm [part], kp);
+	}
 }
 #endif
 
@@ -1841,8 +2124,17 @@ static void cicache_dump (const char *tag) { }
  * in use comes from the managed side (GC.GetTotalMemory(false), taken in GC-unsafe state). */
 #ifdef SHEPHERD_JIT
 extern void mono_shepjit_frame (int frame) __attribute__ ((weak));   /* kit #9 track jit (k8_jit_host.inc.c): the tier's heartbeat */
+static void k15_evict_beat (int frame);                       /* kit 15 evict (k15_evict.inc.c): JIT eviction's heartbeat (at most one pass) */
+static void k15_evict_scene (int frame, const char *note);    /* ... and the area handoff (checkpoint kind 8) */
+static void k15_jit_cp_lines (const char *tag);               /* ... and the JIT's report at every checkpoint (k8_jit_host.inc.c) */
 #endif
 static void k10_fp_watch (int frame);   /* kit #10 fidelity (k10_fp.inc.c): the float rules re-checked at every heartbeat (SHEPHERD_K10_FPSCR) */
+#ifdef SHEPHERD_GL
+static void k143_clipmem_valve (int frame);   /* kit 14.3 vram (k8_boot.inc.c): the scene clip's held work area given back when vitaGL put GPU memory in newlib */
+#endif
+/* kit 15 engine (k15_core.inc.c, included with the Mono thread's code below): the main-core census lines */
+static void k15c_cp_line (const char *tag, int frame);
+static void k15c_end (const char *tag);
 void shepherd_vita_engine_checkpoint (int frame, int kind, const char *note, int64_t gc_heap, int64_t alloc_main,
 				      int minors, int majors, int live_objects)
 {
@@ -1853,10 +2145,18 @@ void shepherd_vita_engine_checkpoint (int frame, int kind, const char *note, int
 	}
 	if (kind == 6) {   /* kit #7 (Diag/K7.cs): one engine line for the host log, as it is -- the BOOT numbers (never a frame report) */
 		LOG ("%s", note ? note : "");
+		if (note && !strncmp (note, "K7 BOOT", 7))
+			k15t_line ("K7 BOOT");   /* kit 15 boot: the transform counters at the Main Menu (SHEPHERD_K15_TLINE=0: none) */
 		return;
 	}
 	if (kind == 8) {   /* kit #9 gc (Runtime/K9Gc.cs): a scene load starts -- the per-scene nursery sizing (k9_gc.inc.c; never a frame report) */
 		k9_gc_scene_note (frame, note, alloc_main);
+		return;
+	}
+	if (kind == 15) {   /* kit 15 evict (Diag/VitaHost.cs K15Scene): a scene load starts -- the area handoff of the JIT's eviction (never a frame report) */
+#ifdef SHEPHERD_JIT
+		k15_evict_scene (frame, note);   /* (k15_evict.inc.c: the area being left -- its own compiled code goes once the new one has run a while) */
+#endif
 		return;
 	}
 	g_last_frame = frame;
@@ -1881,20 +2181,48 @@ void shepherd_vita_engine_checkpoint (int frame, int kind, const char *note, int
 		     frame, note ? note : "");
 		return;
 	}
+	if ((kind == 0 || kind == 1 || kind == 7 || kind == 10) && !g_gl_unsafe)
+		k143_clipmem_valve (frame);   /* kit 14.3 vram, review fix (k8_boot.inc.c; SHEPHERD_K143_CLIPMEM_VALVE=0 = none): heartbeats + checkpoints, not the end */
 #endif
 	SceUInt64 now = sceKernelGetProcessTimeWide ();
 	double ms_per_frame = frame > g_cp_frame && g_cp_frame_t ? (double) (now - g_cp_frame_t) / 1000.0 / (frame - g_cp_frame) : 0;
+	if (kind == 0 || kind == 7 || kind == 10)   /* (10: kit 14.4 logic's quiet heartbeat, when that track's row is merged) */
+		k144_heartbeat (frame);   /* kit 14.4 runonce: a sweep when its moment has come (k144_runonce.inc.c), before this heartbeat's memory numbers */
 	MemSnap m;
 	mem_snap (&m, 0);
+	if (kind == 10) {   /* kit 14.4 logic (Diag/VitaHost.cs K144Quiet): a QUIET heartbeat -- every functional part of kind 0 / 7, no line */
+		char slope [40];
+#ifdef SHEPHERD_JIT
+		if (mono_shepjit_frame)
+			mono_shepjit_frame (frame);
+#endif
+		newlib_watch (&m, frame, slope, sizeof (slope));   /* (the slope ring, the WARN line and the memory guard, as a P line's) */
+		k10_mem_heartbeat (frame, &m);                     /* (the pressure ladder, the memory timeline) */
+#ifdef SHEPHERD_JIT
+		k15_evict_beat (frame);                            /* (kit 15 evict: a pass when one is due; after the ladder's own step) */
+#endif
+		log_activity ();                                   /* (the STALL? watch: a heartbeat came) */
+		g_k144_quiet++;
+		if (!g_cp_frame_t) {
+			g_cp_frame = frame;
+			g_cp_frame_t = now;
+		}
+		g_cp_t = now;
+		return;
+	}
 	if (kind == 0 || kind == 7) {   /* kit #8 speed (Diag/VitaHost.cs, SHEPHERD_K8_HEAP): kind 7 = a heartbeat whose heap is sgen's at the last collection ("gc heap@gc") */
-		char slope [40], ie [128];
+		char slope [40], ie [320];
 #ifdef SHEPHERD_JIT
 		if (mono_shepjit_frame)
 			mono_shepjit_frame (frame);   /* kit #9: every heartbeat (50 frames): frame-based counter decay, the count window (a plain pthread lock at most) */
 #endif
 		newlib_watch (&m, frame, slope, sizeof (slope));
 		k10_mem_heartbeat (frame, &m);   /* kit #10 memory: the pressure ladder's level, the memory timeline (k10_mem.inc.c) */
+#ifdef SHEPHERD_JIT
+		k15_evict_beat (frame);          /* kit 15 evict: JIT eviction -- a pass when one is due (after the ladder's own step) */
+#endif
 		cicache_note (ie, sizeof (ie));
+		k15_interp_note (ie + strlen (ie), sizeof (ie) - strlen (ie));   /* kit 15 interp: count mode only */
 		/* k4-display: the clocks the kernel reports NOW, every heartbeat (a PSVshell profile -- e.g. 500 MHz -- set after our start shows here) */
 		LOG ("P f=%d wall=%.1fs %.0f ms/frame | gc heap%s %u KiB, gcs %d/%d | arena %u KiB, newlib %u KiB%s, free user %u KiB | clk arm %d bus %d gpu %d MHz | %s%s",
 		     frame, wall_s (), ms_per_frame, kind == 7 ? "@gc" : "", (unsigned) (gc_heap / 1024), minors, majors, (unsigned) (m.arena.used / 1024), m.newlib_used_k, slope, m.free_user_k,
@@ -1904,7 +2232,8 @@ void shepherd_vita_engine_checkpoint (int frame, int kind, const char *note, int
 		snprintf (tag, sizeof (tag), kind == 2 ? "CPend" : "CP%d", frame);
 		static int sw_cp;
 		if (!sw_cp++)   /* kit #5 review: the Mono thread's stack at the first checkpoint (the GL programs and the boot GC behind it) */
-			stack_watch_mono_line ("cp0", "the GL programs built and the boot GC's 256 KiB clearing done");
+			stack_watch_mono_line (frame == 0 ? "cp0" : tag, frame == 0 ? "the GL programs built and the boot GC's 256 KiB clearing done"
+			                       : "the first checkpoint of this start (no CP0: a plain start has no default checkpoints -- kit 14.4 logic)");
 		pause_window (pauses, sizeof (pauses));
 		LOG ("%s f=%d wall=%.1fs (%.0f ms/frame since f%d) | %s", tag, frame, wall_s (), ms_per_frame, g_cp_frame, note ? note : "");
 		LOG ("%s ram: free main(user) %u KiB, cdram %u KiB, phycont %u KiB | newlib heap used %u KiB, sbrk %u, peak %u of %u KiB | arena used %u KiB, peak %u of %u KiB (%u extents, largest free %u KiB)",
@@ -1916,7 +2245,14 @@ void shepherd_vita_engine_checkpoint (int frame, int kind, const char *note, int
 		     pauses, (unsigned) (alloc_main / 1024), live_objects);
 		LOG ("%s il: %u assemblies read into RAM, %llu KiB%s | max-heap-size refusals so far: %u | OutOfMemoryException: %d", tag, g_il_files, g_il_bytes / 1024,
 		     il_pool_note (), mono_vita_heap_limit_count (), g_oom_count);
+		k141_cp_line (tag);   /* kit 14.1 rtmem: row C's card reads so far (one short line) */
+		k143_cp_line (tag);   /* kit 14.3 ilmem: the unpacked IL bodies in memory now (one short line) */
+		k144_cp_line (tag);   /* kit 14.4 runonce: the first-tier code in blocks now, let go, transformed again (one line) */
+#ifdef SHEPHERD_JIT
+		k15_jit_cp_lines (tag);   /* kit 15 evict: the JIT's report at every checkpoint (a run whose END is lost keeps it) */
+#endif
 		mono_counters_line (tag);
+		k15c_cp_line (tag, frame);   /* kit 15 engine: the main thread's preemptions and run time since the last checkpoint, the busiest helpers (k15_core.inc.c) */
 #ifdef SHEPHERD_GL
 		gl_pools_line (tag);
 #endif
@@ -1924,12 +2260,22 @@ void shepherd_vita_engine_checkpoint (int frame, int kind, const char *note, int
 		g_cp_frame = frame;
 		g_cp_frame_t = now;
 		if (kind == 2) {
+			k15_sprof_end (tag);   /* kit 15 tools: the sampling profiler's last segment + END line (off: nothing) */
+			if (g_k144_quiet)
+				LOG ("K144 diagnostics (%s): %u quiet heartbeat(s) -- the valve, the memory ladder, the newlib guard, the float rules and the STALL? watch's "
+				     "activity each, no P line (a full P line every 500 frames; SHEPHERD_K144_DIAG=0 = kit 14.3)", tag, g_k144_quiet);
 			k9_gc_scene_note (frame, "end", alloc_main);   /* kit #9 gc: the last scene's window (per-scene nursery sizing) */
 			g_end_frame = frame;
 			snprintf (g_end_note, sizeof (g_end_note), "%s", note ? note : "");
 			cicache_dump (tag);
 			k9_fast_tls_end (tag);
 			k10a_end (tag);   /* device kit #10 aot: the learning record written + its END line, the compressed-IL END line */
+			k141_end (tag);   /* kit 14.1 rtmem: row C's END line (the card reads) */
+			k143_end (tag);   /* kit 14.3 ilmem: the unpacked IL bodies' END line */
+			k144_end (tag);   /* kit 14.4 runonce: the END line */
+			k15_interp_end (tag);   /* kit 15 interp: count mode only */
+			k15c_end (tag);   /* kit 15 engine: every thread of the main-core census (k15_core.inc.c) */
+			g_k15_end_phase = 1;   /* kit 15 memdive: from here only the end reports run (exception_throw_cb, arena_log) */
 		}
 	}
 	if (!g_cp_frame_t) {
@@ -1983,9 +2329,13 @@ static void k6_worker_note (SceUID tid, const char *who)
 	}
 	pthread_mutex_unlock (&g_k6_mu);
 }
+static void k15c_pinned (SceUID uid, const char *who, int fresh);   /* kit 15 engine (k15_core.inc.c): a priority the main-core rule lowered given back first */
+static void k15c_main_pinned (void);                     /* kit 15 engine: the rule for the Mono threads that started before the main thread's pin */
 int shepherd_vita_pin (int mask, const char *who)
 {
+	k15b_note_pin (who);   /* kit 15 boot: the JIT's compiler thread begins (the K15 line says whether before the hold) */
 	SceUID me = sceKernelGetThreadId ();
+	k15c_pinned (me, who, 0);
 	int before = sceKernelGetThreadCpuAffinityMask (me);
 	int rc = sceKernelChangeThreadCpuAffinityMask (me, mask);
 	int after = sceKernelGetThreadCpuAffinityMask (me);
@@ -2008,6 +2358,8 @@ int shepherd_vita_pin (int mask, const char *who)
 	     (unsigned) mask, (unsigned) rc, (unsigned) after, rc < 0 ? " (NOT PINNED: the kernel refused the mask; the thread keeps its affinity)" : after != mask ? " (the read-back differs from the mask)" : "", pr);
 	if (rc >= 0 && (mask == SHP_CORE3_MASK || mask == SHP_USER2_MASK))
 		k6_worker_note (me, who);   /* kit #6 toggles: a worker the 4th CPU Core row may move later */
+	if (rc >= 0 && mask == 0x10000 && me == g_mono_tid)
+		k15c_main_pinned ();   /* kit 15 engine: the Mono threads that started before the main thread's pin get the main-core rule now */
 	return rc < 0 ? rc : 0;
 }
 
@@ -2127,6 +2479,7 @@ static void k6_core3 (int use)
  * a weak no-op in shepaudio's own builds): the mask asked for at creation and the kernel's read-back. */
 void shepherd_vita_thread_note (int thid, const char *name, int mask)
 {
+	k15c_pinned ((SceUID) thid, name, 1);   /* kit 15 engine: into the main-core census (a host thread placed at its creation) */
 	int back = sceKernelGetThreadCpuAffinityMask ((SceUID) thid);
 	LOG ("PIN %s (SceUID 0x%x): created with cpu affinity 0x%x, read back 0x%x%s", name ? name : "?", (unsigned) thid, (unsigned) mask, (unsigned) back,
 	     back < 0 ? " (read-back failed)" : mask && back != mask ? " (the read-back differs from the mask)" : "");
@@ -2375,6 +2728,9 @@ void *shepaudio_proc (const char *name)
 /* device kit #10 (track fidelity): SHEPHERD_K10_FPSCR=pc -- the PC's float rules (FZ 0, DN 0, nearest) written on every thread the game's code runs on
  * (vita/notes/kit10-fidelity.md section 1; unset / 0 = kit #9: nothing written) */
 #include "k10_fp.inc.c"
+/* kit 15 engine: the main-core census lines (default) and the main-core rule, a test arm OFF by default (SHEPHERD_K15_CORE=1: every other Mono
+ * thread off USER_0 where the main thread is pinned there; vita/notes/kit15-engine.md section 3) */
+#include "k15_core.inc.c"
 
 /* ---------------------------------------------------------------- the Mono thread */
 
@@ -2388,6 +2744,9 @@ static int g_args_from_file;   /* kit #6: the args file was read (its frames are
 
 static void clocks_line (const char *when);
 static void exit_process (int code);
+#ifdef SHEPHERD_JIT
+static void k8_jit_fail_end (void);   /* kit 15 evict (k8_jit_host.inc.c): the JIT's report at the host's own end */
+#endif
 static const char *logs_dir (void);
 #ifdef SHEPHERD_GL
 static void gl_fill (float r, float g, float b);
@@ -2404,7 +2763,12 @@ static void end_run_now (const char *what)
 		for (;;)
 			sceKernelDelayThread (1000 * 1000);
 	}
+	k15_sprof_end ("FAIL END");   /* kit 15 tools: the sampling profiler's last segment, no names made (off: nothing) -- FIRST (review): its
+	                                * ask in flight holds the runtime's suspend lock until this thread polls, which it does in there */
 	log_mem_ex ("end-now", 1);
+#ifdef SHEPHERD_JIT
+	k8_jit_fail_end ();   /* kit 15 evict: the J2 report here too (kit 14.4 STEP 1: an OutOfMemoryException at the GC cap ended the run and the report was never printed) */
+#endif
 	stack_watch_end_lines ("FAIL END");   /* kit #5 review (the threads are all still there: the process exits below) */
 	k9_fp_threads_line ("FAIL END");      /* kit #9 second review */
 	k10_fp_end_line ("FAIL END");         /* kit #10 fidelity (SHEPHERD_K10_FPSCR on only) */
@@ -2468,6 +2832,8 @@ static void *mono_thread (void *arg)
 	int old;
 	pthread_setcancelstate (PTHREAD_CANCEL_DISABLE, &old);
 	void *r = mono_thread_body (arg);
+	k15b_thread_end ();   /* kit 15 boot: a hold not yet answered must not leave the main thread waiting (off: nothing) */
+	if (g_k143b_ov && !g_k143b_gate_open) sceKernelSignalSema (g_k143b_parked, 1);   /* (kit 14.3: a runtime that ended before its gate must not leave the main thread waiting) */
 	sceKernelSignalSema (g_done_sema, 1);
 	return r;
 }
@@ -2498,6 +2864,76 @@ static const char *logs_dir (void)
 }
 
 #include "k7_measure.h"   /* kit #7 track measure: the black box, the first-call trace, the sampler, the BOOT export */
+
+/* kit 15 tools: THE SAMPLING PROFILER ON THE VITA (k15_sprof.inc.c; vita/notes/kit15-tools.md): SHEPHERD_K15_SPROF unset / 0 = nothing (no
+ * thread, no memory, no call per frame). What the sampler needs from this host: */
+#define K15S_LOG(...) LOG (__VA_ARGS__)
+static unsigned long long k15s_now_us (void) { return sceKernelGetProcessTimeWide (); }
+static int k15s_gc_stopped (void) { return gcs.stop_t != 0; }
+static unsigned k15s_gc_count (void) { return gcs.count [0] + gcs.count [1]; }
+static int k15s_frame (void) { return g_k7_bb_blk ? g_k7_bb_blk [3] : g_last_frame; }   /* (the black box's frame: exact; else the last heartbeat's) */
+static int k15s_target_waiting (void)   /* the kernel's view of the main thread: 1 waiting, 0 running / ready, -1 unknown */
+{
+	SceKernelThreadInfo ti;
+	memset (&ti, 0, sizeof (ti));
+	ti.size = sizeof (ti);
+	if (!g_mono_tid || sceKernelGetThreadInfo (g_mono_tid, &ti) < 0)
+		return -1;
+	return (ti.status & SCE_THREAD_WAITING) ? 1 : 0;
+}
+static void k15s_pin_self (void) { if (pin_requested ()) shepherd_vita_pin (shepherd_vita_worker_mask (), "k15-sprof"); }
+static void k15s_sleep_us (unsigned us) { sceKernelDelayThread (us); }
+static SceUID g_k15s_fd = -1;
+static int k15s_open (void)
+{
+	char p [160];
+	sceIoMkdir (logs_dir (), 0777);   /* (an env file's SHEPHERD_LOG_DIR: the engine makes that folder only later, at its log's open -- VLX t3devsp) */
+	snprintf (p, sizeof (p), "%s/sprof.tsv", logs_dir ());
+	g_k15s_fd = sceIoOpen (p, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+	return g_k15s_fd >= 0;
+}
+static void k15s_write (const char *b, unsigned n) { if (g_k15s_fd >= 0) sceIoWrite (g_k15s_fd, b, n); }
+static void k15s_close (void) { if (g_k15s_fd >= 0) sceIoClose (g_k15s_fd); g_k15s_fd = -1; }
+#define K15S_TARGET_ID (k15s.target)
+/* (review) the sampler ON keeps the baseline JIT's verdicts off the card's learning cache: each stop sets the runtime's mono_polling_required
+ * for its whole window, every JIT trace leaves at its next SAFEPOINT meanwhile, so a trace under the monitor advances fewer slots and more
+ * get the monitor's 'not worth it' (VLX, the same build and env: 27 vs 20, and 20-21 in every run without the sampler) -- an 'N' saved to
+ * ux0:data/shepherd/cache/jit-learn.tsv takes that entry point away from every LATER session (sj_add_entry). So the profiled run reads a
+ * copy of the card's cache in its own log folder and writes its verdicts there (it starts as warm as an unprofiled run). An env file's own
+ * SHEPHERD_JIT_LEARN wins; SHEPHERD_K15_SPROF=...,learn=card = the card's file as before (the switch back). Main thread, before the runtime. */
+static void k15_sprof_env (void)
+{
+#ifdef SHEPHERD_JIT
+	const char *e = getenv ("SHEPHERD_K15_SPROF"), *j = getenv ("SHEPHERD_JIT"), *l = getenv ("SHEPHERD_JIT_LEARN");
+	if (!e || !*e || !strcmp (e, "0") || (j && !strcmp (j, "0")))
+		return;
+	if (l || strstr (e, "learn=card")) {
+		LOG ("K15 SPROF: the JIT's learning cache as set (%s): this run's verdicts go there", l ? "SHEPHERD_JIT_LEARN in " SHP_ENV_NAME : "learn=card");
+		return;
+	}
+	char dst [192];
+	sceIoMkdir (logs_dir (), 0777);
+	snprintf (dst, sizeof dst, "%s/jit-learn.tsv", logs_dir ());
+	int copied = -1;
+	SceUID in = sceIoOpen (DIR_ "/cache/jit-learn.tsv", SCE_O_RDONLY, 0);
+	SceUID out = sceIoOpen (dst, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+	if (in >= 0 && out >= 0) {
+		char b [2048];
+		int n;
+		copied = 0;
+		while ((n = sceIoRead (in, b, sizeof b)) > 0)
+			copied += sceIoWrite (out, b, (SceSize) n) == n ? n : 0;
+	}
+	if (in >= 0) sceIoClose (in);
+	if (out >= 0) sceIoClose (out);
+	setenv ("SHEPHERD_JIT_LEARN", dst, 1);
+	LOG ("K15 SPROF: the JIT's learning cache for this run = %s (%s): the sampler's stops leave JIT traces early, so its verdicts stay off "
+	     DIR_ "/cache/jit-learn.tsv (learn=card in SHEPHERD_K15_SPROF = that file as before)", dst,
+	     copied >= 0 ? "a copy of the card's" : in < 0 ? "the card has none: the JIT starts cold, as it would" : "NOT COPIED: the JIT starts cold");
+	if (copied >= 0) LOG ("K15 SPROF: %d bytes copied", copied);
+#endif
+}
+#include "k15_sprof.inc.c"
 
 /* device kit #6 (integration; owner decision 2026-10-19, "Devolver splash: match the original ... frame-clock references re-based once"):
  * with the owner folder's data/video-lengths.tsv (staged by stage-owner.sh) the engine plays the boot's Devolver logo for its 6.27 s
@@ -2544,6 +2980,25 @@ static unsigned splash_rebase (const char **why)
 /* the managed side's environment: the Vita layout, rooted paths, the V6 run shape; env.txt (already applied) wins */
 static void engine_env (void)
 {
+#ifdef SHP_PLAY_APP
+	/* kit 14.4 logic, row c (vita/notes/kit14-4-logic.md; Diag/VitaHost.cs K144): our own diagnostics trimmed from a PLAIN start (no env file:
+	 * the owner's own play) -- quiet heartbeats (the functional parts each 50 frames, a full P line each 500) and no default checkpoints (CPend
+	 * stays). Any env file keeps kit 14.3's instruments unless it says otherwise (the test env lines turn every part back on);
+	 * SHEPHERD_K144_DIAG=0 = kit 14.3 exactly. The black box and the green / red END are untouched. (Verify round: the empty list is "none",
+	 * not "": every reader -- Diag/VitaHost.cs, Render/K141TexMem.cs, Render/K142Pics.cs -- skips a frame that does not parse, and none then
+	 * depends on how the runtime hands an empty value over: VitaHost's own default list comes back on an absent one.) */
+	if (!g_env_file) {
+		setenv ("SHEPHERD_K144_DIAG", "quiet", 0);
+		setenv ("SHEPHERD_CHECKPOINTS", "none", 0);
+	}
+	{
+		const char *kd = getenv ("SHEPHERD_K144_DIAG");
+		LOG ("K144 diagnostics: %s (%s)", kd && !strcmp (kd, "0") ? "OFF: kit 14.3's (the heartbeat after the frame, every P line, the default checkpoints)"
+		     : kd && !strcmp (kd, "quiet") ? "QUIET: heartbeats at the render join, a full P line every 500 frames, the menu watch until the menu answered"
+		     : "ON: heartbeats at the render join (MT apps), every P line",
+		     g_env_file ? "a test start: the env file decides; SHEPHERD_K144_DIAG=0 = kit 14.3" : "a plain start (no env file): quiet, no default checkpoints");
+	}
+#endif
 	static const char *const kv [][2] = {
 		{ "SHEPHERD_VITA_HOST", "1" },
 		{ "SHEPHERD_PROFILE", "vita" },
@@ -2664,6 +3119,7 @@ static void engine_env (void)
 #include "k10_mem.inc.c"  /* kit #10 track memory: the shared pool's partition + GC limits, evacuation, size classes, the pressure ladder, MemReport */
 #include "k11_walk.inc.c"  /* kit #11 track walk: the C heap's census (MemReport); the walk defaults are the DEFAULTS block -- vita/notes/kit11-walk.md */
 #include "k12_walka.inc.c"  /* kit #12 track walka: the walk, GC side (a refused evacuation copy marked in place, ...) -- vita/notes/kit12-walka.md */
+#include "k144_boot.inc.c"  /* kit 14.4 track boot: the apps and the engine file from one kit, the VPK's pairs by the build's record -- vita/notes/kit14-4-boot.md */
 #include "k12_walkb.inc.c"  /* kit #12 track walkb: interpreter tiering, the VPK's DLLs in ILZ form, the object-header census -- vita/notes/kit12-walkb.md */
 #include "k13_walkc.inc.c"  /* kit #13 track walkc: the IL pool in cached video memory, the "MiB short" meter -- vita/notes/kit13-walkc.md */
 #include "k14_newlib.inc.c" /* kit #14 track newlib: the runtime's rows off the C heap (interface bitmaps on first read, ...) -- vita/notes/kit14-newlib.md */
@@ -2815,6 +3271,7 @@ static void *mono_thread_body (void *arg)
 	k7_profiler (ph);            /* kit #7: the first-call trace (SHEPHERD_K7_PROF=calls; off: no callback) */
 	k9_fp_profiler ();           /* kit #9 fidelity, second review: every Mono thread's FPSCR at its start / stop (SHEPHERD_K9_FP=0: no hook) */
 	k10_fp_profiler ();          /* kit #10 fidelity: SHEPHERD_K10_FPSCR's rules on every Mono thread at its start (created after kit #9's: runs first) */
+	k15c_profiler ();            /* kit 15 engine: the main-core census (+ the rule with SHEPHERD_K15_CORE=1, a test arm; created last: runs first) */
 
 	k12_walkb_pre_init ();       /* kit #12 walkb: the interpreter's options (SHEPHERD_K12_TIERING) before mini_init reads them; its K12 WALKB line */
 	k14_newlib_pre_init ();      /* kit #14 newlib: the runtime's rows, before any class is set up */
@@ -2832,6 +3289,8 @@ static void *mono_thread_body (void *arg)
 	log_mem ("after-init");
 	mono_gc_init_finalizer_thread ();
 	LOG ("H9 finalizer thread started");
+	k142_t (9);
+	k15_sprof_start ();   /* kit 15 tools: the sampling profiler (SHEPHERD_K15_SPROF; off: nothing) -- on THIS thread: the one it samples */
 
 	MonoImageOpenStatus st = MONO_IMAGE_OK;
 	MonoAssemblyName *an = mono_assembly_name_new ("Shepherd.Engine");
@@ -2840,14 +3299,20 @@ static void *mono_thread_body (void *arg)
 		LOG ("FAIL H10 cannot load Shepherd.Engine from " VPK_MANAGED " (status %d)", (int) st);
 		return NULL;
 	}
+	k143b_at_gate ();   /* kit 14.3 boot (b): behind the logos the runtime parks here until vitaGL and the boot screen are up (off: nothing) */
 	char *argv [8] = { (char *) "Shepherd.Engine.dll" };
 	int argc = 1;
 	char *save = NULL;
 	for (char *t = strtok_r (g_args_buf, " \t\r\n", &save); t && argc < 8; t = strtok_r (NULL, " \t\r\n", &save))
 		argv [argc++] = t;
+	k144v_flush ("before Main");   /* kit 14.4 boot (c): the VPK pairs' new stamps in one write (after the 14.3 gate: never behind the logos) */
 	LOG ("H10 Shepherd.Engine loaded; entering Main (%s %s %s)%s", argc > 1 ? argv [1] : "", argc > 2 ? argv [2] : "", argc > 3 ? argv [3] : "", argc > 4 ? " ..." : "");
 	log_mem ("before-main");
 	k9_fp_line ("engine thread before Main");   /* kit #9 fidelity: the FPSCR Mono's main managed thread runs the game with */
+	k15b_premain ();   /* kit 15 boot: a hold asked since Main's door stops the engine here at the latest (off: nothing) */
+	k142_t (10);
+	if (!g_k15b_on)
+		k142_steps_line ();   /* kit 14.2 boot: the host's steps, process time (every app; kit 15 boot ON: at the engine's GL gate, every step known) */
 	g_exit_code = mono_jit_exec (domain, engine, argc, argv);
 	LOG ("H11 Main returned %d at %.1f s", g_exit_code, wall_s ());
 	k9_fp_line ("engine thread after Main");
@@ -2900,6 +3365,8 @@ static void stall_check (void)
 #include "k11_device.inc.c"
 #include "k12_defaults.inc.c"   /* device kit #12 integration: the kit #12 defaults table (the owner's 2026-11-04 answer) -- vita/notes/kit12-integration.md section 6b */
 #include "k13_defaults.inc.c"   /* device kit #13 integration: the kit #13 defaults table (FloatPc + looks' rows; speed's own table folded in) -- vita/notes/kit13-integration.md section 6 */
+#include "k15_mem.inc.c"   /* device kit 15 mem: the track's master switch, read once, and its defaults rows (none ships ON: the IL pool in video memory is NOT READY as a default) -- vita/notes/kit15-mem.md */
+#include "k15_fixes.inc.c"      /* kit 15 fixes: the defaults row (the quote panel, SDF), the DMR grow (OFF) -- vita/notes/kit15-fixes.md */
 #include "k12_boot.inc.c"   /* device kit #12, track boot: the owner's boot sequence (host half), the recommended plugins on the loading screen -- vita/notes/kit12-boot.md */
 /* device kit #10 (track boot): the boot that always shows something -- the game's own loading screen during the engine's boot (vita/notes/kit10-boot.md) */
 #include "k10_boot.inc.c"
@@ -2927,6 +3394,12 @@ static void stall_check (void)
  * under vlx with concurrent-GC timing. main reads it once before this thread exists (the same value: the env file and the build's
  * defaults are in place by then -- the H1 line shows the same answer). */
 static int g_power_pin = -1;
+/* kit 14.3 boot (b) (review fix): behind the logos (the engine's start before vitaGL, launcher builds) this thread's 5-s card work -- the clock
+ * watch's line, the live black box, the learning record -- waits for the gate (kit 14.2's order started this thread after vitaGL): until then it
+ * keeps the power tick, the suspension tick and the STALL? watchdog only, so its card writes stay out of the launcher's clips and, at the gate,
+ * nothing of it touches newlib. (Before Main the live black box holds the host's lines only, which the log file has line by line; the
+ * clock watch's first pass comes after the gate, as it came after vitaGL in kit 14.2's order.) */
+static int k143b_power_held (void) { return g_k143b_ov && !*(volatile int *) &g_k143b_gate_open; }
 static void *power_thread (void *arg)
 {
 	int old;
@@ -2944,9 +3417,11 @@ static void *power_thread (void *arg)
 #ifndef SHP_DIAG
 					stall_check ();
 #endif
-					k7_clk_watch ();
-					k7_bb_live ();   /* kit #7 integration: the measure track's live black box keeps its 5 s pace in P3's 250 ms loop too */
-					k10a_learn_flush (NULL);   /* device kit #10 aot: new learning records appended (none new: nothing written) */
+					if (!k143b_power_held ()) {   /* (kit 14.3 boot (b): not behind the logos -- above) */
+						k7_clk_watch ();
+						k7_bb_live ();   /* kit #7 integration: the measure track's live black box keeps its 5 s pace in P3's 250 ms loop too */
+						k10a_learn_flush (NULL);   /* device kit #10 aot: new learning records appended (none new: nothing written) */
+					}
 				}
 				k7_susp_busy (0);
 			}
@@ -2964,6 +3439,8 @@ static void *power_thread (void *arg)
 #ifndef SHP_DIAG
 		stall_check ();
 #endif
+		if (k143b_power_held ())   /* (kit 14.3 boot (b): behind the logos -- above) */
+			continue;
 		k7_clk_watch ();   /* (kit #7; a no-op with SHEPHERD_K7_CLK=0) */
 		k7_bb_live ();   /* kit #7: blackbox-live.txt when something new arrived */
 		k10a_learn_flush (NULL);   /* device kit #10 aot: new learning records appended (none new: nothing written) */
@@ -3157,6 +3634,183 @@ static void gl_fill (float r, float g, float b)
  * debug screen gives its CDRAM framebuffer back, then vglInitExtended(0, 960, 544, ram_threshold = stacks + safety, MSAA off):
  * vitaGL's RAM pool = what is free beyond that threshold (the SHP_GL_RAM_MB the arena left, minus libshacccg's module and
  * vitaGL's GC thread, which load inside the init), its CDRAM and PHYCONT pools = all that is free. 1 = up, 0 = failed (logged). */
+/* kit 14.3, track boot, row (b) (vita/notes/kit14-3-boot.md): THE ENGINE'S START BEHIND THE LOGOS (launcher builds; the unbuilt half of kit 14.2's
+ * launcher overlap). In kit 14.2's order the launcher's two clips play (DEVICE kit 14.1 STEP 3: to 13.70 s) while the host only makes the partition;
+ * the IL bundle's reader and the Mono thread start after vitaGL and the boot screen (17.7 s) and the runtime needs ~10 s to reach Main (27.9 s).
+ * Here the reader and the Mono thread start right after the partition, behind the logos, and the Mono thread PARKS right before Main is entered
+ * (the runtime up, the engine's assembly loaded: no managed code of the engine has run, nothing of GL was touched). The main thread then waits
+ * for that gate, takes the launcher's release, brings vitaGL and the boot screen up exactly as before and opens the gate. Kit 14.2's note named
+ * three Vita-only reasons this was not exact; each is settled at the gate, where every thread this host started is parked or ended -- the power
+ * thread only ticks: its 5-s card work waits for the gate (k143b_power_held):
+ *  1. vitaGL's newlib range (the memblock of the malloc (1) in its init; newlib has grown into the pool by then): three smallest chunks are made
+ *     at host main while newlib is still in its 2 MiB boot block; right before vitaGL's init the middle one is freed and every other free smallest
+ *     chunk is taken out of the allocator's way until malloc (1) answers from the boot block twice running -- vitaGL's malloc (1) then gets that
+ *     chunk. Checked after the init (k10_vglmem.c shepherd_k143_vgl_boot_block: is the boot block vitaGL's range?); if it is not, the boot block
+ *     is GPU-mapped as kit #10 maps the pool block, so every newlib block is mapped either way, and the line is a WARN.
+ *  2. the environment (vitasdk's __env_lock is empty: getenv / setenv on two threads race): every environment call of the main thread happens
+ *     before the Mono thread exists or while it is parked -- between the two the main thread only waits (no getenv, no setenv); the reader and
+ *     the power thread make none (their switches are read before they start, as in kit 14.1).
+ *  3. vitaGL's RAM pool (free user memory at its init minus ram_threshold): what the early threads took of user memory (their stacks) is measured
+ *     at the gate, with nothing running, and taken off the threshold -- the pool is the size kit 14.2's order gives, and what is left outside it
+ *     is the same once those threads exist in both orders.
+ * The logos: the launcher's video and sound threads run at priorities 80 / 70, this host's threads at the default 160, so they wait whenever a
+ * logo thread wants its core; the launcher reads its second clip from the card between the clips, so the host's card reads (the reader, the
+ * assembly hook) stand back while that load runs (k143b_card_courtesy; one window, at most 3 s). launcher.c is unchanged.
+ * SHEPHERD_K143_OVERLAP=0 (or SHEPHERD_K143_BOOT=0) = kit 14.2's order exactly. Needs kit 14.2's partition behind the logos (g_k142_ov). */
+#define K143B_HELD 16384u
+static int g_k143b_started, g_k143b_pin_ok = -1, g_k143b_range = -1;
+static SceUID g_k143b_gate = -1;
+static unsigned g_k143b_free0_k, g_k143b_freeg_k, g_k143b_taken_k, g_k143b_held_n, g_k143b_court_ms, g_k143b_court_n;
+static SceUInt64 g_k143b_t_start, g_k143b_t_park, g_k143b_t_quiet, g_k143b_t_open;
+static void *g_k143b_pin [3];
+static void **g_k143b_held;
+int shepherd_k143_vgl_boot_block (const void *boot_block, char *out, unsigned n) __attribute__ ((weak));   /* k10_vglmem.c (device); none under VLX */
+static unsigned k143b_free_user_k (void)
+{
+	SceKernelFreeMemorySizeInfo fi;
+	memset (&fi, 0, sizeof (fi));
+	fi.size = sizeof (fi);
+	sceKernelGetFreeMemorySize (&fi);
+	return fi.size_user / 1024;
+}
+static int k143b_in_boot (const void *q) { return (const char *) q >= k10_boot_base && (const char *) q < k10_boot_end; }
+/* host main, with kit 14.2's partition behind the logos decided: may the runtime start behind the logos too? (the last environment reads before the Mono thread) */
+static int k143b_decide (int k142_ov)
+{
+	const char *ov = getenv ("SHEPHERD_K143_OVERLAP"), *ms = getenv ("SHEPHERD_K143_BOOT");
+	int on = !(ov && !strcmp (ov, "0")) && !(ms && !strcmp (ms, "0"));
+	const char *why = NULL;
+	if (!g_k8_launch) return 0;
+	if (!on) why = "SHEPHERD_K143_OVERLAP=0 / SHEPHERD_K143_BOOT=0";
+	else if (!k142_ov) why = "kit 14.2's partition behind the logos is off this start";
+	else {
+		for (int i = 0; i < 3; i++) g_k143b_pin [i] = malloc (1);
+		g_k143b_held = (void **) malloc (K143B_HELD * sizeof (void *));
+		g_k143b_gate = sceKernelCreateSema ("shepherd-k143-gate", 0, 0, 1, NULL);
+		g_k143b_parked = sceKernelCreateSema ("shepherd-k143-parked", 0, 0, 2, NULL);   /* (2: the gate's signal + the thread's end) */
+		if (!g_k143b_pin [0] || !g_k143b_pin [1] || !g_k143b_pin [2] || !k143b_in_boot (g_k143b_pin [0]) || !k143b_in_boot (g_k143b_pin [1]) || !k143b_in_boot (g_k143b_pin [2]))
+			why = "newlib has already left its boot block (vitaGL's range could not be kept)";
+		else if (!g_k143b_held || g_k143b_gate < 0 || g_k143b_parked < 0) why = "no memory / semaphore for the gate";
+	}
+	g_k143b_ov = why == NULL;
+	LOG ("K143 launcher boot: %s%s%s", g_k143b_ov ? "the IL bundle's reader and the Mono thread start behind the logos; the runtime parks before Main until vitaGL and the boot screen are up "
+	     "(kit 14.3; SHEPHERD_K143_OVERLAP=0 = kit 14.2's order)" : "kit 14.2's order (", g_k143b_ov ? "" : why, g_k143b_ov ? "" : "): the runtime starts after vitaGL and the boot screen");
+	return g_k143b_ov;
+}
+/* the Mono thread, the runtime up and the engine's assembly loaded: parked until the main thread has vitaGL and the boot screen up */
+static void k143b_at_gate (void)
+{
+	if (!g_k143b_ov) return;
+	g_k143b_t_park = sceKernelGetProcessTimeWide ();
+	if (g_k15b_on) {   /* kit 15 boot: no park here -- the engine's boot goes on behind the logos to its GL gate (k15_boot.inc.c) */
+		k15b_door ();
+		return;
+	}
+	sceKernelSignalSema (g_k143b_parked, 1);
+	sceKernelWaitSema (g_k143b_gate, 1, NULL);
+}
+/* a host card read during the launcher's sequence: stand back while the launcher loads its second clip (between its first clip's end and the
+ * second's first picture: K8Launch t_splash_end set, k12_clip2_state still 0). One window, at most 3 s in all; nothing after the gate opened. */
+static void k143b_card_courtesy (void)
+{
+	static volatile int over;
+	const K8Launch *l = g_k8_launch;
+	if (!g_k143b_ov || over || g_k143b_gate_open || !l || !l->k12_seq)
+		return;
+	unsigned w = 0;
+	while (l->t_splash_end && l->k12_clip2_state == 0 && !g_k8_released && l->splash_state == 2 && w < 3000u) {
+		sceKernelDelayThread (2000);
+		w += 2;
+	}
+	if (w) {
+		__sync_fetch_and_add (&g_k143b_court_ms, w);
+		__sync_fetch_and_add (&g_k143b_court_n, 1u);
+		if (l->k12_clip2_state != 0 || w >= 3000u) over = 1;
+	}
+}
+/* right before vitaGL's init (every other thread of this host parked, ended, or the power thread ticking with its card work held): vitaGL's
+ * malloc (1) answered from the boot block. newlib's small bins answer the OLDEST free chunk first (mallocr: a free goes to the bin's front, a
+ * malloc takes its back), so (1) every free smallest chunk outside the boot block that comes before the first one inside it is held aside, and
+ * (2) that chunk q is freed and every chunk still ahead of it in its bin is held aside too, until malloc (1) answers q again: q is then the only
+ * chunk in reach of vitaGL's malloc (1). (Review fix: (2) was one try -- another free smallest chunk ahead of q gave a WARN although vitaGL's
+ * malloc (1) would still have come from the boot block.) The held chunks go back to newlib right after the init (k143b_after_gl). */
+static void k143b_pin_vgl (void)
+{
+	if (!g_k143b_started) return;
+	void *q = NULL;
+	unsigned n = 0;
+	free (g_k143b_pin [1]);
+	g_k143b_pin [1] = NULL;
+	for (;;) {
+		q = malloc (1);
+		if (!q || k143b_in_boot (q)) break;
+		if (n == K143B_HELD) { free (q); q = NULL; break; }
+		g_k143b_held [n++] = q;
+	}
+	g_k143b_pin_ok = 0;
+	if (q) {
+		free (q);
+		for (;;) {
+			void *q2 = malloc (1);
+			if (q2 == q) { free (q2); g_k143b_pin_ok = 1; break; }
+			if (!q2) break;
+			if (n == K143B_HELD) { free (q2); break; }
+			g_k143b_held [n++] = q2;
+		}
+	}
+	g_k143b_held_n = n;
+}
+/* after vitaGL's init: the check, the held chunks back, the line */
+static void k143b_after_gl (unsigned threshold_k)
+{
+	if (!g_k143b_started) return;
+	char d [320];
+	d [0] = 0;
+	if (shepherd_k143_vgl_boot_block)
+		g_k143b_range = shepherd_k143_vgl_boot_block (k10_boot_base, d, sizeof d);
+	else
+		snprintf (d, sizeof d, "vitaGL is not in this link (VLX's recording stand-in): its range cannot be read here");
+	for (unsigned i = 0; i < g_k143b_held_n; i++) free (g_k143b_held [i]);
+	free (g_k143b_held); g_k143b_held = NULL;
+	free (g_k143b_pin [0]); free (g_k143b_pin [2]);
+	int warn = (shepherd_k143_vgl_boot_block && g_k143b_range != 1) || g_k143b_pin_ok != 1;
+	LOG ("%sK143 the engine's start behind the logos: the early threads took %u KiB of user memory (free %u KiB when they started, %u KiB at the gate), taken off vitaGL's "
+	     "threshold (%u KiB given: its RAM pool is kit 14.2's size); vitaGL's malloc (1): %u smaller free chunk(s) held aside, the boot block answered %s; %s",
+	     warn ? "WARN " : "", g_k143b_taken_k, g_k143b_free0_k, g_k143b_freeg_k, threshold_k, g_k143b_held_n,
+	     g_k143b_pin_ok == 1 ? "twice running" : "NOT (vitaGL's range may be the pool block)", d);
+}
+/* at the gate, right before it opens (vitaGL, the boot screen and the decoder reserve up; the runtime parked): the fast-TLS survey again. The runtime's
+ * own survey (k9_fast_tls_survey: the main thread's slots 0x8a-0x99 already in use are kept from the runtime) ran in k143b_start_engine, i.e. behind
+ * the logos BEFORE those start-ups; kit 14.2's order ran it after them. A slot one of them set on this thread would have been kept from the runtime
+ * there and was not here (the runtime's slots are chosen: nothing can move them now) -- the line says so. Reads only. (Review fix: the guard's
+ * timing under the overlap was not stated; DEVICE: every kit start logged so far reads all NULL after vitaGL's start-up.) */
+static void k143b_tls_line (void)
+{
+#if !defined (SHEPHERD_MAC_CHECK)
+	if (!g_k143b_started) return;
+	unsigned now = 0;
+	for (int i = 0; i < 16; i++) {
+		void **p = (void **) sceKernelGetTLSAddr (0x8a + i);
+		if (p && *p) now |= 1u << i;
+	}
+	unsigned added = now & ~g_k9_tls_survey;
+	int m = &mono_shepherd_fast_tls_mode ? mono_shepherd_fast_tls_mode : -1;
+	int first = &mono_shepherd_fast_tls_first ? mono_shepherd_fast_tls_first : 0, last = &mono_shepherd_fast_tls_last ? mono_shepherd_fast_tls_last : -1;
+	if (!added)
+		LOG ("K143 the fast-TLS survey at the gate: the main thread's TLS slots 0x8a-0x99 after vitaGL, the boot screen and the decoder reserve: mask 0x%04x, "
+		     "nothing new since the runtime's survey before its start (0x%04x) -- the runtime's slot choice is the one kit 14.2's order (the survey after them) makes",
+		     now, g_k9_tls_survey);
+	else
+		LOG ("WARN K143 the fast-TLS survey at the gate: the main thread's TLS slots 0x8a-0x99 after vitaGL, the boot screen and the decoder reserve: mask 0x%04x, "
+		     "the runtime's survey before its start 0x%04x -- slot(s) 0x%04x (bit i = slot 0x8a + i) set by those start-ups AFTER the runtime chose its slots "
+		     "(fast TLS mode %d, the runtime's slots 0x%x-0x%x): kit 14.2's order would have kept them from the runtime -- report this line "
+		     "(SHEPHERD_K143_OVERLAP=0 = kit 14.2's order; SHEPHERD_FAST_TLS=0 = no slots at all)", now, g_k9_tls_survey, added, m, (unsigned) first,
+		     (unsigned) (last < 0 ? first : last));
+#endif
+}
+
+#include "k15_boot.inc.c"   /* kit 15 boot: the engine's boot during the logos (vita/notes/kit15-boot.md) */
+
 static int gl_start (void)
 {
 	char where [160];
@@ -3175,7 +3829,13 @@ static int gl_start (void)
 	shepgl_default_config (&cfg);
 	cfg.width = 960;
 	cfg.height = 544;
-	cfg.ram_threshold = (int) ((g_stack_reserve_mb + SHP_SAFETY_MB) * MiB);
+	cfg.ram_threshold = (int) ((g_stack_reserve_mb + g_safety_mb) * MiB);
+	if (g_k143b_started) {   /* kit 14.3 boot (b): the early threads' user memory is already taken -- off the threshold, so vitaGL's RAM pool is kit 14.2's */
+		if ((unsigned long long) g_k143b_taken_k * 1024u < (unsigned) cfg.ram_threshold)
+			cfg.ram_threshold -= (int) (g_k143b_taken_k * 1024u);
+		else
+			LOG ("WARN K143 the early threads took %u KiB, more than vitaGL's whole threshold (%d KiB): the threshold is left as it is (vitaGL's RAM pool is smaller than kit 14.2's)", g_k143b_taken_k, cfg.ram_threshold / 1024);
+	}
 	{
 		/* kit #5 G7: the GXM parameter buffer (CDRAM, outside vitaGL's VRAM pool): unset / 0 = vitaGL's own 16 MiB (kit #4); 4..16 MiB =
 		 * vglSetParamBufferSize before vglInit, the rest of the 16 MiB joins the VRAM pool. Too small costs GPU time (partial renders), never
@@ -3189,6 +3849,12 @@ static int gl_start (void)
 	}
 	const char *vs = getenv ("SHEPHERD_VSYNC");
 	cfg.vsync = vs && !strcmp (vs, "0") ? 0 : 1;
+	if (shepherd_k141_vgl_spill_off) {   /* kit 14.1 texmem: SHEPHERD_K141_VGLSPILL=0 turns the spill count off before vitaGL's first allocation (k10_vglmem.c) */
+		const char *sp = getenv ("SHEPHERD_K141_VGLSPILL");
+		shepherd_k141_vgl_spill_off (sp && !strcmp (sp, "0"));
+	}
+	if (shepherd_k142_pics_init)   /* kit 14.2 pics: SHEPHERD_K142_PICS / _XFERFENCE / _GCWAIT read before vitaGL's first call (k142_pics.c) */
+		shepherd_k142_pics_init (log_line);
 	cfg.no_vgl_splash = g_k8_bootscreen;   /* kit #8: the clean boot screen leaves vitaGL's own splash out (shepgl_vita.c's wrap) */
 	if (pin_requested ())
 		cfg.gc_affinity = 0x40000;   /* SCE_KERNEL_CPU_MASK_USER_2: vitaGL's garbage collector off the main and render threads' cores */
@@ -3200,7 +3866,11 @@ static int gl_start (void)
 		g_screen = 0;
 	}
 	SceUInt64 t = sceKernelGetProcessTimeWide ();
+	k15b_alloc_hold (1);   /* kit 15 boot: newlib's allocator held across the pin and vitaGL's init (the engine's boot ran: other runtime threads may allocate) */
+	k143b_pin_vgl ();   /* kit 14.3 boot (b): vitaGL's malloc (1) from the boot block (nothing between this and the init allocates) */
 	g_gl_state = shepgl_init (&cfg);
+	k15b_alloc_hold (0);
+	k143b_after_gl ((unsigned) cfg.ram_threshold / 1024u);
 	LOG ("G1 %s (%.0f ms)", shepgl_status (), (double) (sceKernelGetProcessTimeWide () - t) / 1000.0);
 	k10_fp_after ("main thread after vglInit");   /* kit #10 fidelity: vitaGL's init reset nothing? (re-applied + logged; off = nothing) */
 	k9_fp_line ("main thread after vglInit");   /* kit #9 second review: vitaGL (+ SceShaccCg) ran on this thread (k9_fp.inc.c) */
@@ -3214,6 +3884,8 @@ static int gl_start (void)
 		     g_k8_bootscreen ? "not used (the clean boot screen: the plain message follows when the CDRAM allows)" : g_screen ? "back" : "could not start (vitaGL holds the CDRAM: log file only)");
 		return 0;
 	}
+	k143_clipmem_take ();   /* kit 14.3 vram: the scene clip's decoder work area while vitaGL's VRAM pool is still one block (k8_boot.inc.c; SHEPHERD_K143_CLIPMEM=0 = kit 14.2) */
+	k144c_cliptest ();     /* kit 14.4 clip: SHEPHERD_K144_CLIPTEST (a device test step: the decoder alone, fed in several rhythms; k8_boot.inc.c) -- unset = nothing */
 	k10_gl_after_init ();   /* kit #10 memory review fix R1: newlib split over two blocks (the shared pool / its fallback) -> GPU-map the other block (k10_vglmem.c); else nothing */
 	gl_pools_line ("G1");
 	if (g_k8_bootscreen) {
@@ -3249,6 +3921,26 @@ static void gl_fail_wait (void)
 	}
 	exit_process (1);
 }
+#else
+/* kit 14.3 boot (b) without GL (the headless menu / game-AOT apps, the Diag app): the engine's start behind the logos needs vitaGL's start to gate,
+ * so it is never decided there (k143b_decide is GL-only: g_k143b_ov stays 0) -- the names main, the Mono thread, the steps line and the IL bundle's
+ * reader use, with nothing to do. (Review fix: these lived in the GL block only and every non-GL host build failed.) */
+static int g_k143b_started;
+static SceUID g_k143b_gate = -1;
+static unsigned g_k143b_court_ms, g_k143b_court_n;
+static SceUInt64 g_k143b_t_start, g_k143b_t_park, g_k143b_t_quiet, g_k143b_t_open;
+static void k143b_at_gate (void) { }
+static void k143b_card_courtesy (void) { }
+static void k143b_tls_line (void) { }
+/* kit 15 boot without GL: never on (it rides kit 14.3's overlap) -- the names the Mono thread, the pin and the engine's export use */
+static void k15b_door (void) { }
+static void k15b_thread_end (void) { }
+static void k15b_line (void) { }
+static void k15b_note_pin (const char *who) { (void) who; }
+static void k15b_premain (void) { }
+static void k15b_pace_line (void) { }
+intptr_t shepherd_vita_k15b (int op, int arg);
+intptr_t shepherd_vita_k15b (int op, int arg) { (void) op; (void) arg; return 0; }
 #endif
 
 /* the owner-copied folders must be there before the runtime starts (vita/shepherd/stage-owner.sh) */
@@ -3278,11 +3970,132 @@ static int check_layout (void)
 }
 
 #ifdef SHEPHERD_JIT
+#include "k151_oneway.inc.c"   /* kit 15.1 track oneway: the port's one-way exits as area handoffs (vita/notes/kit15-1-oneway.md) */
+#include "k15_evict.inc.c"     /* kit 15 track evict: JIT eviction's host side (vita/notes/kit15-evict.md) */
+#include "k15_card.inc.c"      /* kit 15 track cardstore: the card code store's host side (vita/notes/kit15-cardstore.md; OFF in kit 15) */
 #include "k8_jit_host.inc.c"   /* kit #8 track jit: the baseline JIT tier's host side (JIT apps only) */
 #endif
+/* kit 14.2, track boot, row (b) (vita/notes/kit14-2-boot.md): THE PARTITION AND THE POOLS BEHIND THE LOGOS (launcher builds). Kit #8's launcher
+ * gave its memory back (release ()) before the partition, so the host waited for both clips (DEVICE kit 14.1 STEP 3: 9.74 s, released at
+ * 13.70 s) and only then sized the Mono arena, the IL / audio / physics pools, vitaGL, the boot screen, the IL bundle and the Mono thread. The
+ * launcher holds CDRAM, PHYCONT and its decoder -- no user memory (DEVICE: free user 344064 KiB both while the clips play and after the
+ * release) -- so the partition and the user-memory pools are sized from the same free memory either way: here they are made while the clips
+ * play, and the release is waited for right before vitaGL's init (which takes every free CDRAM / PHYCONT page and so must follow it). Nothing
+ * else moves: no thread starts and no newlib block is allocated before vitaGL's init that did not before (vitaGL's own newlib range is the
+ * memblock of its malloc (1) at init: k10_vglmem.c), the GL, boot-screen, IL-bundle and Mono-thread order is kit 14.1's. The K142 line says
+ * how much user memory the launcher really gave back and whether the partition is therefore kit 14.1's (the same whole MiB of free memory).
+ * SHEPHERD_K142_OVERLAP=0 (or SHEPHERD_K142_BOOT=0) = kit 14.1's order. NOT built (not ready, the note says why): the Mono thread's boot
+ * behind the logos. The K142 boot steps line (every app) gives the process time of each host step, so the device shows where the boot goes. */
+static int g_k142_ov;   /* 1 = the partition before the release this start */
+static unsigned g_k142_part_free_k, g_k142_rel_before_k, g_k142_rel_after_k;
+static unsigned k142_free_user_k (void)
+{
+	SceKernelFreeMemorySizeInfo fi;
+	memset (&fi, 0, sizeof (fi));
+	fi.size = sizeof (fi);
+	sceKernelGetFreeMemorySize (&fi);
+	return fi.size_user / 1024;
+}
+static int k142_overlap_decide (void)
+{
+	const char *ov = getenv ("SHEPHERD_K142_OVERLAP"), *ms = getenv ("SHEPHERD_K142_BOOT"), *km = getenv ("SHEPHERD_K10_MEM");
+	int on = !(ov && !strcmp (ov, "0")) && !(ms && !strcmp (ms, "0"));
+#ifndef SHEPHERD_GL
+	on = 0;   /* (the release after the pools is in the GL path only) */
+#endif
+	/* kit 14.2 review: the IL pool in VIDEO memory (SHEPHERD_K10_IL_VRAM_MB, opt-in; k10_il_vram_alloc) is a CDRAM block the partition makes, with
+	 * kit #13's cross-core check threads on CPU0 / CPU1 -- CDRAM the launcher still holds until its release, so the free-CDRAM layout vitaGL's init
+	 * takes could differ (device-only: vlx cannot show it). Such a start keeps kit 14.1's order: the release first. (Read as k10_mem_config will.) */
+	int il_vram = !(km && !strcmp (km, "0")) && k10_env_u ("SHEPHERD_K10_IL_VRAM_MB", 1, 64, 0) != 0;
+	g_k142_ov = on && !il_vram && g_k8_launch && !g_k8_released && g_k8_launch->release && g_k8_launch->splash_state == 1;   /* (a launcher whose clips are still playing) */
+	if (g_k8_launch)
+		LOG ("K142 launcher boot: %s", g_k142_ov ? "the partition and the user-memory pools are made while the logos play; the release is waited for right before vitaGL's init (kit 14.2; SHEPHERD_K142_OVERLAP=0 = kit 14.1: the release before the partition)"
+		     : !on ? "kit 14.1's order (SHEPHERD_K142_OVERLAP=0 / SHEPHERD_K142_BOOT=0): the release before the partition"
+		     : il_vram ? "kit 14.1's order (the IL pool in video memory, SHEPHERD_K10_IL_VRAM_MB: its CDRAM block must follow the launcher's release): the release before the partition"
+		     : "kit 14.1's order (the launcher's clips are not playing: nothing to overlap)");
+	return g_k142_ov;
+}
+/* after the release in the overlap order: how much user memory the launcher gave back, and whether the partition is kit 14.1's */
+static void k142_release_line (void)
+{
+	if (!g_k142_ov) return;
+	unsigned back = g_k142_rel_after_k > g_k142_rel_before_k ? g_k142_rel_after_k - g_k142_rel_before_k : 0;
+	int same = g_k142_part_free_k / 1024u == (g_k142_part_free_k + back) / 1024u;
+	LOG ("%sK142 the partition behind the logos: free user %u KiB at the partition; the launcher gave back %u KiB of user memory at its release (%u -> %u KiB): %s",
+	     same ? "" : "WARN ", g_k142_part_free_k, back, g_k142_rel_before_k, g_k142_rel_after_k,
+	     same ? "the same whole MiB of free memory -- the partition is the one kit 14.1's order makes" : "the partition is ONE MiB OR MORE SMALLER than kit 14.1's order would make it (report this line; SHEPHERD_K142_OVERLAP=0 = kit 14.1)");
+}
+static void k142_steps_line (void)
+{
+	char b [420]; int o = 0;
+	static const char *const nm [11] = { "host main", "partition", "pools done", "release asked", "released", "vitaGL up", "boot screen", "IL bundle", "Mono thread", "runtime up", "Main" };
+	for (int i = 0; i < 11 && o < (int) sizeof b - 40; i++)
+		if (g_k142_t [i]) o += snprintf (b + o, sizeof b - (size_t) o, "%s%s %.3f", o ? " | " : "", nm [i], (double) g_k142_t [i] / 1e6);
+	LOG ("K142 boot steps (process time, s; kit 14.2 boot track): %s%s", o ? b : "none", g_k142_ov ? " (the partition behind the logos)" : "");
+	if (g_k143b_started && g_k15b_on)
+		k15b_line ();   /* kit 15 boot: the runtime did not park at Main's door: its own line instead of K143's */
+	else if (g_k143b_started)
+		LOG ("K143 boot steps (process time, s): the reader + the Mono thread started %.3f | the runtime parked before Main %.3f | the reader ended, the gate measured %.3f | vitaGL + the boot screen up, the gate opened %.3f "
+		     "(parked %.3f s; the host's card reads stood back %u ms in %u read(s) while the launcher loaded its second clip)", (double) g_k143b_t_start / 1e6, (double) g_k143b_t_park / 1e6,
+		     (double) g_k143b_t_quiet / 1e6, (double) g_k143b_t_open / 1e6, (double) (g_k143b_t_open - g_k143b_t_park) / 1e6, g_k143b_court_ms, g_k143b_court_n);
+}
+/* kit 14.1's steps from the FloatPc decision to the Mono thread (main's, moved into one function for kit 14.3: the same statements in the same
+ * order; kit 14.2's order calls it after vitaGL and the boot screen, kit 14.3's overlap right after the partition). 0 = the Mono thread runs. */
+static int k143b_start_engine (void)
+{
+	/* kit #10 integration review (finding: the IL bundle x FloatPc): SHEPHERD_K9_FLOATPC -- and the strict original switch, which asks for it since
+	 * kit #10 -- is decided HERE, before the bundle's reader starts, not in the Mono thread: k10_ilb_start turns the bundle off when another
+	 * DLL folder is named (g_k9_fpc_dir), and preload_hook asks the bundle first, so a bundle started without knowing served managed/'s
+	 * ORIGINAL DLLs in place of the FloatPc rewrites (a verified .ok on the card = USE mode). k9_floatpc_config needs no Mono (getenv,
+	 * sceIoGetstat, LOG, the static shepherd_aot_bound_names table); H7 reads the same g_k9_fpc_dir later, as before */
+	k9_floatpc_config ();
+	k141_config ();     /* kit 14.1 rtmem: the rows, before the bundle's reader (it trims ILZ entries) and the Mono thread */
+	k143_config ();     /* kit 14.3 ilmem: the row, before the first image opens */
+	k144_config ();     /* kit 14.4 runonce: the row, before the first transform */
+	k15_interp_config ();   /* kit 15 interp: the runtime rows, before the Mono thread */
+	k15_route_config ();   /* kit 15 route: the plain start's scene-stop default, before the engine reads it */
+	k142_t (7);
+	k10_ilb_start ();   /* kit #10 boot track: the game's DLLs in one stream (k10_ilb.inc.c; SHEPHERD_K10_ILBUNDLE=0: kit #9) */
+
+	pthread_t pt;
+	pthread_attr_t pa;
+	pthread_attr_init (&pa);
+	pthread_attr_setstacksize (&pa, 64 * 1024);
+	g_power_pin = pin_requested ();   /* kit #9 gc: read here, before the thread exists (power_thread) */
+	k10a_init ();   /* device kit #10 aot: its env switches read here, before the power thread exists (no getenv there: kit #9 gc's race) */
+	pthread_create (&pt, &pa, power_thread, NULL);
+	pthread_attr_destroy (&pa);
+
+	g_done_sema = sceKernelCreateSema ("shepherd-mono-done", 0, 0, 1, NULL);
+	k142_t (8);
+	k9_fast_tls_survey ();   /* kit #9 runtime review fix: the main thread's TLS slots 0x8a-0x99 already in use are kept from the runtime */
+	pthread_t th;
+	int created = 0;
+	unsigned stack_floor = g_mono_stack_req < 4u * MiB ? g_mono_stack_req : 4u * MiB;   /* kit #4: 8 then 4 MiB; a smaller request: that size only */
+	for (unsigned stack = g_mono_stack_req; stack >= stack_floor && !created; stack /= 2) {
+		pthread_attr_t attr;
+		pthread_attr_init (&attr);
+		pthread_attr_setstacksize (&attr, stack);
+		g_mono_stack = stack;
+		int rc = pthread_create (&th, &attr, mono_thread, NULL);
+		pthread_attr_destroy (&attr);
+		if (rc == 0)
+			created = 1;
+		else
+			LOG ("H3 pthread_create with a %u KiB stack failed (%d)", stack / 1024, rc);
+	}
+	if (!created) {
+		LOG ("FAIL H3 cannot create the Mono thread");
+		fail_and_wait ();
+		return 1;
+	}
+	return 0;
+}
+
 int main (int argc, char *argv [])
 {
 	g_t0 = sceKernelGetProcessTimeWide ();
+	g_k142_t [0] = g_t0;   /* kit 14.2 boot: the steps line */
 	sceIoMkdir ("ux0:data", 0777);
 	sceIoMkdir (DIR_, 0777);
 	/* keep the previous run's log (it may be the only record of a crash or hang) before starting a fresh one */
@@ -3338,6 +4151,8 @@ int main (int argc, char *argv [])
 	k11_device_config ();   /* kit #11 device: the defaults table (the logging diet, DMA copies, the player build) -- env file lines win */
 	k12_defaults_config (); /* kit #12 integration: the kit #12 defaults table (k12_defaults.inc.c; SHEPHERD_K12_DEFAULTS=0 = the c2 defaults) -- env file lines win */
 	k13_defaults_config ();  /* kit #13 integration: the kit #13 defaults table (k13_defaults.inc.c: FloatPc + looks' rows; SHEPHERD_K13_DEFAULTS=0 = none) -- before any kit #13 row and k10_fp_config read their switches */
+	k15_mem_defaults_config ();   /* kit 15 mem: SHEPHERD_K15_MEM read once for every reader + its defaults rows (k15_mem.inc.c; SHEPHERD_K15_MEM=0 = none) -- before k142_overlap_decide / k10_mem_config read SHEPHERD_K10_IL_VRAM_MB */
+	k15_fixes_defaults_config ();   /* kit 15 fixes: the quote panel (the port's data, every app) + SHEPHERD_K13_SDF=1 on the GL apps (k15_fixes.inc.c; SHEPHERD_K15_FIXES_DEFAULTS=0 = no SDF default) */
 	k14_newlib_config ();   /* kit #14 newlib: the GC heap's cap's overhead (k14_newlib.inc.c), before the partition reads it */
 	k12_boot_config ();     /* kit #12 boot: the boot sequence / plugin names switches (k12_boot.inc.c; SHEPHERD_K12_BOOT=0 = kit #11) */
 	k7_config ();          /* kit #7: SHEPHERD_K7_CLK / _PROFILE / _SUSPEND (k7_host.inc.c) */
@@ -3348,6 +4163,7 @@ int main (int argc, char *argv [])
 	k10_fp_apply ("main thread at start", 1);   /* kit #10 fidelity: the rules on this thread + the self-test (off: nothing) */
 	k9_fp_line ("main thread at start");   /* kit #9 fidelity: the Vita's default FPSCR (k9_fp.inc.c; SHEPHERD_K9_FP=0: no line) */
 	stacks_config ();
+	stack_watch_main_thread ();   /* kit 14.3 mem (c): the main thread's own STK end line (test: SHEPHERD_STACK_WATCH_MAIN=1; off by default) */
 #ifdef SHEPHERD_GL
 	phys_config ();        /* kit #8: the physics level, SHEPHERD_PHYS_HOST, the pool block's size (phys_host.inc.c) */
 #endif
@@ -3389,6 +4205,10 @@ int main (int argc, char *argv [])
 		fail_and_wait ();
 		return 1;
 	}
+	if (!k144_match_early ()) {   /* kit 14.4 boot (d): the card's engine file from another kit = the plain message, not Mono's fatal error */
+		fail_and_wait ();
+		return 1;
+	}
 #ifdef SHEPHERD_AUDIO
 	{
 		unsigned msz = 0;
@@ -3409,6 +4229,7 @@ int main (int argc, char *argv [])
 #endif
 	engine_env ();
 	k8_engine_env ();   /* kit #8 boot track: SHEPHERD_K8_VIDEO's default (launcher builds), the K8 switches line */
+	k15_sprof_env ();   /* kit 15 tools: the sampler ON -> the JIT's learning cache a copy in the run's log folder (before the runtime reads it) */
 	if (g_rebase && !g_args_from_file && !strcmp (g_args_buf, "boot 1460 0")) {   /* kit #6: a default run's 1460 frames move with the frame-clock re-base (no args file) */
 		snprintf (g_args_buf, sizeof (g_args_buf), "boot %u 0", 1460u + g_rebase);
 		LOG ("H1 engine arguments (the default, re-based): %s", g_args_buf);
@@ -3444,6 +4265,10 @@ int main (int argc, char *argv [])
 #ifdef SHP_TEST_CLOCK
 	k7_probes_start ();   /* kit #7: memory budget + big pages, before the partition (every block freed again; SHEPHERD_K7_PROBES=0: none) */
 #endif
+	{
+		const char *k15r = getenv ("SHEPHERD_K15_REPORTS");
+		g_k15_reports = !(k15r && !strcmp (k15r, "0"));   /* kit 15 memdive: the end reports' own OOM accounting (exception_throw_cb, arena_log) */
+	}
 #ifdef SHP_PLAY_APP
 	{
 		const char *mg = getenv ("SHEPHERD_MEM_GUARD");
@@ -3457,15 +4282,27 @@ int main (int argc, char *argv [])
 	/* kit #8 (a launcher build): the splash ends and the launcher gives its memory back BEFORE the partition, so this host sizes exactly the
 	 * memory kit #7's host saw (only the launcher's ~0.1 MiB eboot more); then the boot numbers; kit #7's debug text (SHEPHERD_K8_BOOTSCREEN=0)
 	 * can start only now */
-	k8_release_launcher ("before the partition");
-	k8_boot_line ();
-	if (g_k8_launch && !g_k8_bootscreen && !g_screen)
-		g_screen = psvDebugScreenInit () >= 0;
+	if (!k142_overlap_decide ()) {   /* kit 14.2 boot (b): the overlap order releases right before vitaGL's init instead (below) */
+		if (g_k8_launch) k142_t (3);   /* (the steps line names a release only in a launcher build) */
+		k8_release_launcher ("before the partition");
+		if (g_k8_launch) k142_t (4);
+		k8_boot_line ();
+		k15b_pace_line ();   /* kit 15 boot: the K15 logos line (both clips' pictures and sound as they played; SHEPHERD_K15_PACELINE=0: none) */
+		if (g_k8_launch && !g_k8_bootscreen && !g_screen)
+			g_screen = psvDebugScreenInit () >= 0;
+	}
+#ifdef SHEPHERD_GL
+	k143b_decide (g_k142_ov);   /* kit 14.3 boot (b): the runtime's start behind the logos too? (its three smallest chunks while newlib is in its boot block) */
+	k15b_decide (g_k142_ov);   /* kit 15 boot: the engine's boot behind the logos too? (launcher builds in kit 14.3's overlap; SHEPHERD_K15_LOGOS=0 = kit 14.4) */
+#endif
 
+	k15_dmr_grow ();   /* kit 15 fixes: SHEPHERD_K15_DMR=1 (OFF by default) -- DMR's grow with killMiniApps 0 before anything is sized (k15_fixes.inc.c) */
 #ifdef SHEPHERD_JIT
 	k8_jit_setup ();   /* kit #8: the code block comes out of user memory BEFORE the partition reads it */
 #endif
 	/* ---- the partition: everything not reserved goes to the Mono arena */
+	k142_t (1);
+	g_k142_part_free_k = k142_free_user_k ();   /* kit 14.2 boot: the free user memory the partition sizes from (the K142 line) */
 	k10_mem_config ();   /* kit #10 memory: the K10 MEM line (the shared pool was decided before main: k10_newlib.inc.c) */
 	unsigned k10_extra = k10_partition_prepare ();   /* kit #10: in the shared pool the IL pool and newlib's share join the arena's block; 0 = kit #9 */
 	if (k10m.fatal) {   /* kit #10 memory review fix R5: newlib has only its 2 MiB boot block (the K10 POOL FAIL line above): Mono's init needs ~6 MiB */
@@ -3478,7 +4315,7 @@ k10_repartition:;
 	fi.size = sizeof (fi);
 	sceKernelGetFreeMemorySize (&fi);
 	unsigned free_mb = fi.size_user / MiB;
-	unsigned reserve_mb = g_stack_reserve_mb + SHP_SAFETY_MB + g_il_pool_mb;
+	unsigned reserve_mb = g_stack_reserve_mb + g_safety_mb + g_il_pool_mb;
 #ifdef SHEPHERD_GL
 	/* GL partition (vita/notes/m1-gl-app.md section 4): free user = arena + vitaGL's RAM pool + stacks + safety. The arena is
 	 * allocated first; vglInitExtended then runs with ram_threshold = stacks + safety, so its RAM pool can only be what the arena
@@ -3511,16 +4348,16 @@ k10_repartition:;
 		LOG ("H2 partition (kit #10 shared pool): free user %u MiB after the eboot and newlib's %u KiB boot block -> ONE block of %u MiB = the arena's "
 		     "share %u + newlib's %u + the IL pool's %u MiB (kit #9's split; keeping %u MiB for thread stacks + %u MiB safety and the rest as kit #9: "
 		     "vitaGL's RAM pool, the audio / physics pools); max-heap-size follows newlib's floor (k10_mem.inc.c)%s",
-		     free_mb, SHP_K10_BOOT_KB, arena_mb, arena_mb - k10_extra, k10_extra - k10m.il_kit9_mb, k10m.il_kit9_mb, g_stack_reserve_mb, SHP_SAFETY_MB,
+		     free_mb, SHP_K10_BOOT_KB, arena_mb, arena_mb - k10_extra, k10_extra - k10m.il_kit9_mb, k10m.il_kit9_mb, g_stack_reserve_mb, g_safety_mb,
 		     ae ? " (SHEPHERD_ARENA_MB = the arena's share)" : "");
 	else {
 #ifdef SHEPHERD_GL
 	LOG ("H2 partition: free user %u MiB after the eboot and the %u MiB newlib heap -> arena %u MiB (keeping %u MiB for vitaGL's RAM pool + %u MiB for thread stacks + %u MiB safety%s); max-heap-size %u MiB = arena - card table %u - interpreter stacks %u - slack %u%s",
-	     free_mb, SHP_NEWLIB_HEAP_MB, arena_mb, gl_ram_mb, g_stack_reserve_mb, SHP_SAFETY_MB, il_pool_h2 (), g_max_heap_mb, SHP_CARD_TABLE_MB, SHP_INTERP_STACKS_MB, SHP_ARENA_SLACK_MB,
+	     free_mb, SHP_NEWLIB_HEAP_MB, arena_mb, gl_ram_mb, g_stack_reserve_mb, g_safety_mb, il_pool_h2 (), g_max_heap_mb, SHP_CARD_TABLE_MB, SHP_INTERP_STACKS_MB, SHP_ARENA_SLACK_MB,
 	     ae ? " (SHEPHERD_ARENA_MB)" : "");
 #else
 	LOG ("H2 partition: free user %u MiB after the eboot and the %u MiB newlib heap -> arena %u MiB (keeping %u MiB for thread stacks + %u MiB safety%s); max-heap-size %u MiB = arena - card table %u - interpreter stacks %u - slack %u%s",
-	     free_mb, SHP_NEWLIB_HEAP_MB, arena_mb, g_stack_reserve_mb, SHP_SAFETY_MB, il_pool_h2 (), g_max_heap_mb, SHP_CARD_TABLE_MB, SHP_INTERP_STACKS_MB, SHP_ARENA_SLACK_MB,
+	     free_mb, SHP_NEWLIB_HEAP_MB, arena_mb, g_stack_reserve_mb, g_safety_mb, il_pool_h2 (), g_max_heap_mb, SHP_CARD_TABLE_MB, SHP_INTERP_STACKS_MB, SHP_ARENA_SLACK_MB,
 	     ae ? " (SHEPHERD_ARENA_MB)" : "");
 #endif
 	}
@@ -3601,54 +4438,57 @@ k10_repartition:;
 	phys_block_alloc ();   /* kit #8: the physics pool block (phys_host.inc.c; nothing at level 0 / none or without libshepphys) */
 #endif
 #ifdef SHEPHERD_GL
+	k142_t (2);
+	if (g_k143b_ov) {
+		/* kit 14.3 boot (b): kit 14.1's steps from the IL bundle to the Mono thread, now -- behind the logos. Their environment reads come first
+		 * (k9_floatpc_config, k141_config, k10_ilb_start, pin_requested, k10a_init, as below); from the Mono thread's start to its gate this
+		 * thread only waits. (k12_deccheck needs the decoder: it runs at the gate, before Main, as in kit 14.1.) */
+		g_k143b_free0_k = k143b_free_user_k ();
+		g_k143b_t_start = sceKernelGetProcessTimeWide ();
+		if (k143b_start_engine () != 0)
+			return 1;
+		g_k143b_started = 1;
+		if (g_k15b_on)
+			k15b_hold ();   /* kit 15 boot: the engine's boot runs behind the logos; at their end it stops at its next checkpoint (k15_boot.inc.c) */
+		else
+			sceKernelWaitSema (g_k143b_parked, 1, NULL);   /* the runtime is up and parked before Main (or its thread ended: the end path below reports it) */
+		k10_ilb_wait_end ();                          /* the reader has read its last entry: nothing of this host allocates or reads the card now */
+		g_k143b_t_quiet = sceKernelGetProcessTimeWide ();
+		g_k143b_freeg_k = k143b_free_user_k ();
+		g_k143b_taken_k = g_k143b_free0_k > g_k143b_freeg_k ? g_k143b_free0_k - g_k143b_freeg_k : 0;
+	}
+	if (g_k142_ov) {   /* kit 14.2 boot (b): the launcher's release, now that the partition and the user-memory pools are made */
+		g_k142_rel_before_k = k142_free_user_k ();
+		k142_t (3);
+		k8_release_launcher ("after the partition: kit 14.2, the partition and the pools behind the logos");
+		k142_t (4);
+		g_k142_rel_after_k = k142_free_user_k ();
+		k8_boot_line ();
+		k15b_pace_line ();   /* kit 15 boot: the K15 logos line (both clips' pictures and sound as they played; SHEPHERD_K15_PACELINE=0: none) */
+		k142_release_line ();
+		if (g_k8_launch && !g_k8_bootscreen && !g_screen)
+			g_screen = psvDebugScreenInit () >= 0;
+	}
 	if (!gl_start ()) {
 		gl_fail_wait ();
 		return 1;
 	}
+	k15b_resume ();   /* kit 15 boot: vitaGL's init has returned -- an engine stopped at a checkpoint goes on while the boot screen starts (off: nothing) */
+	k142_t (5);
 	k10_bootscreen_start ();   /* kit #10 boot track: the game's own loading screen until its first content (k10_boot.inc.c; SHEPHERD_K10_BOOTSCREEN=0: kit #9) */
+	k142_t (6);
 #ifdef SHEPHERD_GL
 	k12_deccheck ();          /* kit #12 boot: the decoder checks' device side (SHEPHERD_K12_DECCHECK=video, test-only; off: nothing) -- before the Mono thread */
 #endif
 #endif
-	/* kit #10 integration review (finding: the IL bundle x FloatPc): SHEPHERD_K9_FLOATPC -- and the strict original switch, which asks for it since
-	 * kit #10 -- is decided HERE, before the bundle's reader starts, not in the Mono thread: k10_ilb_start turns the bundle off when another
-	 * DLL folder is named (g_k9_fpc_dir), and preload_hook asks the bundle first, so a bundle started without knowing served managed/'s
-	 * ORIGINAL DLLs in place of the FloatPc rewrites (a verified .ok on the card = USE mode). k9_floatpc_config needs no Mono (getenv,
-	 * sceIoGetstat, LOG, the static shepherd_aot_bound_names table); H7 reads the same g_k9_fpc_dir later, as before */
-	k9_floatpc_config ();
-	k10_ilb_start ();   /* kit #10 boot track: the game's DLLs in one stream (k10_ilb.inc.c; SHEPHERD_K10_ILBUNDLE=0: kit #9) */
-
-	pthread_t pt;
-	pthread_attr_t pa;
-	pthread_attr_init (&pa);
-	pthread_attr_setstacksize (&pa, 64 * 1024);
-	g_power_pin = pin_requested ();   /* kit #9 gc: read here, before the thread exists (power_thread) */
-	k10a_init ();   /* device kit #10 aot: its env switches read here, before the power thread exists (no getenv there: kit #9 gc's race) */
-	pthread_create (&pt, &pa, power_thread, NULL);
-	pthread_attr_destroy (&pa);
-
-	g_done_sema = sceKernelCreateSema ("shepherd-mono-done", 0, 0, 1, NULL);
-	k9_fast_tls_survey ();   /* kit #9 runtime review fix: the main thread's TLS slots 0x8a-0x99 already in use are kept from the runtime */
-	pthread_t th;
-	int created = 0;
-	unsigned stack_floor = g_mono_stack_req < 4u * MiB ? g_mono_stack_req : 4u * MiB;   /* kit #4: 8 then 4 MiB; a smaller request: that size only */
-	for (unsigned stack = g_mono_stack_req; stack >= stack_floor && !created; stack /= 2) {
-		pthread_attr_t attr;
-		pthread_attr_init (&attr);
-		pthread_attr_setstacksize (&attr, stack);
-		g_mono_stack = stack;
-		int rc = pthread_create (&th, &attr, mono_thread, NULL);
-		pthread_attr_destroy (&attr);
-		if (rc == 0)
-			created = 1;
-		else
-			LOG ("H3 pthread_create with a %u KiB stack failed (%d)", stack / 1024, rc);
-	}
-	if (!created) {
-		LOG ("FAIL H3 cannot create the Mono thread");
-		fail_and_wait ();
+	/* (kit 14.1's steps from the FloatPc decision to the Mono thread: k143b_start_engine, above main) */
+	if (g_k143b_started) {   /* kit 14.3 boot (b): the reader and the Mono thread started behind the logos; vitaGL and the boot screen are up: Main may be entered */
+		k143b_tls_line ();   /* (review fix: the fast-TLS survey again, after the start-ups the runtime's own survey now precedes) */
+		g_k143b_t_open = sceKernelGetProcessTimeWide ();
+		g_k143b_gate_open = 1;
+		sceKernelSignalSema (g_k143b_gate, 1);
+	} else if (k143b_start_engine () != 0)
 		return 1;
-	}
 	sceKernelWaitSema (g_done_sema, 1, NULL);
 	k10_bootscreen_stop ("the end of the run (the host; the engine never said)", -1);   /* kit #10: a boot screen still up gives the display back before the end screen */
 	k10_ilb_end ();   /* kit #10: the IL bundle's line (VERIFY: the .ok) */
@@ -3665,6 +4505,8 @@ k10_repartition:;
 	k12_walka_end_line ();   /* kit #12 walka: objects marked in place after a refused evacuation copy */
 	k12_walkb_end ();      /* kit #12 walkb: the VPK's compressed IL, the object-header census (test) */
 	k13_short_line ();     /* kit #13 walkc: the "MiB short" meter (the GC side's peak against the device partitions' room) */
+	LOG ("K15 end reports %s: %d OutOfMemoryException(s), %d refused arena request(s) and %d heap-cap refusal(s) after the session's end checkpoint%s", g_k15_reports ? "ON" : "off (SHEPHERD_K15_REPORTS=0: kit 14.4)",
+	     g_k15_end_oom, g_k15_end_refused, g_k15_end_cap, g_k15_end_oom + g_k15_end_cap ? " -- none counted against the run (the NOTE K15 lines above; engine.log's [k15] lines name a report that was not made)" : "");
 	io_readahead_line ();  /* B-3: the shim's read-ahead for small sequential reads */
 
 	/* the final line: the selected menu button, and the verdict */

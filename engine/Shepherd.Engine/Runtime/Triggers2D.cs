@@ -228,6 +228,7 @@ public static class Triggers2D
             {
                 object r;
                 if (h.OneArg) { _arg[0] = other; r = h.Mi.Invoke(m.Managed, _arg); _arg[0] = null; } else r = h.Mi.Invoke(m.Managed, null);
+                if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                 if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: 2D trigger messages)
 #endif
@@ -237,6 +238,7 @@ public static class Triggers2D
             catch (TargetInvocationException e)
             {
                 _arg[0] = null; Log.Exception(e.InnerException ?? e, $"{Msgs[msg]} {t.Name} '{go.Name}'");
+                if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                 if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE
 #endif

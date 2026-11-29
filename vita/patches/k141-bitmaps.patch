@@ -1,0 +1,237 @@
+diff -ruN a/src/mono/mono/metadata/class-setup-vtable.c b/src/mono/mono/metadata/class-setup-vtable.c
+--- a/src/mono/mono/metadata/class-setup-vtable.c	2026-11-11 06:08:51
++++ b/src/mono/mono/metadata/class-setup-vtable.c	2026-11-11 09:42:44
+@@ -17,6 +17,7 @@
+ #include <mono/utils/mono-logger-internals.h>
+ #include <mono/utils/unlocked.h>
+ #ifdef HOST_VITA
++#include <pthread.h>
+ #include <mono/utils/atomic.h>
+ #include <mono/utils/mono-memory-model.h>
+ #include <mono/utils/mono-os-mutex.h>
+@@ -199,6 +200,122 @@
+ 	}
+ }
+ #endif
++/*
++ * SHEPHERD-VITA kit 14.1, track rtmem, row D (vita/patches/k141-bitmaps.patch, vita/notes/kit14-1-rtmem.md): INTERFACE BITMAPS SHARED BY
++ * CONTENT. Every class with the same set of interfaces has the same bitmap, byte for byte (its length is the highest id's + 1 bits): a
++ * subclass that adds no interface, every instance of a generic class over the same interfaces' arguments... With the row on
++ * (mono_vita_k141_bitmaps, set by the host before the runtime starts) a bitmap is built in a scratch buffer and looked up by its bytes in one
++ * process-wide table: a bitmap with these bytes already made is handed out again, else this one is kept (in 64-KiB slabs: the bytes plus an
++ * 8-byte table link, never freed -- a bitmap lives as long as the process, as every class of this runtime does). Every reader sees the
++ * same bytes as before at the same address arithmetic (AOT code's inline test through the vtable or an array's cast class, the
++ * interpreter's MONO_VTABLE_IMPLEMENTS_INTERFACE, the stelemref wrapper's IL, the C macro): nothing reads a bitmap's address for anything else,
++ * and nothing writes a bitmap after it is published (setup builds it, then only reads). TypeBuilder classes (dynamic images) keep their own
++ * mempool bitmap, as before. Row off: a bitmap in the class's mempool, kit 14.
++ */
++int mono_vita_k141_bitmaps;
++static pthread_mutex_t k141_bm_lock = PTHREAD_MUTEX_INITIALIZER;
++typedef struct K141Bm { struct K141Bm *next; guint32 hash, len; guint8 bytes []; } K141Bm;
++static K141Bm **k141_bm_tab;
++static guint32 k141_bm_cap, k141_bm_n;
++static guint8 *k141_bm_slab, *k141_bm_slab_end;
++volatile gint32 mono_vita_k141_bm_made, mono_vita_k141_bm_shared, mono_vita_k141_bm_kept_bytes, mono_vita_k141_bm_shared_bytes;
++/* (made / kept count every kind -- bitmaps, packed class arrays, packed offsets; these two the bitmaps alone: the END line tells them apart) */
++volatile gint32 mono_vita_k141_bm_made_bitmaps, mono_vita_k141_bm_kept_bitmap_bytes;
++#define K141_BM_SLAB (64 * 1024 - 32)
++static const guint8 *
++k141_bitmap_intern (const guint8 *b, guint32 lenk)
++{
++	/* (lenk = the length, its top two bits the kind: 0 a bitmap, 0x80000000 a packed class array, 0x40000000 packed offsets -- kinds never share) */
++	guint32 len = lenk & 0x3fffffffu;
++	guint32 h = 2166136261u;
++	for (guint32 i = 0; i < len; i++) { h ^= b [i]; h *= 16777619u; }
++	h ^= lenk;
++	pthread_mutex_lock (&k141_bm_lock);
++	if (k141_bm_cap) {
++		for (K141Bm *e = k141_bm_tab [h & (k141_bm_cap - 1)]; e; e = e->next)
++			if (e->hash == h && e->len == lenk && !memcmp (e->bytes, b, len)) {
++				pthread_mutex_unlock (&k141_bm_lock);
++				mono_atomic_inc_i32 (&mono_vita_k141_bm_shared);
++				mono_atomic_fetch_add_i32 (&mono_vita_k141_bm_shared_bytes, (gint32) len);
++				return e->bytes;
++			}
++	}
++	if (k141_bm_n >= k141_bm_cap) {   /* (grow at load 1: the chains rehashed into a table twice the size) */
++		guint32 nc = k141_bm_cap ? k141_bm_cap * 2 : 4096;
++		K141Bm **nt = g_new0 (K141Bm *, nc);
++		for (guint32 i = 0; i < k141_bm_cap; i++)
++			for (K141Bm *e = k141_bm_tab [i], *nx; e; e = nx) {
++				nx = e->next;
++				e->next = nt [e->hash & (nc - 1)];
++				nt [e->hash & (nc - 1)] = e;
++			}
++		g_free (k141_bm_tab);
++		k141_bm_tab = nt;
++		k141_bm_cap = nc;
++	}
++	guint32 need = (guint32) ((sizeof (K141Bm) + len + 3) & ~3u);
++	K141Bm *e;
++	if (need > K141_BM_SLAB / 4) {
++		e = (K141Bm *) g_malloc (need);   /* (a long bitmap: its own block) */
++	} else {
++		if (!k141_bm_slab || k141_bm_slab + need > k141_bm_slab_end) {
++			k141_bm_slab = (guint8 *) g_malloc (K141_BM_SLAB);   /* (a slab's unused tail stays: < 1/4 of it) */
++			k141_bm_slab_end = k141_bm_slab + K141_BM_SLAB;
++		}
++		e = (K141Bm *) k141_bm_slab;
++		k141_bm_slab += need;
++	}
++	e->hash = h;
++	e->len = lenk;
++	memcpy (e->bytes, b, len);
++	e->next = k141_bm_tab [h & (k141_bm_cap - 1)];
++	k141_bm_tab [h & (k141_bm_cap - 1)] = e;
++	k141_bm_n++;
++	pthread_mutex_unlock (&k141_bm_lock);
++	mono_atomic_inc_i32 (&mono_vita_k141_bm_made);
++	mono_atomic_fetch_add_i32 (&mono_vita_k141_bm_kept_bytes, (gint32) len);
++	if (!(lenk & 0xc0000000u)) {
++		mono_atomic_inc_i32 (&mono_vita_k141_bm_made_bitmaps);
++		mono_atomic_fetch_add_i32 (&mono_vita_k141_bm_kept_bitmap_bytes, (gint32) len);
++	}
++	return e->bytes;
++}
++/* a class's bitmap built in scratch memory and shared (row on); the caller publishes the result */
++static guint8 *
++k141_bitmap_make (MonoClass *klass, int bsize)
++{
++	guint8 stackbuf [1024];
++	guint8 *tmp = bsize <= (int) sizeof (stackbuf) ? stackbuf : (guint8 *) g_malloc (bsize);
++	memset (tmp, 0, bsize);
++	k14_bitmap_fill (klass, tmp);
++	guint8 *r = (guint8 *) k141_bitmap_intern (tmp, (guint32) bsize);
++	if (tmp != stackbuf)
++		g_free (tmp);
++	return r;
++}
++
++/* kit 14.1 rtmem row D: a class's packed interface array (and its offsets, when offs is not NULL) built in scratch memory and shared by content
++ * (the same pointers / the same offsets in the same order: never written after a class publishes them). A count of 0 gives a valid, empty array. */
++static void
++k141_packed_make (MonoClass **ifaces, int *offs, int count, MonoClass ***pk_out, guint16 **po_out)
++{
++	MonoClass *kbuf [64];
++	guint16 obuf [64];
++	MonoClass **k = count <= 64 ? kbuf : (MonoClass **)g_malloc (sizeof (MonoClass *) * count);
++	guint16 *o = count <= 64 ? obuf : (guint16 *)g_malloc (sizeof (guint16) * count);
++	for (int i = 0; i < count; i++) {
++		k [i] = ifaces [i];
++		if (offs)
++			o [i] = GINT_TO_UINT16 (offs [i]);
++	}
++	*pk_out = (MonoClass **)k141_bitmap_intern ((const guint8 *)k, (guint32) (sizeof (MonoClass *) * count) | 0x80000000u);
++	*po_out = offs ? (guint16 *)k141_bitmap_intern ((const guint8 *)o, (guint32) (sizeof (guint16) * count) | 0x40000000u) : NULL;
++	if (k != kbuf)
++		g_free (k);
++	if (o != obuf)
++		g_free (o);
++}
++
+ guint8 *
+ mono_vita_class_interface_bitmap_slow (MonoClass *klass)
+ {
+@@ -210,8 +327,13 @@
+ 		return klass->interface_bitmap;   /* (no bitmap and none deferred: as kit #13; or another thread made it) */
+ 	guint32 max_iid = klass->max_interface_id;
+ 	int bsize = k14_bitmap_size (max_iid);
+-	guint8 *bitmap = (guint8 *)mono_class_alloc0 (klass, bsize);
+-	k14_bitmap_fill (klass, bitmap);
++	guint8 *bitmap;
++	if (mono_vita_k141_bitmaps)   /* kit 14.1 rtmem row D: the same bytes, shared with every class whose bitmap they are */
++		bitmap = k141_bitmap_make (klass, bsize);
++	else {
++		bitmap = (guint8 *)mono_class_alloc0 (klass, bsize);
++		k14_bitmap_fill (klass, bitmap);
++	}
+ #ifdef MONO_VITA_K14_AUDIT
+ 	if (mono_vita_k14_flags & MONO_VITA_K14_BITMAP_AUDIT) {
+ 		mono_os_mutex_lock (&k14_bm_audit_lock);
+@@ -226,7 +348,7 @@
+ 	}
+ #endif
+ 	mono_memory_barrier ();
+-	mono_atomic_cas_ptr ((gpointer volatile *)&klass->interface_bitmap, bitmap, NULL);   /* (lost the race: this copy stays in the mempool, unused) */
++	mono_atomic_cas_ptr ((gpointer volatile *)&klass->interface_bitmap, bitmap, NULL);   /* (lost the race: this copy stays in the mempool, unused; a shared one stays shared) */
+ 	return klass->interface_bitmap;
+ }
+ #endif
+@@ -429,12 +551,18 @@
+ 		 * both arrays full: "offsets there, no bitmap" is what a reader on another thread takes for "make it" (mono_vita_class_interface_bitmap_slow).
+ 		 * With the row on a class that already has a bitmap (BITMAP_ONLY came first) makes no second one: kit #13 made it and threw it away. */
+ 		if ((mono_vita_k14_flags & MONO_VITA_K14_BITMAPS) && !bitmap_only && !image_is_dynamic (klass->image)) {
+-			MonoClass **pk = (MonoClass **)mono_class_alloc (klass, sizeof (MonoClass*) * interface_offsets_count);
+-			guint16 *po = (guint16 *)mono_class_alloc (klass, sizeof (guint16) * interface_offsets_count);
++			MonoClass **pk;
++			guint16 *po;
++			if (mono_vita_k141_bitmaps) {   /* kit 14.1 rtmem row D: both arrays shared by content too (built here, then looked up) */
++				k141_packed_make (interfaces_full, interface_offsets_full, interface_offsets_count, &pk, &po);
++			} else {
++			pk = (MonoClass **)mono_class_alloc (klass, sizeof (MonoClass*) * interface_offsets_count);
++			po = (guint16 *)mono_class_alloc (klass, sizeof (guint16) * interface_offsets_count);
+ 			for (int i = 0; i < interface_offsets_count; i++) {
+ 				pk [i] = interfaces_full [i];
+ 				po [i] = GINT_TO_UINT16 (interface_offsets_full [i]);
+ 			}
++			}
+ 			klass->interface_offsets_count = GINT_TO_UINT16 (interface_offsets_count);
+ 			klass->interfaces_packed = pk;
+ 			mono_memory_barrier ();
+@@ -446,25 +574,56 @@
+ 			goto end;
+ 		}
+ #endif
++#if defined (HOST_VITA) && !defined (COMPRESSED_INTERFACE_BITMAP)
++		/* kit 14.1 rtmem row D: the bitmap and both packed arrays built in scratch memory, then shared by their bytes (below); a TypeBuilder's class keeps
++		 * its own, as before. The arrays are published after they are full (kit 14 published the pointers first and filled them under the loader lock) */
++		gboolean k141_share = mono_vita_k141_bitmaps && !image_is_dynamic (klass->image);
++#else
++		const gboolean k141_share = FALSE;
++#endif
+ 		klass->interface_offsets_count = GINT_TO_UINT16 (interface_offsets_count);
++		if (!k141_share) {
+ 		klass->interfaces_packed = (MonoClass **)mono_class_alloc (klass, sizeof (MonoClass*) * interface_offsets_count);
+ 		if (!bitmap_only) {
+ 			klass->interface_offsets_packed = (guint16 *)mono_class_alloc (klass, sizeof (guint16) * interface_offsets_count);
+ 		}
++		}
+ 		bsize = (sizeof (guint8) * ((max_iid + 1) >> 3)) + (((max_iid + 1) & 7)? 1 :0);
+ #ifdef COMPRESSED_INTERFACE_BITMAP
+ 		bitmap = g_malloc0 (bsize);
+ #else
++		if (k141_share)
++			bitmap = (uint8_t *)g_malloc0 (bsize);
++		else
+ 		bitmap = (uint8_t *)mono_class_alloc0 (klass, bsize);
+ #endif
+ 		for (int i = 0; i < interface_offsets_count; i++) {
+ 			guint32 id = interfaces_full [i]->interface_id;
+ 			bitmap [id >> 3] |= (1 << (id & 7));
++			if (k141_share)
++				continue;
+ 			klass->interfaces_packed [i] = interfaces_full [i];
+ 			if (!bitmap_only) {
+ 				klass->interface_offsets_packed [i] = GINT_TO_UINT16 (interface_offsets_full [i]);
+ 			}
+ 		}
++#if defined (HOST_VITA) && !defined (COMPRESSED_INTERFACE_BITMAP)
++		if (k141_share) {   /* kit 14.1 rtmem row D: the packed arrays (offsets only for a full setup), then the bitmap */
++			MonoClass **pk;
++			guint16 *po;
++			k141_packed_make (interfaces_full, bitmap_only ? NULL : interface_offsets_full, interface_offsets_count, &pk, &po);
++			klass->interfaces_packed = pk;
++			if (!bitmap_only) {
++				mono_memory_barrier ();
++				klass->interface_offsets_packed = po;
++			}
++		}
++		if (k141_share) {   /* kit 14.1 rtmem row D */
++			uint8_t *shared = klass->interface_bitmap ? NULL : (uint8_t *)k141_bitmap_intern (bitmap, (guint32) bsize);
++			g_free (bitmap);
++			bitmap = shared;   /* (NULL: the class has a bitmap already -- kit 14 made this one and dropped it; now it is never kept) */
++		}
++#endif
+ 		if (!klass->interface_bitmap) {
+ #ifdef COMPRESSED_INTERFACE_BITMAP
+ 			int i = mono_compress_bitmap (NULL, bitmap, bsize);

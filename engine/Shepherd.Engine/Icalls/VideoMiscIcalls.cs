@@ -33,6 +33,7 @@ public static class VideoIcalls
                 Log.Info($"VideoPlayer '{v.Name}': stand-in playback of '{v.Get("url") ?? v.Get("clip")}' finished");
                 if (Diag.K7.BootOn) Diag.K7.Splash((v.Get("url") ?? (v.Get("clip") as UObject)?.name)?.ToString(), false, StandInSeconds);
                 if (!(v.Get("isLooping") is true)) try { LoopPoint?.Invoke(null, new[] { v.Managed }); } catch (Exception e) { Log.Exception(e, "loopPointReached"); }
+                if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                 if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: VideoPlayer events)
 #endif
@@ -47,6 +48,7 @@ public static class VideoIcalls
         if (K10Boot.On) K10Boot.FirstContent((v.Get("url") ?? (v.Get("clip") as UObject)?.name)?.ToString());   // kit #10: a fallback end of the boot screen (the game's first frame ends it first; kit #5's video path too)
         if (Diag.K7.BootOn) Diag.K7.Splash((v.Get("url") ?? (v.Get("clip") as UObject)?.name)?.ToString(), true, StandInSeconds);   // kit #7 (kit #5's video path)
         try { Prepared?.Invoke(null, new[] { a[0] }); Started?.Invoke(null, new[] { a[0] }); } catch (Exception e) { Log.Exception(e, "video started"); }
+        if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
         if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: VideoPlayer events)
 #endif
@@ -58,6 +60,7 @@ public static class VideoIcalls
     {
         if (K6Engine.Video) { K6Prepare(V(a[0])); return null; }
         try { Prepared?.Invoke(null, new[] { a[0] }); } catch { }
+        if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
         if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: VideoPlayer events)
 #endif
@@ -133,7 +136,7 @@ public static class VideoIcalls
     static void K6Stop(NObj v)
     {
         if (St(v) is { } s) { s.Phase = VPhase.Idle; s.Held = 0; s.Start = -1; }
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
         K8Video.Stop(v);   // (kit #8: the real video's stream closes with it)
 #endif
     }
@@ -148,6 +151,7 @@ public static class VideoIcalls
     static void Fire(MethodInfo m, NObj v, string what)
     {
         try { m?.Invoke(null, new[] { v.Managed }); } catch (Exception e) { Log.Exception(e, what); }
+        if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
         if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: VideoPlayer events)
 #endif
@@ -160,13 +164,13 @@ public static class VideoIcalls
         foreach (var s in all)
         {
             var v = s.V;
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
             if (v.Destroyed) { States.Remove(v); K8Video.Stop(v); continue; }
 #else
             if (v.Destroyed) { States.Remove(v); continue; }
 #endif
             if (s.PrepareEvent) { s.PrepareEvent = false; s.Prepared = true; Fire(Prepared, v, "prepareCompleted"); }
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
             // kit #8 review fix: the real video's clip opens BEFORE the clip's clock starts (Unity plays a prepared clip from its first frame): the
             // open reads the .shv into VRAM on this thread, and on the wall clock (the play apps) that read ran on the clip's own clock, so its
             // first ~15 frames were decoded in one burst and never shown. On the frame clock (vlx) Clock() is the frame's either way.
@@ -178,7 +182,7 @@ public static class VideoIcalls
             if (s.Phase == VPhase.Playing && s.Elapsed() >= s.Length)
             {
                 bool loop = (v.Get("isLooping") ?? v.Get("looping")) is true;   // (the setter's key, else the serialized m_Looping)
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
                 if (loop) { s.Held = 0; s.Start = s.Clock(); } else { s.Held = s.Length; s.Phase = VPhase.Ended; K8Video.Stop(v); }
 #else
                 if (loop) { s.Held = 0; s.Start = s.Clock(); } else { s.Held = s.Length; s.Phase = VPhase.Ended; }

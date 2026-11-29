@@ -134,7 +134,7 @@ namespace ShepherdOracle
         public static void Init()
         {
             if (_init) return; _init = true;
-            ProbesMath.Register(); ProbesFormat.Register(); ProbesJson.Register(); ProbesTransform.Register(); ProbesLayout.Register();
+            ProbesMath.Register(); ProbesFormat.Register(); ProbesJson.Register(); ProbesTransform.Register(); ProbesLayout.Register(); ProbesLifecycle.Register();   // (kit 15 route: the order of Awake / OnEnable in one activation)
             // the machine-drafted probes (vita/tests/drafted): every type in namespace ShepherdOracle.Drafted with a static Register()
             foreach (var t in typeof(Suites).Assembly.GetTypes())
                 if (t.Namespace == "ShepherdOracle.Drafted" && t.GetMethod("Register", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static) is System.Reflection.MethodInfo m)

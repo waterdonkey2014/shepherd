@@ -102,7 +102,7 @@ public static class K11Heat
         _tsv.WriteLine($"# k11 heat map: {_tw} x {_th} tiles of {T} px over {_w} x {_h}; mode {Describe()}");
         _tsv.WriteLine("frame\trframe\tscene\tmain_draws\ttiles\tchanged_stream\tchanged_pixel\tviolations\tmisses\tglobal_prefix\ttile_draws_changed\ttile_prefix_changed\tunknown_draws\ttop_changer\tchanged_stream_bounded\tvideo\timage_hash");
         Log.Info($"[k11] heat map on: {_tw} x {_th} tiles of {T} px ({_w} x {_h}), {Describe()}");
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
         if (Runtime.K8Video.On) Log.Info($"[k11] heat map: kit #8's real video is on -- its picture is not in the draw stream; a frame it drew counts as changed on every tile{(_videoDrawn == null ? " (its draw counter was not found: every frame counts as changed while it is on)" : "")}");
 #endif
     }
@@ -137,7 +137,7 @@ public static class K11Heat
     // kit #8's real video (Runtime/K8Video.cs, the Vita GL host only): SceneRenderer hands its picture straight to the backend, so the stream
     // never holds it. Its count of frames drawn (a private field of that file: read here, never written) says whether a picture was drawn
     // since the last After; if the field cannot be read, every frame counts as drawn while the video is on (conservative).
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
     static readonly System.Reflection.FieldInfo _videoDrawn = Runtime.K8Video.On
         ? typeof(Runtime.K8Video).GetField("_drawn", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static) : null;
     static int _videoSeen;

@@ -50,6 +50,7 @@ public static class RecCensus
             Log.Info($"[reccensus]   {k,-28} bags {r.Bags,6:N0} keys/bag {(double)r.Keys / r.Bags,5:F1} {r.Bytes / 1048576.0,6:F2} MiB -> {r.BytesSized / 1048576.0,6:F2} | capacities {string.Join(" ", r.CapHist.OrderBy(x => x.Key).Select(x => x.Key + "x" + x.Value))}");
         foreach (var (name, f) in new[] { ("Objects.ById", typeof(Objects).GetField("ById", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)), ("Objects.ByPtr", typeof(Objects).GetField("ByPtr", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)) })
             if (f?.GetValue(null) is System.Collections.IDictionary d) Log.Info($"[reccensus]   map {name}: {d.Count:N0} entries, capacity {Cap(d):N0}, free {Free(d):N0} ({DictBytes(Cap(d), 16) / 1048576.0:F2} MiB 32-bit)");
+            else if (f?.GetValue(null) is IdMap im) Log.Info($"[reccensus]   map {name}: {im.Describe()}");   // kit 14.4 mem (verify round): the compact id table is not an IDictionary
         if (typeof(Objects).GetField("_byIdx", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null) is Array bi) Log.Info($"[reccensus]   Objects._byIdx (L4b): {bi.Length:N0} slots ({(16 + 4L * bi.Length) / 1048576.0:F2} MiB 32-bit), PtrIndex={Objects.PtrIndex}");
     }
 }

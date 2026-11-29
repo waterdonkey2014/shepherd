@@ -24,6 +24,17 @@
 #   (kit #13 bootc: VLX_DEVADDR=0 CDRAM / PHYCONT blocks wherever mmap puts them -- kit #12's vlx; default: the device's addresses, CDRAM
 #    first fit from 0x61000000 in 256 KiB granules; VLX_AVC_CHECK=0 sceAvcdecCreateDecoder without the work-area checks -- kit #12's stand-in;
 #    default: the work area inside one CDRAM / PHYCONT block, on a 1 MiB boundary of its device address, refused 0x80620009 otherwise)
+#   (kit 14.1 boot: VLX_DISP_HASH=full -- the launcher's shown frame buffers hashed whole, in order, up to the first NULL set: one [vlx] line)
+#   (kit 15 fixes: VLX_DMR=1 [VLX_DMR_UNIT=mib, VLX_DMR_CAP_KIB=<n>, VLX_DMR_MODULE=<name>] -- the DMR plugin modelled for the play apps' grow: vlx.c;
+#    VLX_AVC_GROW=<k>[,<k>...] -- the decoder holds one picture more from each decoder's k-th access unit on: held, not lost, the clip test's drain model)
+#   (kit 14.4 clip: VLX_AVC_STALL=run:<n>[:<ms>] | at:<k> | every:<k> [,delhang:<ms>: a stalled decoder's delete sleeps that long] -- the decoder stand-in gives no more pictures (a model of the device's logs: vlx.c);
+#    the engine's pace / restart / hold are tested against it, with SHEPHERD_K144_CLIP_HITCH=<frame>:<ms>:skip in the app's env)
+#   (kit 14.3 vram: VLX_AVC_WORK_KIB=<KiB> the decoder's work area as sceAvcdecQueryDecoderMemSize answers it -- 7168 = the device's for 960 x 544 / 3
+#    references; unset = the stand-in's own 4,096. The app's env file: VLX_VRAMCHECK=1 now REFUSES a host VRAM block the model's pool cannot place
+#    (VLX_VRAMCHECK_HOSTFAIL=0 = before), VLX_VRAMCHECK_MAP=<frame>[,...] prints the pool's chunk map, VLX_VRAMCHECK_SCATTER=<n>:<KiB> a stress arm:
+#    vita/vlx/vramcheck.inc.c)
+#   (kit 14.1 boot review, TEST ONLY: VLX_AVC_FILL=pattern -- the decoder stand-in's pictures vary pixel by pixel; VLX_THREAD_FAIL=<name>[:<n>] -- that
+#    thread refused its first n creations; VLX_MEMBLOCK_ALIGN=ignore|refuse[:<name>] -- the memblock alignment option ignored / refused for that block name, default the decoder's: vlx.c)
 #   VLX_STACK_REPORT VLX_STACK_ACCOUNT (kit5 mem: thread stack high-water lines; stacks taken from the user budget as on the device)
 #   VLX_GDB=<port>: qemu gdbstub on 127.0.0.1:<port> (lldb: target create --arch armv7-unknown-linux-gnueabihf <elf>;
 #   gdb-remote 127.0.0.1:<port>); the only case that publishes a port, bound to localhost.
@@ -54,6 +65,6 @@ elif [[ -z ${VLX_USER_KIB:-} && ${ELF:t} == menu* ]]; then
   export VLX_USER_KIB=327680   # no span file (an ELF linked before 2026-10-13): the 2026-10-09 device figure for a ~38.9 MiB eboot
   echo "[run.sh] WARNING: no $SPANF: VLX_USER_KIB=327680 (right only for a ~38.9 MiB eboot; relink with link.sh)" >&2
 fi
-for v in VLX_TRACE VLX_BREAK VLX_TRAP_AFTER_S VLX_POLL_MS VLX_USER_KIB VLX_CDRAM_KIB VLX_PHYCONT_KIB VLX_CORE3 VLX_ARM500 VLX_STACK_REPORT VLX_STACK_ACCOUNT VLX_TOUCH VLX_TOUCH_BACK VLX_CTRL VLX_MEASURED_ARM VLX_PROF QEMU_STRACE VLX_STORES VLX_LAUNCH_ARM VLX_PLUGIN_ARM VLX_IO_DELAY VLX_FORVM_QUOTA_KIB VLX_FORVM_MAX_KIB VLX_FORVM_NOPROTECT VLX_MODEL VLX_VSH_FAIL VLX_FW_REPORTED VLX_AVC_FAIL VLX_MODULE_MS VLX_MODULE_IMPORTS VLX_CARD VLX_STRICT_PATHS VLX_AVC_DELAY VLX_AVC_STOP VLX_AVC_IDR VLX_AVC_PTS VLX_AVC_LIB_KIB VLX_AVC_DEC_KIB VLX_SUSPEND VLX_SUSPEND_CLK VLX_TLS_FOREIGN VLX_THREAD_FPSCR VLX_HIADDR VLX_HIADDR_BASE VLX_DEVADDR VLX_AVC_CHECK VLX_REFUSE_MEMTYPE; do
+for v in VLX_AVC_STALL VLX_AVC_WORK_KIB VLX_TRACE VLX_BREAK VLX_TRAP_AFTER_S VLX_POLL_MS VLX_USER_KIB VLX_CDRAM_KIB VLX_PHYCONT_KIB VLX_CORE3 VLX_ARM500 VLX_STACK_REPORT VLX_STACK_ACCOUNT VLX_TOUCH VLX_TOUCH_BACK VLX_CTRL VLX_MEASURED_ARM VLX_PROF QEMU_STRACE VLX_STORES VLX_LAUNCH_ARM VLX_PLUGIN_ARM VLX_IO_DELAY VLX_FORVM_QUOTA_KIB VLX_FORVM_MAX_KIB VLX_FORVM_NOPROTECT VLX_MODEL VLX_VSH_FAIL VLX_FW_REPORTED VLX_AVC_FAIL VLX_MODULE_MS VLX_MODULE_IMPORTS VLX_CARD VLX_STRICT_PATHS VLX_AVC_DELAY VLX_AVC_STOP VLX_AVC_IDR VLX_AVC_PTS VLX_AVC_LIB_KIB VLX_AVC_DEC_KIB VLX_SUSPEND VLX_SUSPEND_CLK VLX_TLS_FOREIGN VLX_THREAD_FPSCR VLX_HIADDR VLX_HIADDR_BASE VLX_DEVADDR VLX_AVC_CHECK VLX_REFUSE_MEMTYPE VLX_DISP_HASH VLX_AVC_FILL VLX_THREAD_FAIL VLX_MEMBLOCK_ALIGN VLX_DMR VLX_DMR_UNIT VLX_DMR_CAP_KIB VLX_DMR_MODULE VLX_AVC_GROW; do
   [[ -n ${(P)v:-} ]] && ARGS+=(-e $v=${(P)v}); done
 exec docker run $ARGS "$@" alpine:3.20 /vlxbin/${ELF:t}

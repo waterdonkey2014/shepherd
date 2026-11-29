@@ -34,8 +34,9 @@ namespace Shepherd.Engine.Runtime;
 /// (the version-1 file), SHEPHERD_K10_AHEAD=0 (no decode-ahead worker), SHEPHERD_K10_PREFETCH=0, SHEPHERD_K10_PAGES=&lt;n&gt;,
 /// SHEPHERD_K10_AHEAD_PAGES=&lt;n&gt;, SHEPHERD_K10_LANES=0, SHEPHERD_K10_WRITES=0, SHEPHERD_K10_DMA=1|probe, SHEPHERD_K10_READLOG=&lt;file&gt;
 /// (test: every logical pack read, for --repack --order), SHEPHERD_K10_TIMING=1 (stats: the reading threads' time in the pack layer).
-/// Review fixes (vita/notes/kit10-io.md "Review fixes"): SHEPHERD_K10_HASHCHECK=0|1|all (decoded-hash checks: off = the first build, 1 =
-/// the background threads + chunks that failed once, all = every decode), SHEPHERD_K10_AHEAD_RUNS=0 (the worker follows forward moves only:
+/// Review fixes (vita/notes/kit10-io.md "Review fixes"): SHEPHERD_K10_HASHCHECK=0|1|all|first (decoded-hash checks: off = the first build, 1 =
+/// the background threads + chunks that failed once, all = every decode, first = 1 + the first card read of every chunk, on its stored bytes:
+/// kit 14.2's default with the lean reader), SHEPHERD_K10_AHEAD_RUNS=0 (the worker follows forward moves only:
 /// the first build), SHEPHERD_K10_MADEFROM_SAMPLES=&lt;n&gt; (sampled chunks for a pack baked before kit #10, default 4; 0 = header only),
 /// SHEPHERD_K10_WRITE_WINDOWS=pack (the first build's write windows).
 /// </summary>
@@ -46,7 +47,7 @@ public static unsafe class K10Io
     static bool Sw(string name, bool def) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v.Trim() is "1" or "on" or "yes" or "true" : def;
     static int Int(string name, int def, int lo, int hi) => int.TryParse(Environment.GetEnvironmentVariable(name), out var v) && v >= lo && v <= hi ? v : def;
     public static bool Writes { get; private set; }
-    static bool _refused;
+    static bool _refused, _v1ByMaster;
     static string _dmaMode = "0";
 
     /// <summary>PackAssets.Init, before the pack is opened.</summary>
@@ -56,20 +57,32 @@ public static unsafe class K10Io
         // (stats only, opt-in: the reading threads' whole time in the pack layer, both pack versions -- two clock reads per record read, ~100k
         // per boot, so never by default)
         PackReader.LayerTiming = Sw("SHEPHERD_K10_TIMING", false);
-        PackReader.PreferV2 = Sw("SHEPHERD_K10_PACK", true);
+        // kit 14.2 boot (review): SHEPHERD_K142_BOOT=0 (the track's master OFF) = kit 14.1's pack reads -- the version-1 file, as every kit 14.1 env file
+        // had it (SHEPHERD_K10_PACK=0) -- not kit 10's 16-page reader on a card that holds shepherd.pk2; an env file's own SHEPHERD_K10_PACK wins
+        _v1ByMaster = Environment.GetEnvironmentVariable("SHEPHERD_K142_BOOT") == "0" && Environment.GetEnvironmentVariable("SHEPHERD_K10_PACK") is not { Length: > 0 };
+        PackReader.PreferV2 = Sw("SHEPHERD_K10_PACK", !_v1ByMaster);
         PackReader.ChunkDecoder = Diag.VitaHost.On ? new VitaDecoder() : MacDecoders();
         // (no zstd in this build -- or SHEPHERD_K10_NOZSTD=1, test: the fallback to the version-1 file on the Mac)
         if ((Diag.VitaHost.On && (Host(0, null, 0, null, 0, 0) & 2) == 0) || Environment.GetEnvironmentVariable("SHEPHERD_K10_NOZSTD") == "1") PackReader.V2CodecMask &= ~(1 << VitaPack2Format.CodecZstd);
-        PackReader.V2DecodeAhead = Sw("SHEPHERD_K10_AHEAD", true);
+        // kit 14.2 boot (a): the chunked pack's LEAN reader by default -- 4 pages and no decode-ahead worker. Kit 10's 16 pages + worker cost the walk
+        // 3 MiB of GC cap at the device partition (VLX: newlib's peak +3.0 MiB, the meter's spare 9.2-10.6 -> 6.7 MiB; 14.1's device STEP 1 had 3.1 MiB
+        // spare); the lean reader keeps most of the boot's gain for ~0.3 MiB idle (the device ESTIMATE: vita/notes/kit14-2-boot.md section 1 -- derived
+        // from kit 13.1's device pack line and the boot's VLX read / decode counts); the same bytes either way. SHEPHERD_K142_PK2LEAN=0 = kit 10's
+        // defaults; an env file's own SHEPHERD_K10_AHEAD / SHEPHERD_K10_PAGES win either way. (Only a card with shepherd.pk2 reads through these.)
+        bool lean = Environment.GetEnvironmentVariable("SHEPHERD_K142_PK2LEAN") != "0" && Environment.GetEnvironmentVariable("SHEPHERD_K142_BOOT") != "0";
+        PackReader.V2DecodeAhead = Sw("SHEPHERD_K10_AHEAD", !lean);
         PackReader.V2Prefetch = Sw("SHEPHERD_K10_PREFETCH", true);
-        PackReader.V2Pages = Int("SHEPHERD_K10_PAGES", 16, 4, 64);
+        PackReader.V2Pages = Int("SHEPHERD_K10_PAGES", lean ? 4 : 16, 4, 64);
         PackReader.V2AheadPages = Int("SHEPHERD_K10_AHEAD_PAGES", Math.Max(1, PackReader.V2Pages - 5), 1, PackReader.V2Pages - 3);
         PackReader.OnDecodeAheadThread = Diag.VitaHost.PinWorker;
         // review fixes (vita/notes/kit10-io.md "Review fixes"): decoded-hash checks (0 none = the first build, 1 the background threads +
         // chunks that failed once, 2 / all every decode), the worker following the reader into a new run behind it, the sampled made-from check
         // of a pack baked before kit #10 (0 = header only)
+        // kit 14.2 boot (review): with the lean reader the default is 3 = "first" -- the reading thread checks its FIRST card read of every chunk on the
+        // stored bytes, before decoding (mode 1 checks only the worker's and the preload's decodes: the lean reader has no worker and the boot no preload,
+        // so it checked nothing); kit 10's reader keeps kit 10's 1. SHEPHERD_K10_HASHCHECK=1 = the OFF arm (kit 10's rule); 0 / all as before
         var hc = Environment.GetEnvironmentVariable("SHEPHERD_K10_HASHCHECK");
-        PackReader.V2HashCheck = hc is { Length: > 0 } ? (hc.Trim() is "all" or "2" ? 2 : hc.Trim() is "0" or "off" ? 0 : 1) : 1;
+        PackReader.V2HashCheck = hc is { Length: > 0 } ? (hc.Trim() is "all" or "2" ? 2 : hc.Trim() is "first" or "3" ? 3 : hc.Trim() is "0" or "off" ? 0 : 1) : lean ? 3 : 1;
         PackReader.V2AheadRuns = Sw("SHEPHERD_K10_AHEAD_RUNS", true);
         PackReader.V2MadeFromSamples = Int("SHEPHERD_K10_MADEFROM_SAMPLES", 4, 0, 64);
         IoLanes.On = Sw("SHEPHERD_K10_LANES", true);
@@ -90,8 +103,13 @@ public static unsafe class K10Io
     public static PackReader OpenPack(string dir)
     {
         try { return PackReader.Open(dir); }
-        catch (Exception e) when (On && PackReader.PreferV2 && Directory.Exists(dir) && File.Exists(System.IO.Path.Combine(dir, VitaPackFormat.PackFileName)))
+        catch (Exception e)
         {
+            // kit 14.2 boot: the same condition, tested INSIDE the handler (kit 14 found the exception filter form -- `catch ... when (...)`, with
+            // file calls in the filter -- let a stale shepherd.pk2's made-from InvalidDataException through on the Vita build: every start ended red
+            // at frame -1, VLX qfpk98). A plain catch + rethrow behaves the same wherever the filter worked. SHEPHERD_K142_PK2CATCH=0 = rethrow at once
+            // (TEST ONLY: kit 14's fatal outcome, for the negative control).
+            if (Environment.GetEnvironmentVariable("SHEPHERD_K142_PK2CATCH") == "0" || !(On && PackReader.PreferV2 && Directory.Exists(dir) && File.Exists(System.IO.Path.Combine(dir, VitaPackFormat.PackFileName)))) throw;
             Log.Warn("[k10] " + System.IO.Path.Combine(dir, VitaPack2Format.FileName) + " not used: " + e.GetBaseException().Message + " -- the version-1 pack is read instead");
             PackReader.PreferV2 = false; _refused = true;
             return PackReader.Open(dir);
@@ -105,8 +123,8 @@ public static unsafe class K10Io
         return "[k10] io: " + (r.IsChunked ? "chunked pack " + System.IO.Path.GetFileName(r.Path) + " (" + r.ChunkCount.ToString() + " chunks, " + (r.StoredFileBytes / 1048576.0).ToString("F1") + " MiB on the card for "
                 + (r.PayloadSize / 1048576.0).ToString("F1") + " MiB of payload; decoders " + PackReader.ChunkDecoder?.Describe() + "; pages " + PackReader.V2Pages.ToString() + ", decode-ahead "
                 + (PackReader.V2DecodeAhead ? PackReader.V2AheadPages.ToString() + " pages" + (PackReader.V2AheadRuns ? " (follows new runs)" : " (forward only)") : "off") + ", prefetch " + (PackReader.V2Prefetch ? "on" : "off")
-                + ", decoded-hash checks " + (PackReader.V2HashCheck == 0 ? "off" : PackReader.V2HashCheck == 1 ? "background" : "all") + (r.MadeFrom != null ? "; " + r.MadeFrom : "") + ")"
-            : "version-1 pack (" + (_refused ? "shepherd.pk2 refused: the WRN line above" : PackReader.PreferV2 ? "no shepherd.pk2 beside it" : "SHEPHERD_K10_PACK=0") + ")")
+                + ", decoded-hash checks " + (PackReader.V2HashCheck == 0 ? "off" : PackReader.V2HashCheck == 1 ? "background" : PackReader.V2HashCheck == 3 ? "first card read of each chunk (its stored bytes) + background" : "all") + (r.MadeFrom != null ? "; " + r.MadeFrom : "") + ")"
+            : "version-1 pack (" + (_refused ? "shepherd.pk2 refused: the WRN line above" : PackReader.PreferV2 ? "no shepherd.pk2 beside it" : _v1ByMaster ? "SHEPHERD_K142_BOOT=0: kit 14.1's reads" : "SHEPHERD_K10_PACK=0") + ")")
             + "; lanes " + (IoLanes.On ? "on" : "off") + "; write discipline " + (Writes ? (_packRule ? "on (the first build's pack-idle windows)" : "on (cache/ writes at scene loads, pauses, the Main Menu)") : "off") + "; DMA " + (PackReader.Copier != null ? _dmaMode : "off");
     }
 

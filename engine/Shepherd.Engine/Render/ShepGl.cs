@@ -30,7 +30,7 @@ public static unsafe class ShepGl
     [MethodImpl(MethodImplOptions.NoInlining)] public static uint DisplayFbo() => shepgl_display_fbo();
     /// <summary>vitaGL pool free/total in KiB (0 vram, 1 ram, 2 phycont, 3 cdlg, 4 newlib); 0 on the Mac shim.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)] public static uint PoolKiB(int pool, bool total) => shepgl_pool_kib(pool, total ? 1 : 0);
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
     /// <summary>Kit #8 (the real video): texture <paramref name="name"/>'s own memory (vglGetTexDataPointer; the binding restored), where the
     /// hardware decoder writes a picture; IntPtr.Zero on the Mac shim.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)] public static IntPtr TexData(uint name) => shepgl_tex_data(name);

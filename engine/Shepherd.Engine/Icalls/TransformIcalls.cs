@@ -59,10 +59,10 @@ static class TransformIcalls
         // kit #9 fidelity (stand-in fix "siblingindex", kit7-tests.md finding 4): Unity moves a child given a NEGATIVE index to the end (the
         // index is clamped as an unsigned number; the oracle's transform-model case 253: SetSiblingIndex(-2) of the first of two children made
         // it the last); kit #8 clamped it to 0. Roots keep kit #8's handling (the oracle has no scene-root evidence).
-        if (t.Parent != null) { var l = t.Parent.Children; l.Remove(t); l.Insert(index < 0 && K9Fidelity.FixSiblingIndex ? l.Count : Math.Clamp(index, 0, l.Count), t); }
+        if (t.Parent != null) { var l = t.Parent.ChildrenW; l.Remove(t); l.Insert(index < 0 && K9Fidelity.FixSiblingIndex ? l.Count : Math.Clamp(index, 0, l.Count), t); }
         else if (Scenes.All.TryGetValue(t.Go.Scene, out var s)) { s.Roots.Remove(t.Go); s.Roots.Insert(Math.Clamp(index, 0, s.Roots.Count), t.Go); }
     }
-    [Icall("UnityEngine.Transform::MoveAfterSibling")] static object MoveAfter(object[] a) { var t = T(a[0]); var s = T(a[1]); if (t?.Parent != null) { var l = t.Parent.Children; l.Remove(t); int i = s == null ? 0 : l.IndexOf(s) + 1; l.Insert(Math.Clamp(i, 0, l.Count), t); } return null; }
+    [Icall("UnityEngine.Transform::MoveAfterSibling")] static object MoveAfter(object[] a) { var t = T(a[0]); var s = T(a[1]); if (t?.Parent != null) { var l = t.Parent.ChildrenW; l.Remove(t); int i = s == null ? 0 : l.IndexOf(s) + 1; l.Insert(Math.Clamp(i, 0, l.Count), t); } return null; }
     [Icall("UnityEngine.Transform::DetachChildren")] static object Detach(object[] a) { var t = T(a[0]); if (t != null) foreach (var c in t.Children.ToArray()) SetParent(c, null, true); return null; }
 
     public static void SetParent(NTransform t, NTransform p, bool worldStays)
@@ -76,7 +76,7 @@ static class TransformIcalls
         Runtime.NativeMessages.Broadcast(t.Go, "OnBeforeTransformParentChanged");
         if (t.Parent != null) t.Parent.Children.Remove(t); else Scenes.RemoveRoot(t.Go);
         t.Parent = p;
-        if (p != null) { p.Children.Add(t); Scenes.SetSceneRecursive(t.Go, p.Go.Scene); } else Scenes.AddRoot(t.Go, t.Go.Scene);
+        if (p != null) { p.ChildrenW.Add(t); Scenes.SetSceneRecursive(t.Go, p.Go.Scene); } else Scenes.AddRoot(t.Go, t.Go.Scene);
         if (worldStays)
         {
             t.SetPosition(wp); t.SetRotation(wr);

@@ -194,6 +194,18 @@ LAUNCHER=${SHEPHERD_K8_LAUNCHER:-0}
 # AOT code is eboot span -- compiled in, it costs 00098 +37 KB of AOT text, one 64 KiB text step, and with it the 315 MiB step of free user
 # memory (00097 / 00098 have 0.003-0.129 MiB of room). The host side (model check, clean boot screen) is in every app either way.
 K8_ENGINE=${SHEPHERD_K8_ENGINE:-$LAUNCHER}
+# device kit 14.2, track apps (vita/notes/kit14-2-apps.md): SHEPHERD_K142_VIDEO_CODE -- kit #8's REAL VIDEO in an eboot play app WITHOUT the rest
+# of kit #8's engine side: Runtime/K8Video.cs and its backend / video-update hooks (-p:ShepherdK8Video=1 beside -p:ShepherdK8=0: the preload and
+# the learning cache's read maps stay out), the host's four video exports and SHP_K8_ENGINE (the host's decoder library reserve, k8_boot.inc.c).
+# The host then plays the game's scene clip after the logos (k8_boot.inc.c SHEPHERD_K142_INTRO: the env-file switch back). Default 1 in the
+# GL + audio play eboot recipes (00097 / 00098 / 00095); 0 = kit 14.1's engine image and eboot span (no video code). A launcher build has the
+# video with the whole kit #8 engine side (SHEPHERD_K8_ENGINE=1) either way.
+K142_VIDEO=0
+if [ "$K8_ENGINE" != 1 ] && [ "$GL" = 1 ] && [ "$AUDIO" = 1 ] && [ "$ENGINE_AOT" = 1 ]; then K142_VIDEO=${SHEPHERD_K142_VIDEO_CODE:-1}; fi
+K8_VIDEO_CODE=$K8_ENGINE; [ "$K142_VIDEO" = 1 ] && K8_VIDEO_CODE=1
+# Kit 14.2 apps (review fix): the scene clip the play apps' host keeps the decoder library for (k8_boot.inc.c SHEPHERD_K142_INTRO) is this
+# game's data, named here by the recipes (the card's data/video/<name>.shv; empty = no scene-clip row: the host code names no clip of its own)
+K142_SCENE=${SHEPHERD_K142_SCENE_CLIP-Intro}
 if [ "$LAUNCHER" = 1 ]; then
   { [ "$GL" = 1 ] && [ "$AUDIO" = 1 ] && [ "$MT" = 1 ] && [ "$ENGINE_AOT" = 1 ] && [ "$DERIVED_AOT" = 1 ]; } || { echo "SHEPHERD_K8_LAUNCHER=1 builds the MT play app (SHEPHERD_GL=1 SHEPHERD_AUDIO=1 SHEPHERD_MT_RENDER=1 SHEPHERD_AOT_ENGINE=1 SHEPHERD_AOT_DERIVED=1: SHPD00193; + SHEPHERD_AOT_OWNER=1: SHPD00194) only"; exit 1; }
 fi
@@ -244,9 +256,13 @@ fi
 # and host.c with SHEPHERD_JIT (vita/shepherd/k8_jit_host.inc.c: the ForVM code block
 # before the partition, the J1 / J2 lines). The app's SHEPHERD_JIT default is 1; SHEPHERD_JIT=0 in its env file = the kit #7 interpreter + AOT
 # path. LLVM engine-AOT recipes only (the play apps 00097 / 00098); the recipe keeps its title id, names and files. Unset = no JIT (kit #7).
+# Device kit 14.2 (track apps, vita/notes/kit14-2-apps.md): it builds with the MT recipe (SHEPHERD_MT_RENDER=1: 00098) and with the launcher
+# recipe (SHEPHERD_K8_LAUNCHER=1: 00193 -- host.c, and so k8_jit_host.inc.c, is the engine module's, which runs the partition after the launcher
+# gave its memory back, so the code block comes out of the same user memory as in an eboot app); records = the interpreter's, lockstep 0. NOT in
+# the kit's 00098 / 00193 recipes: their walk + first fight does not fit at the device partitions with it (the note's section 2); 00097 keeps it.
 JIT_APP=${SHEPHERD_JIT_APP:-0}
 if [ "$JIT_APP" = 1 ]; then
-  { [ -n "$AOT_LLVM" ] && [ "$OWNER_AOT" != 1 ] && [ "$DIAG" != 1 ]; } || { echo "SHEPHERD_JIT_APP=1 needs an LLVM engine-AOT recipe (the play apps 00097 / 00098: the kit #8 JIT runtime is kit #5's LLVM runtime + the tier)"; exit 1; }
+  { [ -n "$AOT_LLVM" ] && [ "$OWNER_AOT" != 1 ] && [ "$DIAG" != 1 ]; } || { echo "SHEPHERD_JIT_APP=1 needs an LLVM engine-AOT recipe (the play apps 00097 / 00098 / 00193: the kit #8 JIT runtime is kit #5's LLVM runtime + the tier)"; exit 1; }
   K8RT=${SHEPHERD_K8_RUNTIMES:-$B/kit8/runtimes}
   RT=${SHEPHERD_VITA_RUNTIME_OBJ:-$K8RT/llvm-jit/obj}
   [ "$K9_ON" = 1 ] && RT=$K9RT/jit/obj   # kit #9 gc: the JIT runtime + k9-gc.patch (build-runtime-k9.sh jit; it writes K8-RUNTIME.txt too)
@@ -312,6 +328,15 @@ APP_DEFS=(); [ "$TITLE_ID" = SHPD00097 ] || [ "$TITLE_ID" = SHPD00098 ] || [ "$T
 [ "$OWNER_AOT" = 1 ] && APP_DEFS+=(-DSHP_GAME_AOT)
 # kit #8: a JIT app's host (k8_jit_host.inc.c)
 [ "$JIT_APP" = 1 ] && APP_DEFS+=(-DSHEPHERD_JIT)
+# kit 15 cardstore (vita/notes/kit15-cardstore.md): SHEPHERD_K15_CARD=1 compiles the card code store's host side into a JIT app (k15_card.inc.c) -- OPT-IN in
+# kit 15 (the Mac proof only: no kit app carries it; its runtime half is build-runtime-k9.sh's SHEPHERD_K15_CARD_PATCH=1). Unset = not a byte of it in the eboot.
+[ "$JIT_APP" = 1 ] && [ "${SHEPHERD_K15_CARD:-0}" = 1 ] && APP_DEFS+=(-DSHP_K15_CARD)
+# kit 15 engine (vita/notes/kit15-engine.md section 3): SHEPHERD_K15_CORE_CODE -- the main-core census and its rule (a test arm, OFF by default)
+# (k15_core.inc.c). Default: compiled in ONLY where the device steps walk, the play MT app SHPD00098 (code room: every other app = left out, kit
+# 14.4's host: no K15 CORE lines); =1 / =0 force it in / out.
+K15C_DEF=0; [ "$TITLE_ID" = SHPD00098 ] && K15C_DEF=1
+[ "${SHEPHERD_K15_CORE_CODE:-$K15C_DEF}" = 1 ] && APP_DEFS+=(-DSHP_K15_CORE)
+echo "   host: kit 15 main-core census $([ "${SHEPHERD_K15_CORE_CODE:-$K15C_DEF}" = 1 ] && echo "compiled in (SHEPHERD_K15_CORE_CODE=0 leaves it out)" || echo "left out (the default outside SHPD00098; SHEPHERD_K15_CORE_CODE=1 adds it)")"
 # param.sfo APP_VER (the "Version" in the Vita's app info): the play apps (00097 / 00098 / 00095) carry the app version of vita/CHANGELOG.md
 # from vita/shepherd/VERSION (0.K = device kit #K; bump it before building a new kit; SHEPHERD_APP_VERSION overrides), written the
 # Vita's NN.NN way: 0.3 -> 00.03, 0.12 -> 00.12. Every other recipe keeps 01.00. (Kits #1-#3 were built before this: all 01.00.)
@@ -439,6 +464,20 @@ is_owner() { (( ${OWNER_FULL[(Ie)$1]} + ${OWNER_PART[(Ie)$1]} )); }
 aotdir() { if is_owner "$1"; then echo "$W/aot-owner"; else echo "$W/aot"; fi; }
 # what Shepherd.Engine's AOT may inline: itself, our other assemblies and the BCL -- never the owner's Unity / game assemblies
 ENGINE_INLINE_IMAGES="Shepherd.Engine,Shepherd.Assets,Shepherd.Hooks,System.*,Microsoft.*,mscorlib,netstandard"
+# kit 15 aot (vita/notes/kit15-aot.md section 7; OPT-IN, OFF unless asked: the rule above is a hygiene choice and stays the default): SHEPHERD_K15_INLINE_UNITY=1
+# lets the engine and the derived module inline methods of the owner's UnityEngine.CoreModule as well -- the value-type helpers the engine calls every
+# frame (Vector3 / Vector2 / Vector4 / Color constructors, Vector3.zero, !=, ...), each of them an AOT -> interpreter round trip on the LLVM apps, where
+# that image has no AOT module (VLX count walk: 2,890 a frame on Play MT's walk). Their bodies are then compiled INTO the engine / derived images (the
+# images already record the owner DLLs' MVIDs and layouts: bound to them either way). The foreign-code gates CANNOT see it (an inlined body makes no
+# symbol), so the switch is refused here for every app that is not owner-only -- the derived-AOT apps only (SHEPHERD_AOT_DERIVED=1), an OWNER-ONLY
+# VPK, a TITLE_ID check_vpk.py's OWNER_ONLY_IDS names: never the shareable engine-AOT menus (SHPD00011 / SHPD00009), whose engine image would
+# carry compiled owner code. Same IL, compiled: the records gate it. 0 / unset = the rule above (kit 14.4's images).
+if [ "${SHEPHERD_K15_INLINE_UNITY:-0}" = 1 ]; then
+  if [ "$DERIVED_AOT" != 1 ] || [[ $VPK != *-OWNER-ONLY.vpk ]] || ! grep -q "\"$TITLE_ID\": " "$HERE/check_vpk.py"; then
+    echo "SHEPHERD_K15_INLINE_UNITY=1 compiles the owner's UnityEngine.CoreModule code into the engine image (no symbol: the foreign-code gate cannot see it): owner-only apps only (SHEPHERD_AOT_DERIVED=1, an OWNER-ONLY VPK, a TITLE_ID in check_vpk.py's OWNER_ONLY_IDS) -- this build is $TITLE_ID ($VPK): unset SHEPHERD_K15_INLINE_UNITY"; exit 1
+  fi
+  ENGINE_INLINE_IMAGES="$ENGINE_INLINE_IMAGES,UnityEngine.CoreModule"
+fi
 # what the derived module may inline: itself, the engine, our other assemblies and the BCL (never the owner's Unity / game assemblies)
 DERIVED_INLINE_IMAGES="Shepherd.Engine.Derived,$ENGINE_INLINE_IMAGES"
 ENGINE_DLLS=(Shepherd.Engine Shepherd.Assets Shepherd.Hooks Microsoft.Bcl.AsyncInterfaces)
@@ -462,8 +501,17 @@ fi
 EBOOT_PROP=-p:ShepherdEboot=1; [ "${SHEPHERD_ENGINE_TOOLS:-0}" = 1 ] && EBOOT_PROP=-p:ShepherdEboot=0
 echo "   engine: $([ "$EBOOT_PROP" = -p:ShepherdEboot=1 ] && echo "SHEPHERD_EBOOT (Mac-only tests / diagnostics left out)" || echo "SHEPHERD_ENGINE_TOOLS=1: the Mac-only tests / diagnostics kept")"
 PHYSCODE_PROP=(); [ "$PHYS_CODE" = 0 ] && { PHYSCODE_PROP=(-p:ShepherdPhysCode=0); echo "   engine: SHEPHERD_PHYS_CODE=0 -- the physics runtime compiled out (PhysicsOff/PhysOff.cs: kit #7's engine paths)"; }
-K8_PROP=; [ "$K8_ENGINE" = 1 ] || K8_PROP=-p:ShepherdK8=0   # kit #8 boot track (SHEPHERD_K8_ENGINE, above)
-echo "   engine: kit #8 boot rows' engine code $([ "$K8_ENGINE" = 1 ] && echo "compiled in (real video, preload; SHEPHERD_K8_ENGINE=1)" || echo "left out (SHEPHERD_NO_K8: kit #7's engine code; SHEPHERD_K8_ENGINE=1 adds it)")"
+K8_PROP=(); [ "$K8_ENGINE" = 1 ] || K8_PROP=(-p:ShepherdK8=0)   # kit #8 boot track (SHEPHERD_K8_ENGINE, above)
+[ "$K142_VIDEO" = 1 ] && K8_PROP+=(-p:ShepherdK8Video=1)   # kit 14.2 apps: the real video alone (SHEPHERD_K142_VIDEO_CODE, above)
+# device kit 14.4, track ahead (vita/notes/kit14-4-ahead.md): SHEPHERD_K144_AHEAD_CODE -- the route's value trees read and decoded ahead
+# (Shepherd.Assets VitaPackAhead.cs, Runtime/K144Ahead.cs and their four hooks; its own small code: it does not need kit #8's engine side).
+# Default: compiled in ONLY where it was run (verify round): the play MT app SHPD00098; every other app = left out (-p:ShepherdK144Ahead=0,
+# compile symbol SHEPHERD_NO_K144AHEAD: kit 14.3's engine code) until a run of that app shows it fits (memory, span: span.sh); =1 / =0 force
+# it in / out. Rides in K8_PROP: the same dotnet build line, no other edit.
+K144A_DEF=0; [ "$TITLE_ID" = SHPD00098 ] && K144A_DEF=1
+[ "${SHEPHERD_K144_AHEAD_CODE:-$K144A_DEF}" = 1 ] || K8_PROP+=(-p:ShepherdK144Ahead=0)
+echo "   engine: kit 14.4 ahead (the route's trees decoded ahead) $([ "${SHEPHERD_K144_AHEAD_CODE:-$K144A_DEF}" = 1 ] && echo "compiled in (SHEPHERD_K144_AHEAD_CODE=0 leaves it out)" || echo "left out (SHEPHERD_NO_K144AHEAD: kit 14.3's engine code; the default outside SHPD00098 -- SHEPHERD_K144_AHEAD_CODE=1 adds it)")"
+echo "   engine: kit #8 boot rows' engine code $([ "$K8_ENGINE" = 1 ] && echo "compiled in (real video, preload; SHEPHERD_K8_ENGINE=1)" || echo "left out (SHEPHERD_NO_K8: kit #7's engine code; SHEPHERD_K8_ENGINE=1 adds it)")$([ "$K142_VIDEO" = 1 ] && echo " -- kit 14.2: the real video alone compiled in (SHEPHERD_K142_VIDEO_CODE=1; =0 = kit 14.1's engine image)")"
 # device kit #11, track walk (review fix): SHEPHERD_K11_RECORDS=0 = the engine records in kit #10's layouts (-p:ShepherdK11Records=0, compile
 # symbol SHEPHERD_K10_RECORDS: the records diet's build switch back -- a field layout has no env-file switch). Unset / 1 = kit #11's layouts.
 K11REC_PROP=; [ "${SHEPHERD_K11_RECORDS:-1}" = 0 ] && K11REC_PROP=-p:ShepherdK11Records=0
@@ -486,11 +534,26 @@ echo "   engine: kit #12 menusb code $([ -n "$K12MB_PROP" ] && echo "left out (S
 # the rows off). Unset / 1 = compiled in.
 K13WC_PROP=; [ "${SHEPHERD_K13_WALKC_CODE:-1}" = 0 ] && K13WC_PROP=-p:ShepherdK13Walkc=0
 echo "   engine: kit #13 walkc code $([ -n "$K13WC_PROP" ] && echo "left out (SHEPHERD_K13_WALKC_CODE=0: kit #12's engine image)" || echo "compiled in (SHEPHERD_K13_WALKC_CODE=0 = kit #12's engine image)")"
+# device kit 14.4, track boot (vita/notes/kit14-4-boot.md, fix round): SHEPHERD_K144_BOOT_CODE=0 = the track's engine code left out (-p:ShepherdK144Boot=0:
+# the icall table file and the catalog stamp; kit 14.3's registry and catalog check; the host's rows c / d stay). Default: left out of the menu app
+# SHPD00011 only (no Derived AOT image, not in the device battery: its free + newlib was a MiB step short with this code, 342 -> 341), in elsewhere; =1 forces it in
+K144B_PROP=; [ "${SHEPHERD_K144_BOOT_CODE:-$([ "$TITLE_ID" = SHPD00011 ] && echo 0 || echo 1)}" = 0 ] && K144B_PROP=-p:ShepherdK144Boot=0
+echo "   engine: kit 14.4 boot code $([ -n "$K144B_PROP" ] && echo "left out (SHEPHERD_K144_BOOT_CODE=0$([ -z "${SHEPHERD_K144_BOOT_CODE:-}" ] && echo ": this app's default"): kit 14.3's registry + catalog check)" || echo "compiled in (SHEPHERD_K144_BOOT_CODE=0 = left out)")"
 # device kit #14, track small (vita/notes/kit14-small.md): SHEPHERD_K14_SMALL_CODE=0 = the track's engine code left out (-p:ShepherdK14Small=0:
 # Runtime/K14Catalog.cs and Shepherd.Hooks' AddrLazy.cs) = kit #13's engine image and eboot span (the env switch SHEPHERD_K14_SMALL=0 keeps the code)
 K14S_PROP=; [ "${SHEPHERD_K14_SMALL_CODE:-1}" = 0 ] && K14S_PROP=-p:ShepherdK14Small=0
 echo "   engine: kit #14 small code $([ -n "$K14S_PROP" ] && echo "left out (SHEPHERD_K14_SMALL_CODE=0: kit #13's engine image)" || echo "compiled in (SHEPHERD_K14_SMALL_CODE=0 = kit #13's engine image)")"
-ENGINE_SWITCH_PROPS="$EBOOT_PROP $PHYSCODE_PROP $K11REC_PROP $K12TOC_PROP $K12MB_PROP $K13WC_PROP $K14S_PROP"
+# kit 14.4 mem (vita/notes/kit14-4-mem.md): SHEPHERD_K144_MEMO_CODE=0 = kit 14.3's transform memo, one 368-byte object (-p:ShepherdK144Memo=0,
+# compile symbol SHEPHERD_K144_MEMO1); default: the memo in a hot part and a cold part made on first use (a class layout has no env switch)
+K144MEMO_PROP=; [ "${SHEPHERD_K144_MEMO_CODE:-1}" = 0 ] && K144MEMO_PROP=-p:ShepherdK144Memo=0
+echo "   engine: transform memo $([ -n "$K144MEMO_PROP" ] && echo "in one object (SHEPHERD_K144_MEMO_CODE=0: kit 14.3's)" || echo "in a hot part + a cold part made on first use (kit 14.4 mem; SHEPHERD_K144_MEMO_CODE=0 = kit 14.3's)")"
+# device kit 14.4, track cprep (vita/notes/kit14-4-cprep.md): the native drawing prep's managed side (Render/SceneRenderer.K144CPrep.cs,
+# Native/K144Off.cs and every hook) is left out (-p:ShepherdK144CPrep=0, compile symbol SHEPHERD_NO_K144CPREP) with SHEPHERD_K144_CPREP_CODE=0
+# and in every build WITHOUT the GL host (it links no k144_cprep.o: the code could never run) = kit 14.3's engine image and eboot span there
+# (the env switch SHEPHERD_K144_CPREP=0 keeps the code). Unset / 1 in a GL build = compiled in, with the C object (step 4c).
+K144C_PROP=; { [ "${SHEPHERD_K144_CPREP_CODE:-1}" = 0 ] || [ "$GL" != 1 ]; } && K144C_PROP=-p:ShepherdK144CPrep=0
+echo "   engine: kit 14.4 native drawing prep $([ -n "$K144C_PROP" ] && echo "left out (SHEPHERD_K144_CPREP_CODE=0 or no GL host: kit 14.3's engine image)" || echo "compiled in (SHEPHERD_K144_CPREP_CODE=0 = kit 14.3's engine image)")"
+ENGINE_SWITCH_PROPS="$EBOOT_PROP $PHYSCODE_PROP $K11REC_PROP $K12TOC_PROP $K12MB_PROP $K13WC_PROP $K14S_PROP $K144MEMO_PROP $K144B_PROP $K144C_PROP"
 dotnet build "$ENGINE_SRC/Shepherd.Engine/Shepherd.Engine.csproj" -c Release -p:DisableTransitiveFrameworkReferenceDownloads=true $=ENGINE_SWITCH_PROPS $K8_PROP \
   -p:PathMap="$W/engine-art=/shepherd-art" \
   --source ~/.nuget/packages --artifacts-path "$W/engine-art" -o "$W/engine" -nologo -v q > "$W/obj/engine-build.log" 2>&1 \
@@ -605,6 +668,26 @@ if [ "$DERIVED_AOT" = 1 ]; then
     echo "   engine: kit #12 the ran list's Shepherd.Engine.Derived lines moved to this build's Derived tokens from SHEPHERD_K12_COLD_FROM_DERIVED ($(shasum -a 256 "$SHEPHERD_K12_COLD_FROM_DERIVED" | cut -c1-16)): $(tail -1 "$W/obj/k12-cold-remap-derived.txt")"
     K12_COLD_REMAP_NOTE="$K12_COLD_REMAP_NOTE; Derived lines remapped ($(tail -1 "$W/obj/k12-cold-remap-derived.txt" | cut -c1-90))"
   fi
+  # kit 14.2 world (verify round, vita/notes/kit14-2-world.md): HOT BY NAME for the owner-local Derived image too. The kit #13 step above runs
+  # before the Derived DLL exists and reads only Shepherd.Engine / Shepherd.Assets lines, so a per-vertex Derived method added after the traces
+  # (or whose identity the remap dropped) is compiled for size with its callees out of line. The owner-local list
+  # engine/Derived/k13-hot-derived.txt ("Shepherd.Engine.Derived<TAB>Namespace.Type:Method" lines, AsmSize addhot's form; owner-local because
+  # it names Derived code -- never in git) or SHEPHERD_K13_HOT_DERIVED=<file> is added to the ran list the same way; no such file = nothing,
+  # SHEPHERD_K13_HOT_DERIVED=0 (or SHEPHERD_K13_HOT_NAMES=0) = off. Codegen / inlining choices only: the same results. Only with the cold
+  # recipe (the list written is this build's own copy in obj/: the kit #13 step above made it).
+  K142_HD=${SHEPHERD_K13_HOT_DERIVED:-$REPO/engine/Derived/k13-hot-derived.txt}
+  if [ -n "${SHEPHERD_K10_COLD:-}" ] && [ "${SHEPHERD_K13_HOT_NAMES:-}" != 0 ] && [ "$K142_HD" != 0 ]; then
+    if [ -f "$K142_HD" ] && [ -f "$W/asmsize/AsmSize.dll" ] && [ "${SHEPHERD_K10_COLD:h}" = "$W/obj" ]; then
+      dotnet "$W/asmsize/AsmSize.dll" addhot "$W/derived/Shepherd.Engine.Derived.dll" Shepherd.Engine.Derived "$K142_HD" "$SHEPHERD_K10_COLD" "$W/obj/k142-hot-derived.next" > "$W/obj/k142-hot-derived.txt" 2>&1 \
+        || { cat "$W/obj/k142-hot-derived.txt"; exit 1; }
+      mv "$W/obj/k142-hot-derived.next" "$SHEPHERD_K10_COLD"
+      echo "   engine: kit 14.2 hot by name, Derived ($(basename "$K142_HD") $(shasum -a 256 "$K142_HD" | cut -c1-16)): $(tail -1 "$W/obj/k142-hot-derived.txt") (SHEPHERD_K13_HOT_DERIVED=0 = off)"
+      K13_HOT_NOTE="$K13_HOT_NOTE Derived $(basename "$K142_HD") $(tail -1 "$W/obj/k142-hot-derived.txt" | cut -c1-90);"
+    else
+      echo "   engine: kit 14.2 hot by name, Derived: off ($([ -f "$K142_HD" ] || echo "no $K142_HD")$([ "${SHEPHERD_K10_COLD:h}" = "$W/obj" ] || echo " the ran list is not this build's copy"))"
+      K13_HOT_NOTE="$K13_HOT_NOTE Derived: none;"
+    fi
+  fi
 fi
 
 echo "== 2. static AOT (full + interp entry wrappers, direct P/Invokes and icalls, no debug info)"
@@ -694,6 +777,33 @@ for f in "$W"/aot/*.dll.s(N) "$W"/aot-owner/*.dll.s(N); do a=${${f:t}%.dll.s}; (
 #     in the compiler AND the runtime) -- the ENV-FILE switch back: SHEPHERD_K9_DIVFAST=0 = every division is the wrapper call (kit #8's code
 #     path), SHEPHERD_K9_DIVMOD=0 = the 64-bit fast path off too (E2 off). A compiler or runtime without that patch is refused below.
 unset SHEPHERD_AOT_ORDER SHEPHERD_AOT_SKIP_INSTANCES SHEPHERD_AOT_INSTANCES_OUT SHEPHERD_AOT_KEEP SHEPHERD_AOT_DIVFAST SHEPHERD_AOT_DEDUP_SHARED SHEPHERD_AOT_KEEP_GENERIC   # (only set below, per image)
+# kit 15 aot (vita/notes/kit15-aot.md, "everything the walk touches precompiled"): a learned list whose records NAME the built images' types
+# in their descriptions (vita/tools/k15_aotset.py name -- one shared set from every app's and build's records, while the engine's type tokens
+# move with every build and every app's switches: the launcher's engine is not Play MT's) is moved here to THIS build's tokens, once the
+# engine and the Derived module are compiled; a name this build lacks or holds twice drops the record (it stays interpreted / JIT, as without
+# the list). Lists without a named record pass as they are. Codegen only: the same results. SHEPHERD_K15_LEARNED_REKEY=0 = the lists as given
+# (a named record then names no type: the compiler skips it and counts it).
+K15_REKEY_NOTE=
+if [ -n "${SHEPHERD_K10_AOTLEARNED:-}" ] && [ "${SHEPHERD_K15_LEARNED_REKEY:-1}" != 0 ]; then
+  K15_LN=(); K15_LI=0; K15_DLLS=()
+  for k15i k15d in Shepherd.Engine "$W/engine/Shepherd.Engine.dll" Shepherd.Assets "$W/engine/Shepherd.Assets.dll" Shepherd.Hooks "$W/engine/Shepherd.Hooks.dll" \
+                   Shepherd.Engine.Derived "$W/derived/Shepherd.Engine.Derived.dll"; do
+    if [ -f "$k15d" ]; then K15_DLLS+=("$k15i=$k15d"); fi
+  done
+  for f in ${(s.:.)SHEPHERD_K10_AOTLEARNED}; do
+    K15_LI=$((K15_LI + 1))
+    if grep -q '!=' "$f"; then
+      python3 "$V/tools/k15_aotset.py" rekey "$f" "$W/obj/k15-learned-$K15_LI.tsv" $K15_DLLS > "$W/obj/k15-learned-$K15_LI.txt" 2>&1 \
+        || { cat "$W/obj/k15-learned-$K15_LI.txt"; exit 1; }
+      echo "   kit 15 aot: $(tail -1 "$W/obj/k15-learned-$K15_LI.txt") (SHEPHERD_K15_LEARNED_REKEY=0 = the list as given)"
+      K15_REKEY_NOTE="$K15_REKEY_NOTE; $(tail -1 "$W/obj/k15-learned-$K15_LI.txt" | cut -c1-140)"
+      K15_LN+=("$W/obj/k15-learned-$K15_LI.tsv")
+    else
+      K15_LN+=("$f")
+    fi
+  done
+  export SHEPHERD_K10_AOTLEARNED="${(j.:.)K15_LN}"
+fi
 # device kit #10 (track aot, vita/notes/kit10-aot.md): the kit #10 compiler's build-time rows (vita/patches/k10-aot-compiler.patch; build it with
 # SHEPHERD_K10_COMPILER=1 vita/toolchain/build-cross-k9.sh llvm|gameaot and point SHEPHERD_CROSS_LLVM_OBJ / SHEPHERD_CROSS_OBJ at it). Each is off
 # unless asked for (unset = the kit #9 images byte for byte); compiled code, so the switch back is a build without it. Every list is owner-local
@@ -850,6 +960,13 @@ python3 "$V/hello/check_aot_guids.py" "$W/bcl" "$W/aot" ${DER_DIR:+$DER_DIR} ${O
 fi
 grep -qx 'TOTAL MISMATCHES 0' "$OUT/aot-guids.txt" || { cat "$OUT/aot-guids.txt"; echo "AOT images do not match the packaged DLLs (see aot-guids.txt)"; exit 1; }
 echo "   AOT GUID gate: $(tail -1 "$OUT/aot-guids.txt")"
+# kit 15 aot (vita/notes/kit15-aot.md section 3): every BCL image's AOT image table names BCL images only. A learned generic instance of a BCL
+# definition over an engine / game value type is compiled INTO the BCL image, whose table then names that image: CoreLib's module, the first one up,
+# loads it and its references with it (VLX c1j: 300 assemblies with CoreLib, the icall registry's auto-props 0, OOM at f1150). Every build (a build
+# without a learned list passes by construction); it refuses an aot-guids.txt with no System.Private.CoreLib line (nothing checked). A gate: no switch.
+python3 "$V/tools/k15_aotset.py" tables "$OUT/aot-guids.txt" > "$OUT/aot-tables.txt" 2>&1 \
+  || { cat "$OUT/aot-tables.txt"; echo "kit 15 BCL-table gate FAILED (see aot-tables.txt): a learned list put a non-BCL image into a BCL image's AOT table -- take those records out (k15_aotset.py classify: bclx)"; exit 1; }
+echo "   kit 15 BCL-table gate: $(tail -1 "$OUT/aot-tables.txt")"
 if [ "$OWNER_AOT" = 1 ]; then
   # the owner modules: each image's own GUID against the owner DLL it was compiled from (the card's: a different DLL there is a fatal
   # "doesn't match assembly" at load), every image_table dependency against the packaged DLL of that name, else the owner DLL
@@ -984,6 +1101,28 @@ if [ "$GL" = 1 ]; then
   arm-vita-eabi-gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -ffile-prefix-map="$V"=/shepherd-vita \
     -c "$HERE/k10_vglmem.c" -o "$W/obj/k10_vglmem.o" || exit 1
   GL_OBJS+=("$W/obj/k10_vglmem.o")
+  # kit 14.2 pics (vita/notes/kit14-2-pics.md): vitaGL's texture uploads by the GPU transfer unit fenced (sceGxmTransferFinish after each
+  # sceGxmTransferCopy) and the GL thread held after each swap until vitaGL's collector has run (SHEPHERD_K142_XFERFENCE / _GCWAIT, default ON;
+  # SHEPHERD_K142_PICS=0 = both off), their counters at every checkpoint, the engine self-test's helpers (shepgl_k142_*). The link fails without
+  # the two --wrap flags on SPLASH_LD below (__real_ references)
+  arm-vita-eabi-gcc -std=gnu11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -ffile-prefix-map="$V"=/shepherd-vita \
+    -c "$HERE/k142_pics.c" -o "$W/obj/k142_pics.o" || exit 1
+  GL_OBJS+=("$W/obj/k142_pics.o")
+  # kit 14.4 cprep (vita/notes/kit14-4-cprep.md): the engine's native drawing prep (k144_cprep.c: the world walk's records read and applied, the
+  # world sort -- engine C, game-neutral; Render/SceneRenderer.K144CPrep.cs binds its shepgl_k144_* exports through the static table below).
+  # Charter rule 13's float rules: no fast-math, no FMA contraction, VFP scalar only (-mfpu=vfpv3: the compiler cannot emit NEON or a fused
+  # multiply-add), no vectorizer; the object is then read back -- a fused multiply-add or a NEON float instruction stops the build.
+  # SHEPHERD_K144_CPREP_CODE=0 = left out (kit 14.3's eboot: the engine finds no native prep and walks in managed code).
+  if [ "${SHEPHERD_K144_CPREP_CODE:-1}" != 0 ]; then
+    arm-vita-eabi-gcc -std=gnu99 -O2 -mthumb -march=armv7-a -mtune=cortex-a9 -mfpu=vfpv3 -mfloat-abi=hard -fno-fast-math -ffp-contract=off -fno-strict-aliasing \
+      -fno-tree-vectorize -Wall -Wextra -Werror -ffunction-sections -fdata-sections -ffile-prefix-map="$V"=/shepherd-vita \
+      -c "$HERE/k144_cprep.c" -o "$W/obj/k144_cprep.o" || exit 1
+    if arm-vita-eabi-objdump -d "$W/obj/k144_cprep.o" | grep -E '[[:space:]]vfn?m[as]\.|\.f(32|64)[[:space:]]+[dq][0-9]+,[[:space:]]*[dq][0-9]+,[[:space:]]*[dq][0-9]|[[:space:]]q[0-9]+' > "$W/obj/k144_cprep.fpscan.txt"; then
+      echo "k144_cprep.o holds a fused multiply-add or a NEON float instruction (charter rule 13):"; head -5 "$W/obj/k144_cprep.fpscan.txt"; exit 1
+    fi
+    echo "k144_cprep.o: text $(arm-vita-eabi-size "$W/obj/k144_cprep.o" | awk 'NR==2 {print $1}') B; float scan clean (no FMA, no NEON float)"
+    GL_OBJS+=("$W/obj/k144_cprep.o")
+  fi
 fi
 if [ "$AUDIO" = 1 ]; then
   echo "== 4c. audio: libshepaudio_vita.a (vita/audio/build.sh vita: its own link check) + the audio pool"
@@ -1008,18 +1147,18 @@ if [ "$PHYS_LINK" = 1 ]; then
 fi
 
 echo "== 5. generated tables (AOT module registration, static P/Invoke symbol table)"
-HOST_EXPORTS=(shepherd_vita_engine_checkpoint shepherd_vita_pin shepherd_vita_worker_mask shepherd_vita_k6 shepherd_vita_gc_pause_us shepherd_vita_k7 shepherd_vita_k7_ptr shepherd_spine_clip_api shepherd_spine_clip_start shepherd_spine_clip_tris shepherd_vita_k8 shepherd_vita_k10 shepherd_vita_k10_cache)   # shepherd_vita_k10_cache: kit #10 cache track (Runtime/K10Cache.cs: the card's free space, the idle window; vita/shepherd/k10_cache.inc.c -- NOT shepherd_vita_k10, the io track's export); shepherd_vita_k10: device kit #10 io (Runtime/K10Io.cs: the chunked pack's decoders, the DMA copy; vita/shepherd/k10_io.inc.c); shepherd_vita_k8: kit #8 play track (Runtime/K8Play.cs: the measured clock, frame pacing; vita/shepherd/k8_play.inc.c); shepherd_vita_pin: the engine's core pinning (Diag/VitaHost.cs; kit 3), every build; shepherd_vita_worker_mask: k4 4-core split; shepherd_vita_k6: kit #6 Settings > Graphics rows (Runtime/VitaToggles.cs: 4th CPU Core, CPU Speed, the clock readout); shepherd_vita_gc_pause_us: kit #6 GC pause timer (Diag/SimStats.cs: each frame's stop-the-world time); shepherd_vita_k7 / _k7_ptr: kit #7 measure track (Diag/K7.cs: the black box's frame ring, the profiler block, the overlay's free memory, the BOOT numbers; vita/shepherd/k7_measure.h); shepherd_spine_clip_*: kit #7 spine track (Runtime/SpineClipNative.cs: the native clipping port, vita/shepherd/spine_clip_abi.h)
+HOST_EXPORTS=(shepherd_vita_engine_checkpoint shepherd_vita_pin shepherd_vita_worker_mask shepherd_vita_k6 shepherd_vita_gc_pause_us shepherd_vita_k7 shepherd_vita_k7_ptr shepherd_spine_clip_api shepherd_spine_clip_start shepherd_spine_clip_tris shepherd_vita_k8 shepherd_vita_k10 shepherd_vita_k10_cache shepherd_vita_k15b)   # shepherd_vita_k10_cache: kit #10 cache track (Runtime/K10Cache.cs: the card's free space, the idle window; vita/shepherd/k10_cache.inc.c -- NOT shepherd_vita_k10, the io track's export); shepherd_vita_k10: device kit #10 io (Runtime/K10Io.cs: the chunked pack's decoders, the DMA copy; vita/shepherd/k10_io.inc.c); shepherd_vita_k8: kit #8 play track (Runtime/K8Play.cs: the measured clock, frame pacing; vita/shepherd/k8_play.inc.c); shepherd_vita_pin: the engine's core pinning (Diag/VitaHost.cs; kit 3), every build; shepherd_vita_worker_mask: k4 4-core split; shepherd_vita_k6: kit #6 Settings > Graphics rows (Runtime/VitaToggles.cs: 4th CPU Core, CPU Speed, the clock readout); shepherd_vita_gc_pause_us: kit #6 GC pause timer (Diag/SimStats.cs: each frame's stop-the-world time); shepherd_vita_k7 / _k7_ptr: kit #7 measure track (Diag/K7.cs: the black box's frame ring, the profiler block, the overlay's free memory, the BOOT numbers; vita/shepherd/k7_measure.h); shepherd_spine_clip_*: kit #7 spine track (Runtime/SpineClipNative.cs: the native clipping port, vita/shepherd/spine_clip_abi.h)
 HOST_EXPORTS+=(shepherd_vita_engine_mem)   # kit #10 memory: the memory-pressure ladder's level (Runtime/MemLadder.cs; vita/shepherd/k10_mem.inc.c)
 [ "$DIAG" = 1 ] && HOST_EXPORTS+=(shepherd_vita_diag_phase)   # DIAG: the engine's boot-phase marker (Diag/BootPhase.cs)
 [ "$GL" = 1 ] && HOST_EXPORTS+=(shepherd_vita_pad_read shepherd_vita_touch_read shepaudio_proc shepherd_vita_k8_pad shepphys_proc)   # shepaudio_proc: the audio app's table, a NULL stub in the silent GL app; touch_read: kit #5 front touch (Icalls/VitaTouch.cs); shepherd_vita_k8_pad: kit #8 play (the right stick + rear touch); shepphys_proc: physics' binding (Physics/ShepPhys.cs) -- libshepphys's table when the eboot links it (kit #8, SHEPHERD_PHYS_LINK), else a NULL stub
 [ "$GL" = 1 ] && HOST_EXPORTS+=(shepherd_vita_k10_api shepherd_vita_k10_bootscreen_end shepherd_vita_k10_bootscreen_info)   # kit #10 boot track: the boot screen (Runtime/K10Boot.cs; host.c k10_boot.inc.c)
 [ "$GL" = 1 ] && HOST_EXPORTS+=(shepherd_vita_k12_api shepherd_vita_k12_plugins)   # kit #12 boot track: the owner's boot sequence (Runtime/K12BootSeq.cs), the recommended plugins' detection (Runtime/K12PluginDetect.cs; host.c k12_boot.inc.c)
 [ "$GL" = 1 ] && HOST_EXPORTS+=(shepherd_vita_k13_bootc)   # device kit #13 bootc: Verify Files over the compressed code files (Runtime/K10Io.cs; host.c k13_bootc.inc.c)
-[ "$GL" = 1 ] && [ "$K8_ENGINE" = 1 ] && HOST_EXPORTS+=(shepherd_vita_video_api shepherd_vita_video_open shepherd_vita_video_decode shepherd_vita_video_close)   # kit #8 boot track: the engine's real video (Runtime/K8Video.cs; host.c k8_boot.inc.c)
+[ "$GL" = 1 ] && [ "$K8_VIDEO_CODE" = 1 ] && HOST_EXPORTS+=(shepherd_vita_video_api shepherd_vita_video_open shepherd_vita_video_decode shepherd_vita_video_close)   # kit #8 boot track: the engine's real video (Runtime/K8Video.cs; host.c k8_boot.inc.c) -- kit 14.2: also with the real video alone (SHEPHERD_K142_VIDEO_CODE)
 { arm-vita-eabi-nm -g --defined-only "$W/obj/libSystem.Native.vita.a" $GL_OBJS | awk 'NF==3 && $2=="T" {print $3}'; printf '%s\n' $HOST_EXPORTS; } | sort -u > "$W/obj/static-candidates.txt"
 # the GL app: every shepgl_* export (the engine binds shepgl_proc, _state, _status, _attach, _swap, _has_extension,
 # _display_fbo, _pool_kib; the rest are harmless) and the pad reader
-grep -E '^(SystemNative_|CryptoNative_|CompressionNative_|Brotli(Decoder|Encoder)|NetSecurityNative_|GlobalizationNative_|corehost_|shepherd_vita_engine_|shepherd_vita_pin$|shepherd_vita_worker_mask$|shepherd_vita_k6$|shepherd_vita_gc_pause_us$|shepherd_vita_k7$|shepherd_vita_k7_ptr$|shepherd_vita_video_(api|open|decode|close)$|shepherd_vita_k10_(api|bootscreen_end|bootscreen_info)$|shepherd_vita_k12_(api|plugins)$|shepherd_vita_k13_bootc$|shepherd_spine_clip_(api|start|tris)$|shepherd_vita_pad_read$|shepherd_vita_touch_read$|shepherd_vita_k8$|shepherd_vita_k10$|shepherd_vita_k10_cache$|shepherd_vita_k8_pad$|shepgl_|shepaudio_proc$|shepphys_proc$|shepherd_vita_diag_phase$)' "$W/obj/static-candidates.txt" > "$W/obj/static-symbols.txt"
+grep -E '^(SystemNative_|CryptoNative_|CompressionNative_|Brotli(Decoder|Encoder)|NetSecurityNative_|GlobalizationNative_|corehost_|shepherd_vita_engine_|shepherd_vita_pin$|shepherd_vita_worker_mask$|shepherd_vita_k6$|shepherd_vita_gc_pause_us$|shepherd_vita_k7$|shepherd_vita_k7_ptr$|shepherd_vita_video_(api|open|decode|close)$|shepherd_vita_k10_(api|bootscreen_end|bootscreen_info)$|shepherd_vita_k12_(api|plugins)$|shepherd_vita_k13_bootc$|shepherd_spine_clip_(api|start|tris)$|shepherd_vita_pad_read$|shepherd_vita_touch_read$|shepherd_vita_k8$|shepherd_vita_k10$|shepherd_vita_k10_cache$|shepherd_vita_k15b$|shepherd_vita_k8_pad$|shepgl_|shepaudio_proc$|shepphys_proc$|shepherd_vita_diag_phase$)' "$W/obj/static-candidates.txt" > "$W/obj/static-symbols.txt"
 # every entry point the packaged BCL declares must be answerable (shim or stub)
 # (the BCL's native libraries + "__Internal"; the engine's own Mac-only imports -- SDL3, libc, libSystem.B, CoreFoundation --
 #  are deliberately unanswered: never bound under the Vita profile + null renderer, see checks.txt)
@@ -1034,6 +1173,21 @@ comm -23 "$W/obj/declared.txt" "$W/obj/static-symbols.txt" > "$W/obj/unanswered.
 # bind, from the GUID gates' reports above -- Mono (aot-only) stops at an image whose assembly or a referenced one has another MVID, so the host
 # never takes such a DLL from the switch's folder, and leaves the owner modules unregistered only when the folder holds one of THEIR assemblies
 k9_bound() { [ -f "$1" ] && sed -nE 's/.*\| image_table [0-9]+: //p' "$1" | tr ',' '\n' | sed -nE 's/^ *([^ ]+) \(owner\):.*/\1/p' | sort -u; }
+# kit 14.4 boot (row d, vita/notes/kit14-4-boot.md): the GUIDs (Mono's image GUID, vita/tools/k144_guids.py) of the card DLLs this eboot's AOT images
+# were compiled against -- the owner-local Shepherd.Engine.Derived (its own module) and every "(owner)" name an engine image binds; the game-AOT
+# apps' owner modules + their binds in a table of their own (used only while those modules are registered). The host compares the card's files
+# with them before Mono loads one (k144_boot.inc.c): a plain message ("install this kit's apps") instead of aot-only mode's fatal "doesn't match
+# assembly" (devicelogs 20261114-k143-crash1: a 14.2 app with 14.3's Derived DLL)
+K144_CARD=(); K144_OWNER=()
+[ "$DERIVED_AOT" = 1 ] && K144_CARD+=("Shepherd.Engine.Derived=$W/derived/Shepherd.Engine.Derived.dll")
+for b in $(k9_bound "$OUT/aot-guids.txt"); do [ "$b" != Shepherd.Engine.Derived ] && [ -f "$OWNER_MANAGED/$b.dll" ] && K144_CARD+=("$b=$OWNER_MANAGED/$b.dll"); done
+if [ "$OWNER_AOT" = 1 ]; then
+  for b in $( { printf '%s\n' $OWNER_FULL $OWNER_PART; k9_bound "$OUT/aot-guids-owner.txt"; } | sort -u); do [ -f "$OWNER_MANAGED/$b.dll" ] && K144_OWNER+=("$b=$OWNER_MANAGED/$b.dll"); done
+fi
+python3 -I "$V/tools/k144_guids.py" --c $K144_CARD > "$W/obj/k144-card-guids.inc" 2> "$W/obj/k144-guids.err" || { cat "$W/obj/k144-guids.err"; echo "kit 14.4 boot: k144_guids.py failed"; exit 1; }
+: > "$W/obj/k144-owner-guids.inc"
+[ ${#K144_OWNER} -gt 0 ] && { python3 -I "$V/tools/k144_guids.py" --c $K144_OWNER > "$W/obj/k144-owner-guids.inc" 2>> "$W/obj/k144-guids.err" || { cat "$W/obj/k144-guids.err"; echo "kit 14.4 boot: k144_guids.py failed (owner)"; exit 1; }; }
+echo "   kit 14.4 boot (d): $(wc -l < "$W/obj/k144-card-guids.inc" | tr -d ' ') card DLL GUID(s) for the host's match check$([ ${#K144_OWNER} -gt 0 ] && echo " + $(wc -l < "$W/obj/k144-owner-guids.inc" | tr -d ' ') for the owner modules")"
 {
   echo "/* GENERATED by vita/shepherd/build.sh */"
   echo "#include <stddef.h>"
@@ -1045,6 +1199,9 @@ k9_bound() { [ -f "$1" ] && sed -nE 's/.*\| image_table [0-9]+: //p' "$1" | tr '
   echo "}"
   echo "const char *const shepherd_aot_module_names [] = {"; for a in $AOT; do is_owner $a || echo "\t\"$a\","; done; echo "\tNULL };"
   echo "const char *const shepherd_aot_bound_names [] = {"; k9_bound "$OUT/aot-guids.txt" | while read -r b; do echo "\t\"$b\","; done; echo "\tNULL };"
+  echo "const char *const shepherd_k144_card_guids [] = {"; cat "$W/obj/k144-card-guids.inc"; echo "\tNULL, NULL };"   # kit 14.4 boot (d): name, GUID pairs
+  echo "const char *const shepherd_k144_owner_guids [] = {"; cat "$W/obj/k144-owner-guids.inc"; echo "\tNULL, NULL };"
+  echo "const char shepherd_k144_title [] = \"$TITLE_ID\";"   # kit 14.4 boot (c): this app's own stamp names
   if [ "$OWNER_AOT" = 1 ]; then
     # the owner-local game modules: their own table, registered by host.c (SHP_GAME_AOT) unless SHEPHERD_GAME_AOT=0
     echo "void shepherd_register_owner_aot_modules (void) {"
@@ -1079,7 +1236,9 @@ fi
 [ "$PHYS_LINK" = 1 ] && GL_DEFS+=(-DSHP_PHYS_LINK -DSHP_PHYS_DEFAULT="\"$PHYS_DEFAULT\"" -DSHP_PHYS_WORKERS="\"$PHYS_WORKERS_DEFAULT\"")   # kit #8: libshepphys's table in shepphys_proc (phys_host.inc.c)
 [ "$MT" = 1 ] && GL_DEFS+=(-DSHP_MT_DEFAULT)   # the MT variant: SHEPHERD_MT_RENDER=1 by default (engine_env)
 [ "$TEST_CLOCK" = 1 ] && GL_DEFS+=(-DSHP_TEST_CLOCK)   # the measurement variant: the frame clock + pad.txt, "boot 1460 0" by default
-[ "$GL" = 1 ] && [ "$K8_ENGINE" = 1 ] && GL_DEFS+=(-DSHP_K8_ENGINE)   # kit #9 review (device track): the engine has the real-video code -- the host's decoder reserve is taken only then (k8_boot.inc.c)
+[ "$GL" = 1 ] && [ "$K8_VIDEO_CODE" = 1 ] && GL_DEFS+=(-DSHP_K8_ENGINE)   # kit #9 review (device track): the engine has the real-video code -- the host's decoder reserve is taken only then (k8_boot.inc.c) (kit 14.2: also the real video alone)
+[ "$GL" = 1 ] && [ "$K8_ENGINE" = 1 ] && GL_DEFS+=(-DSHP_K8_PRELOAD)   # kit 14.2 apps: the whole kit #8 engine side (the preload with it): the reserve's preload-budget line applies only then
+[ "$GL" = 1 ] && [ "$K8_VIDEO_CODE" = 1 ] && [ -n "$K142_SCENE" ] && GL_DEFS+=(-DSHP_K142_SCENE_CLIP="\"$K142_SCENE\"")   # kit 14.2 apps (review fix): the recipe's scene clip (SHEPHERD_K142_SCENE_CLIP, above)
 # kit #7 spine track: Spine clipping's native port (owner-local engine/Derived/native/spine_clip_impl.h) only in the owner-only derived-AOT apps
 # (their eboots already hold derived code); every other build compiles host.c's stub (the engine then runs the game's managed clipping).
 # SHEPHERD_SPINE_CLIP_PORT=0 builds the stub everywhere.
@@ -1125,6 +1284,11 @@ SPLASH_LD=(); [ "$GL" = 1 ] && SPLASH_LD=(-Wl,--wrap=invoke_splashscreen -Wl,--w
 # kit #10 memory review fix R1: vitaGL's address-classified frees go through k10_vglmem.c (every GL eboot / engine module; pass-through outside
 # the shared pool). The link fails without these flags (k10_vglmem.o references __real_vgl_*)
 [ "$GL" = 1 ] && SPLASH_LD+=(-Wl,--wrap=vgl_free -Wl,--wrap=vgl_realloc -Wl,--wrap=vgl_malloc_usable_size)
+# kit 14.1 texmem: vitaGL's GPU allocations that fall back to newlib (the spill) are counted for the checkpoints' "vgl spill" line (k10_vglmem.c;
+# the link fails without the flag: __real_vgl_memalign)
+[ "$GL" = 1 ] && SPLASH_LD+=(-Wl,--wrap=vgl_memalign)
+# kit 14.2 pics: vitaGL's GPU transfers and swaps go through k142_pics.c (the fence, the wait for vitaGL's collector, the counters)
+[ "$GL" = 1 ] && SPLASH_LD+=(-Wl,--wrap=sceGxmTransferCopy -Wl,--wrap=vglSwapBuffers)
 # kit #8 boot track: a launcher build links the same objects as the ENGINE MODULE -- no crt0 (k8_module.c's module_start is the entry and
 # k8_entry starts newlib), the toolchain's crti / crtbegin / crtend / crtn kept (newlib's __libc_init_array calls _init); the process
 # parameters (sceUserMainThreadStackSize) live in the launcher eboot
@@ -1230,6 +1394,9 @@ rm -rf "$W/bcl-ilz"   # (review fix: every run, as work/bcl -- a build without S
 if [ "${SHEPHERD_K12_VPKILZ:-0}" = 1 ]; then
   python3 -I "$V/tools/k10_ilz.py" stagevpk "$W/bcl" "$W/bcl-ilz" > "$W/obj/vpk-ilz.log" 2>&1 || { cat "$W/obj/vpk-ilz.log"; echo "kit #12 vpkilz: k10_ilz.py stagevpk failed"; exit 1; }
   for f in "$W"/bcl-ilz/*.dll; do PACKED+=(-a "$f=managed-ilz/${f:t}"); done
+  # kit 14.4 boot (row c, vita/notes/kit14-4-boot.md): the build's record of the pairs it verified (k10_ilz.py stagevpk), checked again against the
+  # VPK's own bytes by check_vpk.py -- the host takes it instead of reading every byte of each pair at the first start (SHEPHERD_K144_VPKSTAMP=0: not read)
+  [ -f "$W/bcl-ilz/VERIFIED.tsv" ] && PACKED+=(-a "$W/bcl-ilz/VERIFIED.tsv=managed-ilz/VERIFIED.tsv")
   VPKILZ=(--vpk-ilz)
   echo "   kit #12 vpkilz: $(ls "$W"/bcl-ilz/*.dll | wc -l | tr -d ' ') DLLs in managed-ilz/ ($(tail -1 "$W/bcl-ilz/ILZ-MANIFEST.txt" | cut -c1-120))"
 fi
@@ -1259,6 +1426,7 @@ GL_CHECK=()
 [ "$DERIVED_AOT" = 1 ] && GL_CHECK+=(--owner-derived --require-derived)   # the eboot links the derived module: an owner-local VPK (3b may not be vacuous)
 [ "$OWNER_AOT" = 1 ] && GL_CHECK+=(--owner-game-aot "$W/obj/aot-owner-modules.txt")   # ... and the owner's game modules: their images in the eboot, their DLLs not in the VPK
 [ "$GL" = 1 ] && { ALLOW=$ALLOW,SceGxm,SceGxmInternalForVsh,SceSharedFb,SceDisplay,SceShaccCg,SceDmacmgr,SceAppMgrUser,SceCommonDialog,SceModulemgr,taihen,SceTouch,SceVshBridge,SceVideodecUser,SceSysmodule; GL_CHECK+=(--allow-shacccg-ext); }   # SceTouch: kit #5 (the front panel)
+[ "$GL" = 1 ] && [ "$TEST_CLOCK" != 1 ] && [ "$LAUNCHER" != 1 ] && ALLOW=$ALLOW,SceAppMgr   # kit 15 fixes: the play eboots' DMR grow (k15_fixes.inc.c: sceAppMgrGrowMemory, a system call of the kernel module SceAppMgr -- SceSharedFb's module; called only with SHEPHERD_K15_DMR=1 and DMR running; not in the launchers' engine module)
 [ "$AUDIO" = 1 ] && ALLOW=$ALLOW,SceAudio,SceAudiodecUser   # sceAudioOut (the output thread) + sceAudiodec (AAC streams)
 [ "$TEST_CLOCK" = 1 ] && ALLOW=$ALLOW,SceSysmodule,SceNgs,ScePerf   # kit #7: the measurement app's NGS check + PMU counters (loaded at run time)
 [ "$JIT_APP" = 1 ] && GL_CHECK+=(--allow-forvm)   # kit #8: the JIT app's ForVM code memory (only the five functions, only wanted by the tier)
@@ -1291,8 +1459,10 @@ IL=0; for f in "$W"/bcl/*.dll; do IL=$((IL + $(stat -f %z "$f"))); done
   echo "AOT text total: $(awk '{s+=$3} END {printf "%d bytes (%.2f MiB)", s, s/1048576}' "$OUT/aot-sizes.txt")"
   echo "static P/Invoke table: $(wc -l < "$W/obj/static-symbols.txt" | tr -d ' ') symbols; packaged BCL declares $(wc -l < "$W/obj/declared.txt" | tr -d ' ') entry points, all answered"
   echo "newlib heap: $NEWLIB_MB MiB"
-  echo "kit #8 engine code (real video, preload): $([ "$K8_ENGINE" = 1 ] && echo "compiled in (SHEPHERD_K8_ENGINE=1)" || echo "left out (SHEPHERD_K8_ENGINE=0: kit #7's engine code)")"
+  echo "kit #8 engine code (real video, preload): $([ "$K8_ENGINE" = 1 ] && echo "compiled in (SHEPHERD_K8_ENGINE=1)" || echo "left out (SHEPHERD_K8_ENGINE=0: kit #7's engine code)")$([ "$K142_VIDEO" = 1 ] && echo "; kit 14.2: the real video alone compiled in (SHEPHERD_K142_VIDEO_CODE=1: the host plays the scene clip, SHEPHERD_K142_INTRO=0 in $ENV_NAME = off; SHEPHERD_K142_VIDEO_CODE=0 = kit 14.1's engine image)")$([ "$K8_VIDEO_CODE" = 1 ] && echo "; the recipe's scene clip (SHEPHERD_K142_SCENE_CLIP): ${K142_SCENE:-none}")"
   [ -n "${K12_COLD_REMAP_NOTE:-}" ] && echo "$K12_COLD_REMAP_NOTE"
+  [ -n "${K15_REKEY_NOTE:-}" ] && echo "kit 15 aot: the learned lists' named records at this build's tokens${K15_REKEY_NOTE}"
+  [ "${SHEPHERD_K15_INLINE_UNITY:-0}" = 1 ] && echo "kit 15 aot: SHEPHERD_K15_INLINE_UNITY=1 -- the engine and the derived module may inline UnityEngine.CoreModule (unset = the engine / BCL rule)"
   [ -n "${K13_HOT_NOTE:-}" ] && echo "$K13_HOT_NOTE"
   echo "spine clipping (kit #7): $SPCLIP_STATE"
   echo "$BCL_TRIM_NOTE"

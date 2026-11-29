@@ -171,6 +171,8 @@ static void k8_jit_setup (void)
 	g_jit_mb = mb;
 	mono_shepjit_set_block (b, base, mb * MiB);
 	mono_shepjit_set_pin (k8_jit_pin);
+	k15_evict_config ();   /* kit 15 evict (k15_evict.inc.c): JIT eviction's switches, before the runtime starts */
+	k15_card_config ();    /* kit 15 cardstore (k15_card.inc.c): the card code store's switches (OFF in kit 15: the Mac proof only) */
 	LOG ("J1 baseline JIT %s (SHEPHERD_JIT=%s): code block %u MiB of ForVM at %p (SceUID 0x%x; free user memory %u -> %u KiB), taken from user memory BEFORE the partition (the arena below is %u MiB smaller); "
 	     "the compiler thread (a latency-tolerant worker) owns Open / write / Sync / Close and publishes in batches",
 	     !strcmp (j, "lockstep") ? "ON, LOCKSTEP (every trace run checked against the interpreter; the interpreter's result is kept)" : "ON", j, mb, base, (unsigned) b, free0, free1, mb);
@@ -200,21 +202,60 @@ static void k8_jit_setup (void)
 	}
 }
 
+/* The JIT's report on J2 lines. (kit #9 review fix, vita/notes/kit9-jit.md "Review fixes") kit #9's runtime appends its fields to the report
+ * ("; kit #9..."): the whole report no longer fits one log line (LOG's buffer is 1024 bytes: the lockstep start's line was cut inside the
+ * transform counters), so kit #9's part goes on a J2 line of its own. Kit #8's runtime prints no "; kit #9" part: one line, as kit #8 did.
+ * (kit 15 evict) The runtime's two eviction parts ("; kit 15 evict ...", "; kit 15 block ...") each get a line too. No lock, no allocation in
+ * the runtime's report and none here: it is printed at the END, at every checkpoint (head "<tag> j2": a run whose END is lost still has the
+ * report as of its last checkpoint) and at a FAIL END (head "J2 (FAIL END)": kit 14.4 STEP 1 ended on an OutOfMemoryException at the GC
+ * heap's cap, through the host's own end, and its J2 report was never printed). */
+static void k8_jit_report_lines (const char *first, const char *rest)
+{
+	if (!&mono_shepjit_report)
+		return;
+	static char b [4096];   /* (the Mono main thread or the host's end: one at a time) */
+	mono_shepjit_report (b, sizeof b);
+	char *k9 = strstr (b, "; kit #9"), *e1 = strstr (b, "; kit 15 evict"), *e2 = strstr (b, "; kit 15 block");
+	if (k9) *k9 = 0;
+	if (e1) *e1 = 0;
+	if (e2) *e2 = 0;
+	LOG ("%s: %s", first, b);
+	if (k9)
+		LOG ("%s %s", rest, k9 + 2);
+	if (e1)
+		LOG ("%s %s", rest, e1 + 2);
+	if (e2)
+		LOG ("%s %s", rest, e2 + 2);
+	k15_card_line (rest);   /* kit 15 cardstore: its line, only when the store or the bake is on */
+	k151_oneway_end (rest);   /* kit 15.1 oneway: the exit notes taken (one line) */
+}
+
+/* kit 15 evict: every checkpoint carries the JIT's report (the engine's CP lines; CPend is the last one before the END) */
+static void k15_jit_cp_lines (const char *tag)
+{
+	if (g_jit_block < 0)
+		return;
+	char first [48], rest [48];
+	snprintf (first, sizeof first, "%s j2", tag);
+	snprintf (rest, sizeof rest, "%s j2", tag);
+	k8_jit_report_lines (first, rest);
+}
+
+/* kit 15 evict: the host's own end of a run the runtime cannot finish (end_run_now) -- the report, not the trace tables (those ask newlib
+ * for memory and take the tier's lock: not at an end that may come from anywhere) */
+static void k8_jit_fail_end (void)
+{
+	if (g_jit_block < 0)
+		return;
+	k8_jit_report_lines ("J2 baseline JIT at the FAIL END", "J2 (FAIL END)");
+}
+
 static void k8_jit_end (void)
 {
 	if (!&mono_shepjit_report)
 		return;
-	/* (kit #9 review fix, vita/notes/kit9-jit.md "Review fixes") kit #9's runtime appends its fields to the report ("; kit #9..."): the
-	 * whole report no longer fits one log line (LOG's buffer is 1024 bytes too: the lockstep start's line was cut inside the transform
-	 * counters), so kit #9's part goes on a J2 line of its own. Kit #8's runtime prints no "; kit #9" part: one line, as kit #8 did. */
-	char b [2048];
-	mono_shepjit_report (b, sizeof b);
-	char *k9 = strstr (b, "; kit #9");
-	if (k9)
-		*k9 = 0;
-	LOG ("J2 baseline JIT at the end: %s", b);
-	if (k9)
-		LOG ("J2 %s", k9 + 2);
+	k15_card_end ();   /* kit 15 cardstore: the bake file closed (its counts are on the line below) */
+	k8_jit_report_lines ("J2 baseline JIT at the end", "J2");
 	if (&mono_shepjit_dump)
 		mono_shepjit_dump ();   /* runtime/logs/<app>/shepjit-traces.tsv + shepjit-aborts.tsv */
 }

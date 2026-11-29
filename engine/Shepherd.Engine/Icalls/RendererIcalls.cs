@@ -97,9 +97,13 @@ public static class RendererIcalls
     public static readonly System.Collections.Concurrent.ConcurrentDictionary<IntPtr, Dictionary<int, object>> Blocks = new(); static long _next = 0x9000000;   // finalizer thread destroys
     static Dictionary<int, object> B(object mpb)
     {
-        var p = (IntPtr)typeof(MaterialPropertyBlock).GetField("m_Ptr", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(mpb);
+        // kit 15 engine (churn): the handle read without a box (K15Engine.HandleField) -- FieldInfo.GetValue boxed it (and looked the field up) on every block call
+        IntPtr p;
+        if (!K15Engine.Churn) p = (IntPtr)typeof(MaterialPropertyBlock).GetField("m_Ptr", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(mpb);
+        else if (!K15Engine.MpbHandle.TryRead(mpb, out p)) p = MpbPtr((MaterialPropertyBlock)mpb);   // (the accessor: CoreCLR only)
         return Blocks.GetOrAdd(p, _ => new());
     }
+    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "m_Ptr")] static extern ref IntPtr MpbPtr(MaterialPropertyBlock b);   // (CoreCLR only: on Mono K15Engine.MpbHandle reads the field at its offset)
     [Icall("UnityEngine.MaterialPropertyBlock::CreateImpl")] static object Create(object[] a) { var p = new IntPtr(Interlocked.Increment(ref _next)); Blocks[p] = new(); return p; }
     [Icall("UnityEngine.MaterialPropertyBlock::DestroyImpl")] static object Destroy(object[] a) { Blocks.TryRemove((IntPtr)a[0], out _); return null; }
     [Icall("UnityEngine.MaterialPropertyBlock::Clear")] static object Clear(object[] a) { B(a[0]).Clear(); return null; }
@@ -123,7 +127,19 @@ public static class RendererIcalls
     [Icall("UnityEngine.MaterialPropertyBlock::HasFloatImpl")] static object HasF(object[] a) => K9Fidelity.FixPropBlock && B(a[0]).TryGetValue((int)a[1], out var v) && v is float or int;
     [Icall("UnityEngine.MaterialPropertyBlock::GetTextureImpl")] static object GetT(object[] a) => B(a[0]).TryGetValue((int)a[1], out var v) ? v as Texture : null;
     [Icall("UnityEngine.MaterialPropertyBlock::HasPropertyImpl")] static object Has(object[] a) => B(a[0]).ContainsKey((int)a[1]);
-    [Icall("UnityEngine.Renderer::Internal_SetPropertyBlock")] static object SetBlock(object[] a) { var r = R(a[0]); if (r != null) r.Set("__mpb", a[1] == null ? null : new Dictionary<int, object>(B(a[1]))); return null; }
+    [Icall("UnityEngine.Renderer::Internal_SetPropertyBlock")] static object SetBlock(object[] a)
+    {
+        var r = R(a[0]);
+        if (r == null) return null;
+        if (a[1] == null) { r.Set("__mpb", null); return null; }
+        var src = B(a[1]);
+        // kit 15 engine (churn): the renderer's copy is private (readers take it as it is; GetPropertyBlock copies out of it), so a block set again
+        // with exactly the same entries keeps the copy it has -- the same contents a new copy would hold (K15Engine.SameBlock)
+        if (K15Engine.Churn && r.Get("__mpb") is Dictionary<int, object> cur && K15Engine.SameBlock(cur, src)) { Interlocked.Increment(ref K15Engine.MpbKept); return null; }
+        if (K15Engine.Churn) Interlocked.Increment(ref K15Engine.MpbCopied);
+        r.Set("__mpb", new Dictionary<int, object>(src));
+        return null;
+    }
     [Icall("UnityEngine.Renderer::Internal_SetPropertyBlockMaterialIndex")] static object SetBlockIdx(object[] a) => SetBlock(a);
     [Icall("UnityEngine.Renderer::Internal_GetPropertyBlock")] static object GetBlock(object[] a) { var r = R(a[0]); var d = B(a[1]); d.Clear(); if (r?.Get("__mpb") is Dictionary<int, object> s) foreach (var kv in s) d[kv.Key] = kv.Value; return null; }
     [Icall("UnityEngine.Renderer::Internal_GetPropertyBlockMaterialIndex")] static object GetBlockIdx(object[] a) => GetBlock(a);

@@ -78,7 +78,7 @@ public interface IAlphaUploadPtr
     IntPtr CreateSdfAlpha8Texture(int w, int h, IntPtr a8, bool linear);
 }
 
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
 /// <summary>Kit #8 boot track (Runtime/K8Video.cs, the real video): a texture whose pixels the hardware video decoder writes straight into its
 /// memory -- GL on the Vita host: a vitaGL RGBA texture made with no data and its own memory pointer (vglGetTexDataPointer, shepgl_tex_data).
 /// <paramref name="data"/> = IntPtr.Zero when the backend has none (the caller then draws nothing: kit #7's black picture).</summary>

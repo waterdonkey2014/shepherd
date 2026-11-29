@@ -68,6 +68,16 @@ struct K8Launch {
 	unsigned long long k12_t_clip2_first, k12_t_clip2_end;
 	char k12_clip2 [64];                    /* the second clip's name (its .shv header's) */
 	char k12_clip2_why [128];
+	/* device kit 14.1, track boot (appended; vita/notes/kit14-1-boot.md): the game's order -- 1 = the first clip was the Massive Monster clip and the second
+	 * the Devolver splash (SHEPHERD_K141_MMFIRST=0: 0, kit 14's order: the Devolver splash first). The kit #12 fields keep their places: clip 1's counters
+	 * in the first-clip fields, clip 2's in k12_clip2_* (k12_skip1 = Cross skipped the FIRST clip, whichever it was) */
+	int k141_mm_first;
+	/* device kit 15, track boot (appended; vita/notes/kit15-boot.md, the review's finding 3): the logos' pacing as the host's "K15 logos" line prints it in
+	 * both arms of the logos row -- the second clip's slowest decode (the first clip's stays in decode_us_max; clip 2's other counters are the k12 fields)
+	 * and each clip's sound, [0] the first clip, [1] the second: grains given to the port / grains in the clip, gaps (an output returned over half a grain
+	 * later than the sound's own clock said: the port ran dry) and how far the sound fell behind its own clock in all (us). Measurement only. */
+	unsigned k15_clip2_dmax;
+	unsigned k15_audio_out [2], k15_audio_grains [2], k15_audio_late [2], k15_audio_behind_us [2];
 };
 
 #endif

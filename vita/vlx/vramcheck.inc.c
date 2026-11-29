@@ -35,8 +35,26 @@
  * does not fit, as vitaGL's GPU allocator does (DISASSEMBLY, k10_vglmem.c's note): the next <KiB> go to its other pools (the RAM and PHYCONT free space of the device's lines), the rest to newlib: a real
  * malloc here, so the walk feels it where the device's GC would, and "VRAMCHECK SPILL" says how much at each summary. Without VLX_VRAMCHECK_SPILL a full pool stays a console line.
  *
- * Off (the default) nothing here runs and no GL record changes. On, no GL record changes either: nothing here is hashed, and the app's own memory
- * budgets are untouched (the two pool views are anonymous mappings outside vlx's budgets, by vlx_host_map). */
+ * Kit 14.3 vram (vita/notes/kit14-3-vram.md): THE HOST'S BLOCKS DRAW FROM THE POOL. Kit 14.2's device run drew the scene clip black: vitaGL's VRAM mspace refused the decoder's work area
+ * (8,192 KiB: 7,168 + the 1 MiB of alignment slack it was asked with) with ~32 MiB counted free -- no hole was large enough -- while vlx handed the block out of the kernel's CDRAM. With the model on:
+ *  - shepgl_vram_alloc is refused (NULL, as vglAlloc / vgl_memalign answer on the device: no other pool is tried) when the model's mspace has no block for it; "VRAMCHECK HOST REFUSED" names the request,
+ *    the free bytes, the largest hole and the ten largest holes. VLX_VRAMCHECK_HOSTFAIL=0 = kit 14.2's stand-in (a console line, the block handed out all the same).
+ *  - how the host asks is the device code's (vita/gltest/shepgl/shepgl_vita.c): kit 14.3 = sceClibMspaceMemalign (align, bytes) (vgl_memalign: the alignment's leading / trailing rest goes back to the
+ *    pool); SHEPHERD_K143_VRAM_ALIGN=0 or SHEPHERD_K143_CLIPMEM=0 in the app's env file = kit 14.2 = sceClibMspaceMalloc (bytes + align), the pointer rounded up.
+ *  - a video texture whose block did not fit the pool and went to newlib (VLX_VRAMCHECK_SPILL) is refused by shepgl_tex_data, as the device's contiguity check refuses main memory.
+ *  - every summary line says the pool's free bytes, its largest hole and the top; VLX_VRAMCHECK_MAP=<frame>[,<frame>...] prints the whole chunk map at those frames (and at every refusal).
+ * LIMITS (plainly): the model holds the textures, buffers, render targets and host blocks the stand-in sees, vitaGL's init blocks, and ONE block of VLX_VRAMCHECK_HIDDEN_KIB at init for everything it
+ * does not see (vitaGL's shader / uniform / program blocks, the circular pool that went to VRAM). On the device those hidden blocks are many, long-lived and taken over the run, among the textures;
+ * here they are one block at the pool's low end, taken at init. The two layouts are DIFFERENT, not one inside the other: the device's holes can be smaller or larger than the model's, and the model's
+ * own layout at a given frame changes from run to run (the MT pipeline's upload order). So a refusal here is an ESTIMATE of the device's, not a bound (review fix: the first 14.3 text called the
+ * model's largest hole an upper bound of the device's; nothing checked it) -- a verdict needs a clear margin over the run-to-run spread, and the device's own lines decide.
+ * VLX_VRAMCHECK_SCATTER=<n>:<KiB> (ESTIMATE, a stress arm) takes n blocks of that size from the hidden share one at each of the first n texture uploads after frame 0
+ * instead of at init, to see how much scattered hidden memory a result survives. Frames are VLX's (the frame clock): the device's textures live longer per frame of game time; SHEPHERD_K141_TEXIDLE=2400
+ * is the integration's device-pace input for that.
+ *
+ * Off (the default) nothing here runs and no GL record changes. On, the model itself makes no recorded call (nothing here is hashed), and the app's own memory
+ * budgets are untouched (the two pool views are anonymous mappings outside vlx's budgets, by vlx_host_map) -- but since kit 14.3 a host block the model refuses
+ * changes what the host does (a clip drawn black, its pictures in pieces), so a run with the model can differ from one without it, as the device would. */
 
 extern void *vlx_host_map (unsigned size);
 extern int sceKernelExitProcess (int res);
@@ -309,6 +327,7 @@ static void vc_print_where (const char *what, const vc_where *w)
 	for (int i = 0; i < w->n && n < (int) sizeof l - 12; i++) n += snprintf (l + n, sizeof l - n, " %x", w->sp [i]);
 	sceClibPrintf ("%s\n", l);
 }
+static void vc_holes_line (const char *when);
 static unsigned g_spill_on, g_spill_budget, g_spill_other, g_spill_other_peak, g_spill_nl, g_spill_nl_peak, g_spill_n;   /* kit #14 integration: VLX_VRAMCHECK_SPILL */
 static void vc_summary (const char *when)
 {
@@ -317,6 +336,7 @@ static void vc_summary (const char *when)
 	                               g_spill_other >> 10, g_spill_other_peak >> 10, g_spill_budget >> 10, g_spill_nl >> 10, g_spill_nl_peak >> 10);
 	sceClibPrintf ("VRAMCHECK END (%s, f%u): %llu allocations + %llu frees checked, %llu host blocks, %llu late GPU write(s), %llu FAIL(s); pool top +0x%x, %u bytes; in use %u KiB, peak %u KiB\n", when, g_swaps,
 	               g_stat_alloc, g_stat_free, g_stat_ext, g_stat_late, g_stat_fail, (unsigned) ((char *) M.top - (char *) VC_M), (unsigned) M.topsize, g_vc_inuse >> 10, g_vc_peak >> 10);
+	vc_holes_line (when);
 }
 static int vc_on (void);
 static void vc_lock (void) { sceKernelLockLwMutex (&g_vc_lw, 1, NULL); }
@@ -325,6 +345,7 @@ static void vc_unlock (void) { sceKernelUnlockLwMutex (&g_vc_lw, 1); }
 /* ---------------- the pool as vitaGL uses it ---------------- */
 static const vc_late *vc_late_of (unsigned off) { for (unsigned i = g_nlate; i-- > 0; ) if (off >= g_late [i].off && off < g_late [i].off + g_late [i].bytes) return &g_late [i]; return NULL; }
 static const char *g_ctx_who; static unsigned g_ctx_name, g_ctx_bytes;
+static int g_vc_quiet;
 static void vc_fail (unsigned off, unsigned chunk, unsigned bad, const char *when)
 {
 	const unsigned char *d = VC_D + off;
@@ -360,7 +381,7 @@ static unsigned vc_alloc (size_t align, size_t bytes, const char *who, unsigned 
 {
 	g_ctx_who = who; g_ctx_name = name; g_ctx_bytes = (unsigned) bytes;
 	char *mem = vc_imemalign (align, bytes);
-	if (!mem) { if (!g_spill_on) sceClibPrintf ("VRAMCHECK pool full: %u bytes (%s) at f%u\n", (unsigned) bytes, who, g_swaps); return 0; }
+	if (!mem) { if (!g_spill_on && !g_vc_quiet) sceClibPrintf ("VRAMCHECK pool full: %u bytes (%s) at f%u\n", (unsigned) bytes, who, g_swaps); return 0; }
 	unsigned off = (unsigned) (mem - (char *) VC_M); size_t usable = c_size (c_of (mem)) - VC_OVER;
 	g_stat_alloc++;
 	g_vc_inuse += c_size (c_of (mem)); if (g_vc_inuse > g_vc_peak) g_vc_peak = g_vc_inuse;
@@ -436,7 +457,38 @@ static void vc_scene_touch (unsigned fb)
 	g_scene_drawn = 1;
 }
 
+
+/* kit 14.3 vram: the pool's holes, read off the chunks themselves (the first chunk after the mstate's, to top) */
+static void *g_vc_first;             /* the first chunk after sceClibMspaceCreate's own */
+typedef struct { unsigned free, largest, n, n1m, top; unsigned big [10], bigoff [10]; } vc_holes_t;
+static void vc_holes (vc_holes_t *h, int map)
+{
+	memset (h, 0, sizeof *h);
+	h->top = (unsigned) M.topsize;
+	for (vc_chunk *p = g_vc_first; p && p != M.top; p = c_at (p, c_size (p))) {
+		unsigned sz = (unsigned) c_size (p);
+		if (!sz) break;
+		if (map) sceClibPrintf ("VRAMCHECK MAP   +0x%07x %9u %s\n", (unsigned) ((char *) p - (char *) VC_M), sz, c_cinuse (p) ? "used" : "FREE");
+		if (c_cinuse (p)) continue;
+		h->free += sz; h->n++; if (sz >= (1u << 20)) h->n1m++;
+		if (sz > h->largest) h->largest = sz;
+		for (int i = 0; i < 10; i++) if (sz > h->big [i]) { for (int j = 9; j > i; j--) { h->big [j] = h->big [j - 1]; h->bigoff [j] = h->bigoff [j - 1]; } h->big [i] = sz; h->bigoff [i] = (unsigned) ((char *) p - (char *) VC_M); break; }
+	}
+	if (map) sceClibPrintf ("VRAMCHECK MAP   +0x%07x %9u top\n", (unsigned) ((char *) M.top - (char *) VC_M), h->top);
+}
+static void vc_holes_line (const char *when)
+{
+	vc_holes_t h; vc_holes (&h, 0);
+	char l [400]; int n = snprintf (l, sizeof l, "VRAMCHECK HOLES (%s, f%u): free %u KiB = top %u KiB + %u holes %u KiB (%u of 1 MiB or more); the largest block an allocation can get %u KiB; the largest holes, KiB:",
+	                                when, g_swaps, (h.free + h.top) >> 10, h.top >> 10, h.n, h.free >> 10, h.n1m, (h.largest > h.top ? h.largest : h.top) >> 10);
+	for (int i = 0; i < 10 && h.big [i] && n < (int) sizeof l - 24; i++) n += snprintf (l + n, sizeof l - n, " %u@+0x%x", h.big [i] >> 10, h.bigoff [i]);
+	sceClibPrintf ("%s\n", l);
+}
+static unsigned g_vc_map_at [16], g_vc_nmap_at;
+static void vc_map (const char *when) { vc_holes_t h; sceClibPrintf ("VRAMCHECK MAP (%s, f%u): offset, chunk bytes, state\n", when, g_swaps); vc_holes (&h, 1); }
+
 /* ---------------- start ---------------- */
+static int g_vc_hostfail = 1, g_vc_host_exact = 1; static unsigned g_vc_scatter_n, g_vc_scatter_bytes, g_vc_scattered, g_stat_hostfail;   /* kit 14.3 vram */
 static int g_vc_ready;               /* shepgl_init ran: the env file is in, and vitaGL's init is what the pool starts from */
 static int vc_on (void)
 {
@@ -457,6 +509,15 @@ static int vc_on (void)
 	const char *ps = getenv ("VLX_VRAMCHECK_POOL_KIB"), *hs = getenv ("VLX_VRAMCHECK_HIDDEN_KIB"), *ss = getenv ("VLX_VRAMCHECK_SPILL");
 	unsigned pool = ps && *ps ? (unsigned) strtoul (ps, NULL, 10) << 10 : VC_POOL; if (pool > VC_POOL || pool < (32u << 20)) pool = VC_POOL;
 	M.top = p; M.topsize = pool - 0x248 - 0x40; p->head = M.topsize | PINUSE;
+	g_vc_first = p;
+	{	/* kit 14.3 vram */
+		const char *hf = getenv ("VLX_VRAMCHECK_HOSTFAIL"), *mp = getenv ("VLX_VRAMCHECK_MAP"), *sc = getenv ("VLX_VRAMCHECK_SCATTER");
+		const char *a1 = getenv ("SHEPHERD_K143_VRAM_ALIGN"), *a2 = getenv ("SHEPHERD_K143_CLIPMEM");
+		g_vc_hostfail = !(hf && *hf == '0');
+		g_vc_host_exact = !((a1 && !strcmp (a1, "0")) || (a2 && !strcmp (a2, "0")));
+		for (; mp && *mp && g_vc_nmap_at < 16; ) { g_vc_map_at [g_vc_nmap_at++] = (unsigned) strtoul (mp, (char **) &mp, 10); while (*mp == ',' || *mp == ' ') mp++; }
+		if (sc && *sc) { g_vc_scatter_n = (unsigned) strtoul (sc, (char **) &sc, 10); if (*sc == ':') g_vc_scatter_bytes = (unsigned) strtoul (sc + 1, NULL, 10) << 10; if (!g_vc_scatter_bytes) g_vc_scatter_n = 0; }
+	}
 	if (ss && *ss) { g_spill_on = 1; g_spill_budget = (unsigned) strtoul (ss, NULL, 10) << 10; }
 	/* vitaGL's init, its order (gxm.o, vgl.o): the VDM, vertex and fragment rings, 3 display buffers, depth + stencil */
 	static const struct { unsigned al, sz; } k_init [] = {
@@ -464,9 +525,16 @@ static int vc_on (void)
 		{ 4096, 0x200000 }, { 4096, 0x200000 }, { 4096, 0x200000 }, { 16, 960 * 544 * 4 }, { 16, 960 * 544 },
 	};
 	for (unsigned i = 0; i < sizeof k_init / sizeof k_init [0]; i++) vc_alloc (k_init [i].al, k_init [i].sz, "init", 0);
-	if (hs && *hs) { unsigned h = (unsigned) strtoul (hs, NULL, 10) << 10; if (h) vc_alloc (16, h, "what the model does not hold", 0); }
+	if (hs && *hs) {
+		unsigned h = (unsigned) strtoul (hs, NULL, 10) << 10, sc = g_vc_scatter_n * g_vc_scatter_bytes;
+		if (sc > h) { g_vc_scatter_n = h / g_vc_scatter_bytes; sc = g_vc_scatter_n * g_vc_scatter_bytes; }   /* (the scattered blocks come out of the hidden share: the total stays the calibrated one) */
+		if (h - sc) vc_alloc (16, h - sc, "what the model does not hold", 0);
+	} else g_vc_scatter_n = 0;
 	if (ps || hs || ss) sceClibPrintf ("VRAMCHECK pool %u KiB (what an IL block in video memory leaves), hidden %s KiB taken first (ESTIMATE: what the model does not hold), "
 	                                   "spill %s%s (ESTIMATE: KiB of vitaGL's other pools, RAM + PHYCONT free, before newlib)\n", pool >> 10, hs ? hs : "0", ss ? "budget " : "", ss ? ss : "off");
+	sceClibPrintf ("VRAMCHECK host blocks (kit 14.3 vram): %s; asked as %s%s\n", g_vc_hostfail ? "REFUSED when the pool has no block for them, as the device's vglAlloc (VLX_VRAMCHECK_HOSTFAIL=0 = handed out all the same)" : "handed out even when the pool has no block (VLX_VRAMCHECK_HOSTFAIL=0: kit 14.2's stand-in)",
+	               g_vc_host_exact ? "sceClibMspaceMemalign (align, bytes): kit 14.3's shepgl_vram_alloc" : "sceClibMspaceMalloc (bytes + align): kit 14.2's shepgl_vram_alloc (SHEPHERD_K143_VRAM_ALIGN=0 / SHEPHERD_K143_CLIPMEM=0 in the env file)",
+	               g_vc_scatter_n ? "; VLX_VRAMCHECK_SCATTER: part of the hidden share scattered over the first texture uploads (ESTIMATE, a stress arm)" : "");
 	sceClibPrintf ("VRAMCHECK ON (%s): the model of vitaGL's VRAM pool, 96 MiB; a free poisons, an allocation verifies; the GPU's late writes modelled (vita/vlx/vramcheck.inc.c)\n", g_vc == 1 ? "the first FAIL ends the run" : "goes on after a FAIL");
 	return 1;
 }
@@ -485,6 +553,20 @@ static void vc_unspill (vc_obj *o)
 {
 	if (o->spill_mem) { free (o->spill_mem); o->spill_mem = NULL; g_spill_nl -= o->bytes; }
 	if (o->spill_other) { g_spill_other -= o->spill_other; o->spill_other = 0; }
+}
+
+/* kit 14.1 texmem (vita/notes/kit14-1-texmem.md): host.c's checkpoint line "vgl spill" -- on the device k10_vglmem.c counts the blocks vitaGL's GPU allocators
+ * put into newlib; here the model's newlib share of an allocation the pool could not take (VLX_VRAMCHECK_SPILL), or no figure */
+int shepherd_k141_vgl_spill (char *out, unsigned n);
+int shepherd_k141_vgl_spill (char *out, unsigned n)
+{
+	if (!vc_on () || !g_spill_on) { snprintf (out, n, "VLX: no vitaGL here (VLX_VRAMCHECK=1 with VLX_VRAMCHECK_SPILL models one)"); return 0; }
+	vc_lock ();
+	unsigned nl = g_spill_nl, pk = g_spill_nl_peak, ot = g_spill_other, k = g_spill_n;
+	vc_unlock ();
+	snprintf (out, n, "VLX model on ESTIMATE inputs: vitaGL holds %u KiB of GPU memory in newlib now (peak %u KiB); %u KiB in its other pools; %u allocations did not fit the pool",
+	          nl >> 10, pk >> 10, ot >> 10, k);
+	return (int) (nl >> 10);
 }
 
 /* VLX_VRAM_FREE_KIB=model:<KiB> (glrec_vlx.c): the SANE reading, moving with the pool: 96 MiB less the model's bytes in use less <KiB>, what the model does not hold (vitaGL's shader,
@@ -507,6 +589,7 @@ static void vc_gl_tex_image (unsigned name, int w, int h, unsigned bpp, unsigned
 	unsigned bytes = bytes_override ? bytes_override : (((unsigned) w + 7) & ~7u) * h * bpp;
 	t->kind = 1; t->w = w; t->h = h; t->bytes = bytes; t->last_frame = ~0u; t->lastsrc = 0;
 	t->off = vc_alloc (16, bytes, "a texture", name);
+	if (g_vc_scattered < g_vc_scatter_n && g_swaps) { g_vc_scattered++; vc_alloc (16, g_vc_scatter_bytes, "a scattered part of what the model does not hold", 0); }
 	if (!t->off) vc_spill (t, bytes);
 	vc_unlock ();
 }
@@ -607,24 +690,53 @@ static void vc_swap (void)
 	vc_jobs_due (0);
 	vc_gc ();
 	if (g_swaps % 300 == 0) vc_summary ("so far");
+	for (unsigned i = 0; i < g_vc_nmap_at; i++) if (g_vc_map_at [i] == g_swaps) vc_map ("asked for");
 	vc_unlock ();
 }
 static void vc_boot_frame (void) { if (vc_on ()) { vc_lock (); g_vfc++; vc_unlock (); } }
-/* shepgl_vram_alloc / free (the host's blocks: vglAlloc on the device): they take their place in the pool, their bytes stay the stand-in's own */
-static void *vc_host_blocks [32];
-static void vc_host_alloc (void *key, unsigned bytes, unsigned align)
+/* shepgl_vram_alloc / free (the host's blocks: vitaGL's VRAM mspace on the device): they take their place in the pool, their bytes stay the stand-in's own.
+ * Kit 14.3 vram: asked as the device's shepgl_vram_alloc asks (g_vc_host_exact), and REFUSED (0) when the pool has no block -- the caller then answers NULL, as the device. */
+static void *vc_host_blocks [96];
+static int vc_host_alloc (void *key, unsigned bytes, unsigned align)
 {
-	if (!vc_on ()) return;
+	if (!vc_on ()) return 1;
 	vc_lock ();
 	g_stat_ext++;
-	unsigned off = vc_alloc (16, bytes + align, "a host block (shepgl_vram_alloc)", 0);
-	for (int i = 0; i < 16; i++) if (!vc_host_blocks [2 * i]) { vc_host_blocks [2 * i] = key; vc_host_blocks [2 * i + 1] = (void *) (uintptr_t) off; break; }
+	if (align < 16) align = 16;
+	unsigned asked = g_vc_host_exact ? bytes : bytes + align;
+	g_vc_quiet = 1;   /* (vc_alloc's own "pool full" line is this function's, below) */
+	unsigned off = vc_alloc (g_vc_host_exact ? align : 16, asked, "a host block (shepgl_vram_alloc)", 0);
+	if (!off && g_vc_host_exact) off = vc_alloc (16, bytes + align, "a host block (shepgl_vram_alloc), asked again as kit 14.2", 0);   /* (as shepgl_vita.c: a refused memalign is asked again with the alignment added) */
+	g_vc_quiet = 0;
+	if (!off) {
+		g_stat_hostfail++;
+		sceClibPrintf ("VRAMCHECK HOST %s f%u: a host block of %u KiB (%u bytes, alignment %u; asked as %s) has no place in the pool%s\n", g_vc_hostfail ? "REFUSED" : "NOT REFUSED (VLX_VRAMCHECK_HOSTFAIL=0)", g_swaps,
+		               bytes >> 10, bytes, align, g_vc_host_exact ? "memalign (align, bytes)" : "malloc (bytes + align)", g_vc_hostfail ? ": NULL, as the device's vitaGL answers" : "");
+		vc_holes_line ("at the refusal");
+		vc_where w; vc_where_here (&w); vc_print_where ("the request", &w);
+		if (g_vc_nmap_at) vc_map ("at the refusal");
+		vc_unlock ();
+		return !g_vc_hostfail;
+	}
+	sceClibPrintf ("VRAMCHECK host block f%u: %u KiB (alignment %u, asked as %s) at pool +0x%x (device 0x%08x)\n", g_swaps, bytes >> 10, align, g_vc_host_exact ? "memalign" : "malloc (bytes + align)", off, 0x62000000u + off);
+	for (int i = 0; i < 48; i++) if (!vc_host_blocks [2 * i]) { vc_host_blocks [2 * i] = key; vc_host_blocks [2 * i + 1] = (void *) (uintptr_t) off; break; }
 	vc_unlock ();
+	return 1;
 }
 static void vc_host_free (void *key)
 {
 	if (!vc_on ()) return;
 	vc_lock ();
-	for (int i = 0; i < 16; i++) if (vc_host_blocks [2 * i] == key && key) { vc_free_now ((unsigned) (uintptr_t) vc_host_blocks [2 * i + 1], 0); vc_host_blocks [2 * i] = NULL; break; }
+	for (int i = 0; i < 48; i++) if (vc_host_blocks [2 * i] == key && key) { vc_free_now ((unsigned) (uintptr_t) vc_host_blocks [2 * i + 1], 0); vc_host_blocks [2 * i] = NULL; break; }
 	vc_unlock ();
+}
+/* kit 14.3 vram: a video texture's block (shepgl_tex_data): 1 = in the pool or in vitaGL's other GPU pools (physically contiguous on the device), 0 = it went to newlib (main memory: the device refuses it) */
+static int vc_tex_contiguous (unsigned name)
+{
+	if (!vc_on ()) return 1;
+	vc_lock ();
+	const vc_obj *t = VC_OBJ (name);
+	int ok = !(t->kind == 1 && t->spill_mem);
+	vc_unlock ();
+	return ok;
 }

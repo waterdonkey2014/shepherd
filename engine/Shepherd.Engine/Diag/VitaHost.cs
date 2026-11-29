@@ -36,15 +36,136 @@ public static class VitaHost
     static bool _pendTouch;
     static long _lastPresents, _lastPresentTicks;
 
+    // ---------------- kit 14.4 logic, row c: our own diagnostics trimmed from the default (vita/notes/kit14-4-logic.md) ----------------
+    /// <summary>SHEPHERD_K144_DIAG. Kit 14.3's device profile charged 2.5 ms a frame (the intro room) to "diagnostics after the frame", and its black
+    /// box shows where: each 50-frame heartbeat cost its frame +70..141 ms on Play MT (DEVICE: the heartbeat's GL part waited for the render thread
+    /// to finish the frame just handed to it -- MtRender.SyncForRead right after the hand-off: the whole render-thread frame, the pipeline's overlap
+    /// lost once every 50 frames) and +16..18 ms on the single-threaded Measure (the note, vitaGL's pool walks, the card write of the P line).
+    /// <list type="bullet">
+    /// <item>unset / 1 / full (every start): an MT app sends the heartbeat at the next point where the render thread is idle anyway -- the frame's own
+    /// render join (SceneRenderer.Frame, right after MtRender's FrameStart: <see cref="AtJoin"/>), after the frame's game code, before its render:
+    /// the same P line, the same host work (the valve, the ladder, the guard, the float rules -- vitaGL idle, as before), the same frames; its own
+    /// time (and its allocations) is kept out of the [sim] row, the [render] window's frame and the render part as the frame-end diagnostics were,
+    /// and the profiler counts it in the same zone. (Verify round: at the join the heartbeat makes NO sync point -- FrameStart's join has left the
+    /// render thread idle, and what was recorded since -- the previous frame's Present, calls game code recorded -- stays in the list for the
+    /// render thread's next job as on every other frame; an MtRender.SyncForRead there would run that list with the main thread waiting. vitaGL's
+    /// state the host and the GL note see is then kit 14.3's at its heartbeat: a frame's draws done, its swap not yet.)</item>
+    /// <item>quiet (a PLAIN start: the host sets it when no env file was applied, play apps only; or an env line for the A/B): + the heartbeats between
+    /// 500-frame marks are quiet -- no note built (no GL read, no pool walk, no drain), the host runs every functional part (the valve, the memory
+    /// ladder, the newlib guard, the float rules, the STALL watch's activity) and writes no P line; every 500th frame's heartbeat is a full P line
+    /// (the host log's trail). The menu watch stops once the menu answered a pad press (the PASS M1 line and the memory guard's arming are made by
+    /// the first answer; the later M1 lines are not written). The host sets no default checkpoints in a plain start (CPend stays).</item>
+    /// <item>0: kit 14.3 exactly (the heartbeat after the frame with its drain, every P line, the watch every frame).</item>
+    /// </list>
+    /// The black box (its rings, the live file, the dumps) and the green / red END are untouched. Nothing the game computes reads any of it.</summary>
+    public static readonly string K144Mode = (Environment.GetEnvironmentVariable("SHEPHERD_K144_DIAG") ?? "").Trim();
+    public static readonly bool K144Off = K144Mode == "0";
+    public static readonly bool K144Quiet = On && K144Mode == "quiet";
+    /// <summary>Kit 14.4: a quiet heartbeat (kind 10): the host runs a heartbeat's functional parts and writes no line.</summary>
+    const int QuietKind = 10;
+    /// <summary>Kit 14.4: the boot loop's frame (set by <see cref="BeforeFrame"/>), the frame whose heartbeat was sent, this frame's heartbeat
+    /// ticks and bytes allocated at the join (SimStats and FrameTimes take them out of the frame's row), and the end line's counters.</summary>
+    public static int CurFrame;
+    static int _hbSent = -1;
+    public static long JoinTicks, JoinAlloc;
+    static long _hbJoinTicks, _hbJoinMax; static int _hbJoin, _hbEnd, _hbQuiet, _hbFull, _watchStopFrame = -1;
+    /// <summary>Kit 14.4 verify round: the heartbeats at the join by kind -- [0] full, [1] quiet: count, ticks in all, max, the host call's ticks
+    /// (shepherd_vita_engine_checkpoint: for a full one the P line's card write is in it) -- so the device reads each kind's own cost.</summary>
+    static readonly long[] _jN = new long[2], _jTicks = new long[2], _jMax = new long[2], _jHost = new long[2];
+    static long _nativeTicks;   // the last host call's ticks (Native; not timed with SHEPHERD_K144_DIAG=0)
+    static bool _atJoin;        // a heartbeat at the render join is running: the render thread is idle (FrameStart joined it), no sync point is made
+    static bool _sentInteractive;   // a kind-3 answer (not the title press) went to the host: PASS M1 and the guard's arming are made
+    /// <summary>SceneRenderer.Frame, right after the MT pipeline's join (the render thread has finished the previous frame): this frame's
+    /// heartbeat, when it is one and the render thread exists. Returns its ticks (the render part leaves them out).</summary>
+    public static long AtJoin()
+    {
+#if !SHEPHERD_EBOOT
+        if (!On && ProbeAt == 2) return MacProbe(CurFrame);   // kit 14.4: the Mac's heartbeat probe at the render join (no host)
+#endif
+        if (!On || K144Off) return 0;
+        int f = CurFrame;
+        if (f <= 0 || _hbSent == f || f % Every != 0 || Checkpoints.Contains(f) || Render.MtRender.Cur is not { WorkerSubmits: true }) return 0;
+        _hbSent = f;
+        long a0 = GC.GetAllocatedBytesForCurrentThread(), t0 = Stopwatch.GetTimestamp();
+        Diag.K7Prof.Push(Diag.K7Prof.ZDiag);
+        _atJoin = true; _nativeTicks = 0;
+        bool quiet;
+        try { quiet = Heartbeat(f); }
+        finally { _atJoin = false; }
+        Diag.K7Prof.Pop();
+        long dt = Stopwatch.GetTimestamp() - t0;
+        JoinTicks += dt; _hbJoin++; _hbJoinTicks += dt; if (dt > _hbJoinMax) _hbJoinMax = dt;
+        int k = quiet ? 1 : 0; _jN[k]++; _jTicks[k] += dt; if (dt > _jMax[k]) _jMax[k] = dt; _jHost[k] += _nativeTicks;
+        JoinAlloc += GC.GetAllocatedBytesForCurrentThread() - a0;
+        return dt;
+    }
+    /// <summary>Kit 14.4: one heartbeat -- quiet between the 500-frame marks with <see cref="K144Quiet"/>, else the full P line. True = quiet.</summary>
+    static bool Heartbeat(int f)
+    {
+        if (K144Quiet && f % (Every * 10) != 0)
+        {
+            _hbQuiet++;
+            // (the host's valve may free a vitaGL block: the render thread must be idle. At the join it is -- FrameStart joined it -- and no sync point
+            //  is made (verify round: SyncForRead would run the list recorded since the previous frame's end -- its Present, ... -- with the main
+            //  thread waiting). After the frame (no join this frame) the sync, as the full heartbeat's GL note makes it.)
+            if (!_atJoin) Render.MtRender.SyncForRead();
+            Native(f, QuietKind, null, HeapCheap(), GC.GetAllocatedBytesForCurrentThread(), GC.CollectionCount(0), GC.CollectionCount(GC.MaxGeneration), Objects.LiveCount);
+            return true;
+        }
+        _hbFull++;
+        Send(f, Progress);
+        return false;
+    }
+#if !SHEPHERD_EBOOT
+    /// <summary>Kit 14.4 logic, MEASURED-M (Mac only; there is no Vita host on the Mac): SHEPHERD_K144_HBPROBE=end|join builds a heartbeat's
+    /// note every 50 frames (scenes, fixed steps, the GL part with its MtRender.SyncForRead, audio, physics: Send's progress note, no host call)
+    /// after the frame (end: kit 14.3's place) or at the render join (join: kit 14.4's), and times the drain and the rest. The end line
+    /// <see cref="ProbeLine"/> says what one heartbeat cost at that place.</summary>
+    static readonly int ProbeAt = Environment.GetEnvironmentVariable("SHEPHERD_K144_HBPROBE") switch { "end" => 1, "join" => 2, _ => 0 };
+    static int _prN, _prSent = -1; static long _prSync, _prRest, _prSyncMax; static int _prLen;
+    static long MacProbe(int f)
+    {
+        if (f <= 0 || f % Every != 0 || _prSent == f) return 0;
+        _prSent = f;
+        long t0 = Stopwatch.GetTimestamp();
+        Render.MtRender.SyncForRead();
+        long t1 = Stopwatch.GetTimestamp();
+        var note = $"scenes=[{string.Join(",", Scenes.All.Values.Select(s => s.Name))}]" + Runtime.Time.FixedNote() + GlNote() + Shepherd.Audio.ShepAudio.Note() + PhysNote();
+        long t2 = Stopwatch.GetTimestamp();
+        _prN++; _prSync += t1 - t0; _prRest += t2 - t1; if (t1 - t0 > _prSyncMax) _prSyncMax = t1 - t0; _prLen += note.Length;
+        return t2 - t0;
+    }
+    public static string ProbeLine()
+    {
+        if (ProbeAt == 0) return null;
+        double ms = 1000.0 / Stopwatch.Frequency, n = Math.Max(_prN, 1);
+        return $"[k144] Mac heartbeat probe ({(ProbeAt == 1 ? "after the frame: kit 14.3's place" : "at the render join: kit 14.4's place")}): {_prN} heartbeats; the render thread's drain " +
+               $"{_prSync * ms / n:F3} ms each (max {_prSyncMax * ms:F3}), the note {_prRest * ms / n:F3} ms each ({_prLen / n:F0} characters)";
+    }
+#endif
+    /// <summary>Kit 14.4: the end line (engine.log), before the END checkpoint.</summary>
+    static string K144Line()
+    {
+        double ms = 1000.0 / Stopwatch.Frequency;
+        string Kind(int k, string name) => $"{name} {_jN[k]}: {_jTicks[k] * ms:F1} ms in all, {(_jN[k] > 0 ? _jTicks[k] * ms / _jN[k] : 0):F2} each, max {_jMax[k] * ms:F1}, the host's part {_jHost[k] * ms:F1}";
+        return $"[k144] diagnostics: {(K144Off ? "OFF (SHEPHERD_K144_DIAG=0: kit 14.3 -- the heartbeat after the frame, every P line, the menu watch every frame)" : K144Quiet ? "QUIET (a plain start, or SHEPHERD_K144_DIAG=quiet: heartbeats at the render join, a full P line every 500 frames)" : "ON (heartbeats at the render join in MT apps; every P line)")}; " +
+               $"heartbeats at the render join {_hbJoin} ({_hbJoinTicks * ms:F1} ms in all, max {_hbJoinMax * ms:F1}; no sync point there) [{Kind(0, "full")} | {Kind(1, "quiet")}], after the frame {_hbEnd}; full {_hbFull}, quiet {_hbQuiet}; " +
+               $"checkpoints listed {Checkpoints.Count}; the menu watch {(_watchStopFrame >= 0 ? $"stopped at f{_watchStopFrame} (the menu had answered a pad press)" : "ran to the end")}";
+    }
+
     /// <summary>Before the first frame (Boot): the frame-0 checkpoint.</summary>
     public static void Start() { if (On && Checkpoints.Contains(0)) Send(0, Checkpoint); }
     /// <summary>After every frame (Boot loop).</summary>
     public static void Frame(int frame)
     {
+#if !SHEPHERD_EBOOT
+        if (!On && ProbeAt == 1) MacProbe(frame);   // kit 14.4: the Mac's heartbeat probe after the frame, where kit 14.3's heartbeat ran
+#endif
         if (!On) return;
-        if (Watch)
+        if (Watch && K144Quiet && _sentInteractive && _watchStopFrame < 0) _watchStopFrame = frame;   // kit 14.4 quiet: the watch's answer is in
+        if (Watch && !(K144Quiet && _sentInteractive))
         {
-            if (LazyNow) { var ev = LazyAfter(frame); if (ev != null) SendNote(frame, _lzEvTitle ? TitleResponse : Interactive, ev); }   // kit #8: the lazy watch (the same M1 lines)
+            if (LazyNow) { var ev = LazyAfter(frame); if (ev != null) { SendNote(frame, _lzEvTitle ? TitleResponse : Interactive, ev); if (!_lzEvTitle) _sentInteractive = true; } }   // kit #8: the lazy watch (the same M1 lines)
             else
             {
                 _oldEvent = null; WatchMenu(frame);
@@ -54,10 +175,14 @@ public static class VitaHost
         if (frame == GcGovProbe.Frame) GcGovProbe.Run();
         if (Runtime.K9Gc.UsedProbe) Runtime.K9Gc.ProbeFrame();   // kit #9 gc: the used-size probe (test only)
         if (Checkpoints.Contains(frame)) Send(frame, Checkpoint);
-        else if (frame % Every == 0) Send(frame, Progress);
+        else if (frame % Every == 0)
+        {
+            if (K144Off) Send(frame, Progress);                                   // kit 14.3
+            else if (_hbSent != frame) { _hbSent = frame; _hbEnd++; Heartbeat(frame); }   // kit 14.4: not sent at the render join this frame (no render thread, or no render)
+        }
     }
     /// <summary>After the last frame (Boot): the end checkpoint, whose note carries the selected menu button.</summary>
-    public static void Finish(int lastFrame) { if (On) { if (Runtime.K9Gc.UsedProbe) K7Line(Runtime.K9Gc.ProbeLine()); Send(lastFrame, End); } }
+    public static void Finish(int lastFrame) { if (On) { if (!K144Off) Log.Info(K144Line()); if (Runtime.K9Gc.UsedProbe) K7Line(Runtime.K9Gc.ProbeLine()); Send(lastFrame, End); } }
     /// <summary>kit #3 review (Render/MtRender.cs, MtBackend.Dispose): the multicore pipeline's render thread did not stop at the end -- the
     /// host then makes no vitaGL call after Main (kind 4).</summary>
     public static void RenderThreadAlive(string why) { if (On) SendNote(Runtime.Time.FrameCount, RenderAlive, why); }
@@ -70,6 +195,12 @@ public static class VitaHost
     /// <summary>Kit #9 gc (Runtime/K9Gc.cs): a scene load starts -- kind 8, "load &lt;scene&gt;" with the main thread's allocation so far, for the
     /// host's per-scene nursery sizing (vita/shepherd/k9_gc.inc.c); never a frame report.</summary>
     public static void K9Scene(string scene) { if (On) Native(Runtime.Time.FrameCount, K9Kind, "load " + scene, 0, GC.GetAllocatedBytesForCurrentThread(), 0, 0, 0); }
+    /// <summary>Kit 15 evict (vita/notes/kit15-evict.md; Runtime/K9Gc.cs JitNote): a scene load starts -- kind 15, the scene's name as the game
+    /// asked for it, for the JIT's eviction policy (vita/shepherd/k15_evict.inc.c: the area being left; its own compiled code goes once the
+    /// new one has run a while). Sent only in a JIT app with the JIT and its eviction on; no managed allocation (the string is the caller's);
+    /// never a frame report.</summary>
+    public static void K15Scene(string scene) { if (On) Native(Runtime.Time.FrameCount, K15SceneKind, scene, 0, 0, 0, 0, 0); }
+    const int K15SceneKind = 15;
 
     /// <summary>Device kit #9, track device (vita/notes/kit9-device.md) -- the GREEN rule: three of kit #8's device starts ended RED although the
     /// game ran perfectly, because their only press was the one at "Press Any Button": nothing is selected while the title prompt shows, so
@@ -111,7 +242,7 @@ public static class VitaHost
             if (sel != null && sel != _pendSel)
             {
                 if (_pendTitle) _titleDone = true;
-                if (++_events <= 20) SendNote(frame, _pendTitle ? TitleResponse : Interactive, _oldEvent = EventNote(_pendSel, sel, _pendTouch, _pendBtn, _pendFrame, frame, _events));
+                if (++_events <= 20) { SendNote(frame, _pendTitle ? TitleResponse : Interactive, _oldEvent = EventNote(_pendSel, sel, _pendTouch, _pendBtn, _pendFrame, frame, _events)); if (!_pendTitle) _sentInteractive = true; }
                 _pendFrame = -1;
             }
             else if (frame - _pendFrame > (_pendTitle ? TitleWindow : 300)) _pendFrame = -1;
@@ -156,7 +287,9 @@ public static class VitaHost
     /// <summary>The Boot loop, after the pad / touch read, before the frame's game code.</summary>
     public static void BeforeFrame(int frame)
     {
+        CurFrame = frame; JoinTicks = 0; JoinAlloc = 0;   // kit 14.4 logic: the frame a heartbeat at the render join reports, and its ticks / bytes (none yet)
         if (!Watch || !(LazyNow || CheckNow)) return;
+        if (K144Quiet && _sentInteractive) return;   // kit 14.4 quiet: the watch stopped
         if (Impl.VitaPad.PressFrame != _lzSeenPress || Impl.VitaTouch.TouchFrame != _lzSeenTouch) _lzPre = _lzRan ? MenuProbe.SelectedName() : null;   // (before the first watched frame the per-frame watch had no selection either)
     }
     /// <summary>After the frame: the lazy watch's event this frame (its note), or null.</summary>
@@ -196,7 +329,7 @@ public static class VitaHost
     static string GlNote()
     {
         if (Render.MtRender.Inner(Render.SceneRenderer.G) is not Render.GlBackend gl) return "";   // (SHEPHERD_MT_RENDER=1: the GL backend behind the pipeline)
-        Render.MtRender.SyncForRead();   // (SHEPHERD_MT_RENDER=1 with the render thread calling GL: let it finish before reading the backend's state)
+        if (!_atJoin) Render.MtRender.SyncForRead();   // (SHEPHERD_MT_RENDER=1 with the render thread calling GL: let it finish before reading the backend's state; kit 14.4: at the render join it has -- no sync point there, the list recorded since stays for its next job)
         long n = gl.Presents - _lastPresents, t = gl.PresentTicks - _lastPresentTicks;
         _lastPresents = gl.Presents; _lastPresentTicks = gl.PresentTicks;
         var st = gl.Stats;
@@ -243,8 +376,13 @@ public static class VitaHost
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    static void Native(int frame, int kind, string note, long heap, long allocated, int minors, int majors, int liveObjects) =>
+    static void Native(int frame, int kind, string note, long heap, long allocated, int minors, int majors, int liveObjects)
+    {
+        if (K144Off) { shepherd_vita_engine_checkpoint(frame, kind, note, heap, allocated, minors, majors, liveObjects); return; }   // kit 14.3
+        long t0 = Stopwatch.GetTimestamp();   // kit 14.4 verify round: the host call's own time (the [k144] end line's "host's part")
         shepherd_vita_engine_checkpoint(frame, kind, note, heap, allocated, minors, majors, liveObjects);
+        _nativeTicks = Stopwatch.GetTimestamp() - t0;
+    }
 
     [DllImport("__Internal")]
     static extern void shepherd_vita_engine_checkpoint(int frame, int kind, [MarshalAs(UnmanagedType.LPUTF8Str)] string note,
@@ -266,6 +404,8 @@ public static class VitaHost
     /// them -- CPU3 (mask 0x80000) when sceKernelChangeThreadCpuAffinityMask accepted it (the owner's core-unlock plugin), else USER_2
     /// (with the sound and vitaGL's garbage collector) -- one PIN line. Same rule as the others: only when pinning is on.</summary>
     public static void PinWorker(string who) { if (Pin) PinNative(shepherd_vita_worker_mask(), who); }
+    /// <summary>Kit 14.3 prep: a worker to USER_2 itself (the render prep's second worker; the first takes <see cref="PinWorker"/>'s core). Only when pinning is on.</summary>
+    public static void PinUser2(string who) { if (Pin) PinNative(CoreUser2, who); }
     [DllImport("__Internal")]
     static extern int shepherd_vita_worker_mask();
     /// <summary>The host changes the calling thread's affinity (sceKernelChangeThreadCpuAffinityMask), reads it back and logs both.

@@ -30,16 +30,53 @@ static class DataIcalls
     sealed class Curve { public Keyframe[] Keys = Array.Empty<Keyframe>(); public WrapMode Pre = WrapMode.ClampForever, Post = WrapMode.ClampForever; }
     static readonly System.Collections.Concurrent.ConcurrentDictionary<IntPtr, Curve> Curves = new(); static long _next = 0x5000000;   // finalizer thread destroys (see ResourceIcalls.Offsets)
     static readonly System.Reflection.FieldInfo CvPtr = typeof(AnimationCurve).GetField("m_Ptr", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-    static Curve Cv(object self) => Curves.GetOrAdd((IntPtr)CvPtr.GetValue(self), _ => new Curve());
+    static Curve Cv(object self) => Curves.GetOrAdd(!K15Engine.Churn ? (IntPtr)CvPtr.GetValue(self) : K15Engine.CurveHandle.TryRead(self, out var p) ? p : CurvePtr((AnimationCurve)self), _ => new Curve());   // (kit 15 churn: the handle without a box, K15Engine.HandleField; the accessor on CoreCLR only)
+    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "m_Ptr")] static extern ref IntPtr CurvePtr(AnimationCurve c);   // (CoreCLR only: on Mono K15Engine.CurveHandle reads the field at its offset)
     public static IntPtr NewCurve(Keyframe[] keys) { var p = new IntPtr(Interlocked.Increment(ref _next)); Curves[p] = new Curve { Keys = Sort(keys ?? Array.Empty<Keyframe>()) }; return p; }
-    static Keyframe[] Sort(Keyframe[] k) => k.OrderBy(x => x.time).ToArray();
+    static Keyframe[] Sort(Keyframe[] k) => K15Engine.Churn ? SortK15(k) : k.OrderBy(x => x.time).ToArray();
+    /// <summary>Kit 15 engine (churn): OrderBy(time)'s result without LINQ's buffers -- a copy sorted by insertion, stable (a key moves before
+    /// another only when float.CompareTo says its time is smaller: Comparer&lt;float&gt;.Default, the comparer OrderBy uses), so equal times keep
+    /// their given order, NaN first as CompareTo puts it.</summary>
+    static Keyframe[] SortK15(Keyframe[] k)
+    {
+        var r = k.Length == 0 ? Array.Empty<Keyframe>() : (Keyframe[])k.Clone();
+        for (int i = 1; i < r.Length; i++)
+        {
+            var x = r[i]; int j = i - 1;
+            while (j >= 0 && r[j].time.CompareTo(x.time) > 0) { r[j + 1] = r[j]; j--; }
+            r[j + 1] = x;
+        }
+        return r;
+    }
+    /// <summary>Kit 15 engine (churn): SetKeys -- the stored keys stay when the new ones, sorted, are the same bit for bit (the store is private:
+    /// GetKeys / CopyFrom hand out copies), else a sorted copy as before. Plain pointers (no generic span / MemoryMarshal instance: those are
+    /// calls the AOT images leave out).</summary>
+    static unsafe void SetKeysK15(Curve c, Keyframe[] keys)
+    {
+        var cur = c.Keys; int n = keys.Length;
+        if (cur.Length == n && n > 0 && n <= 64)
+        {
+            Keyframe* s = stackalloc Keyframe[n];
+            for (int i = 0; i < n; i++) s[i] = keys[i];
+            for (int i = 1; i < n; i++)
+            {
+                var x = s[i]; int j = i - 1;
+                while (j >= 0 && s[j].time.CompareTo(x.time) > 0) { s[j + 1] = s[j]; j--; }
+                s[j + 1] = x;
+            }
+            fixed (Keyframe* p = cur)
+                if (K15Engine.SameBytes(s, p, n * sizeof(Keyframe))) { Interlocked.Increment(ref K15Engine.CurveKept); return; }
+        }
+        Interlocked.Increment(ref K15Engine.CurveSorted);
+        c.Keys = SortK15(keys);
+    }
     [Icall("UnityEngine.AnimationCurve::Internal_Create")] static object CCreate(object[] a) => NewCurve((Keyframe[])a[0]);
     [Icall("UnityEngine.AnimationCurve::Internal_Destroy")] static object CDestroy(object[] a) { Curves.TryRemove((IntPtr)a[0], out _); return null; }
     [Icall("UnityEngine.AnimationCurve::Internal_CopyFrom")] static object CCopy(object[] a) { var d = Cv(a[0]); if (Curves.TryGetValue((IntPtr)a[1], out var s)) { d.Keys = (Keyframe[])s.Keys.Clone(); d.Pre = s.Pre; d.Post = s.Post; } return null; }
     [Icall("UnityEngine.AnimationCurve::Internal_Equals")] static object CEq(object[] a) => Curves.TryGetValue((IntPtr)a[1], out var o) && o.Keys.SequenceEqual(Cv(a[0]).Keys);
     [Icall("UnityEngine.AnimationCurve::GetHashCode")] static object CHash(object[] a) => Cv(a[0]).GetHashCode();
     [Icall("UnityEngine.AnimationCurve::GetKeys")] static object CKeys(object[] a) => (Keyframe[])Cv(a[0]).Keys.Clone();
-    [Icall("UnityEngine.AnimationCurve::SetKeys")] static object CSetKeys(object[] a) { Cv(a[0]).Keys = Sort((Keyframe[])a[1] ?? Array.Empty<Keyframe>()); return null; }
+    [Icall("UnityEngine.AnimationCurve::SetKeys")] static object CSetKeys(object[] a) { if (K15Engine.Churn) SetKeysK15(Cv(a[0]), (Keyframe[])a[1] ?? Array.Empty<Keyframe>()); else Cv(a[0]).Keys = Sort((Keyframe[])a[1] ?? Array.Empty<Keyframe>()); return null; }
     [Icall("UnityEngine.AnimationCurve::get_length")] static object CLen(object[] a) => Cv(a[0]).Keys.Length;
     [Icall("UnityEngine.AnimationCurve::GetKey_Injected")] static object CKey(object[] a) { var k = Cv(a[0]).Keys; int i = (int)a[1]; a[2] = i >= 0 && i < k.Length ? k[i] : default; return null; }
     [Icall("UnityEngine.AnimationCurve::AddKey")] static object CAdd(object[] a) => AddKey(Cv(a[0]), new Keyframe((float)a[1], (float)a[2]));

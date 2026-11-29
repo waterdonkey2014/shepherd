@@ -7,7 +7,7 @@ using UnityEngine;
 using static Shepherd.Engine.Render.Sdl;
 using UObject = UnityEngine.Object;
 namespace Shepherd.Engine.Runtime;
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
 
 /// <summary>Device kit #8, track boot (vita/notes/kit8-boot.md): REAL VIDEO PLAYBACK -- the game's VideoPlayer clips through the Vita's
 /// hardware H.264 decoder, drawn where Unity draws them. Kits #5-#7 only kept a clip's timing (Icalls/VideoMiscIcalls.cs, kit #6's timing:
@@ -31,8 +31,9 @@ namespace Shepherd.Engine.Runtime;
 /// mode keeps kit #7's timing-only stand-in. A clip without a .shv, a refused file, no VRAM or a decoder error: one WARN line, kit #7's
 /// black picture. The timing and the events stay kit #6's -- only the picture is added.
 /// <c>SHEPHERD_K8_VIDEO=1</c> turns it on (the launcher apps' host sets it unless the env file says otherwise: their device run is where the
-/// decoder is exercised first); unset / <c>0</c> (and <c>SHEPHERD_K8_BOOT=0</c>) = kit #7. Vita GL host only (the null backend / the Mac:
-/// never).</summary>
+/// decoder is exercised first; kit 14.2: the eboot play apps' host too, with SHEPHERD_K142_INTRO on); unset / <c>0</c> (and
+/// <c>SHEPHERD_K8_BOOT=0</c>) = kit #7. Vita GL host only (the null backend / the Mac: never). Kit 14.2: the eboot apps compile this class
+/// without the rest of kit #8's engine side (build.sh SHEPHERD_K142_VIDEO_CODE: compile symbol SHEPHERD_NO_K8VIDEO left undefined).</summary>
 [ProfileOnly]
 public static unsafe class K8Video
 {
@@ -45,8 +46,10 @@ public static unsafe class K8Video
         try { return HostApi() > 0; } catch (Exception) { return false; }
     }
     /// <summary>Kit #8 review fix: the clips real video plays by default -- only those a kit route has reached and checked under vlx (the Devolver
-    /// logo at level0). The intro's crown -> rebirth clip plays at the memory-critical intro scene and no route reaches it yet, so it stays black
-    /// (kit #7's picture) until <c>SHEPHERD_K8_VIDEO_CLIPS</c> names it (a comma list of clip names, or <c>all</c>).</summary>
+    /// logo at level0). Any other clip stays black (kit #7's picture) until <c>SHEPHERD_K8_VIDEO_CLIPS</c> names it (a comma list of clip names,
+    /// or <c>all</c>). Kit 14.2 (vita/notes/kit14-2-apps.md): the Vita host names the clips its app plays before this class reads the list
+    /// (vita/shepherd/k8_boot.inc.c, SHEPHERD_K142_INTRO: the scene clip after the logo too, with the decoder memory it needs kept from boot);
+    /// the constant below is the list when nothing named one (the Mac, or the host's row off).</summary>
     const string CheckedClips = "Devolver_Animated_Logo_v001_4k_Audio-_HQ_HBR_MP4";
     static readonly string Clips = Environment.GetEnvironmentVariable("SHEPHERD_K8_VIDEO_CLIPS") is { Length: > 0 } c ? c : CheckedClips;
     static bool ClipOn(string clip)
@@ -76,6 +79,9 @@ public static unsafe class K8Video
         string path;
         try { path = Path.Combine(Program.Root, "data", "video", clip + ".shv"); if (!File.Exists(path)) { Log.Info("[k8] video '" + clip + "': no " + path + ": drawn black (kit #7)"); return; } }
         catch (Exception) { return; }
+#if !SHEPHERD_NO_K144AHEAD
+        K144Ahead.OnClipOpen(clip);   // kit 14.4 ahead (a test arm, off by default): SHEPHERD_K144_CLIPGC=1 = one full collection before the clip opens
+#endif
         var info = new int[9];
         int id;
         fixed (int* p = info) id = HostOpen(path, p, info.Length);
@@ -100,9 +106,23 @@ public static unsafe class K8Video
         if (s == null || s.V != v || s.Failed || frame < 0 || frame == s.Shown) return;
         int slot = (s.Slot + 1) % Ring;
         int r = HostDecode(1, (int)Math.Min(frame, int.MaxValue), s.Data[slot], s.W);
+        if (K144Clip)
+        {
+            // kit 14.4 clip (vita/notes/kit14-4-clip.md; vita/shepherd/k8_boot.inc.c "THE STALL"): the host paces the decoder after a long frame, so its
+            // answer is the picture now in the texture -- possibly an earlier one than asked for (shown, and asked again next frame: Shown is the
+            // picture, not the clock's frame) -- or K144Same: no new picture in this call, that texture is not one to show (the ring stays where it is)
+            if (r == K144Same) return;
+            if (r < 0) { s.Failed = true; Log.Warn("[k8] video '" + s.Clip + "': the decoder stopped at frame " + frame.ToString() + " (" + r.ToString() + "): the rest is drawn black (kit #7)"); return; }
+            if (r == s.Shown) return;   // (the picture already on show: the host wrote nothing)
+            s.Slot = slot; s.Shown = r;
+            return;
+        }
         if (r < 0) { s.Failed = true; Log.Warn("[k8] video '" + s.Clip + "': the decoder stopped at frame " + frame.ToString() + " (" + r.ToString() + "): the rest is drawn black (kit #7)"); return; }
         s.Slot = slot; s.Shown = frame;
     }
+    /// <summary>Kit 14.4 clip: <c>SHEPHERD_K144_CLIP=0</c> = kit 14.3's player (the host reads the same switch: its entry then answers as kit 14.3's).</summary>
+    static readonly bool K144Clip = Environment.GetEnvironmentVariable("SHEPHERD_K144_CLIP") != "0";
+    const int K144Same = -200;   // (vita/shepherd/k144_clip.h K144C_SAME)
     /// <summary>The VideoPlayer stopped, ended or was destroyed (null: any).</summary>
     public static void Stop(NObj v) { if (_cur != null && (v == null || _cur.V == v)) Close(); }
     static void Close()
@@ -188,4 +208,4 @@ public static unsafe class K8Video
     [DllImport("__Internal")] static extern int shepherd_vita_video_decode(int id, int frame, IntPtr dst, int pitch);
     [DllImport("__Internal")] static extern void shepherd_vita_video_close(int id);
 }
-#endif   // (SHEPHERD_NO_K8, vita/shepherd/build.sh SHEPHERD_K8_ENGINE=0: no kit #8 engine code -- every use is under the same #if)
+#endif   // (SHEPHERD_NO_K8VIDEO, vita/shepherd/build.sh SHEPHERD_K8_ENGINE=0 without SHEPHERD_K142_VIDEO_CODE=1: no real-video code -- every use is under the same #if)

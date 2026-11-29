@@ -66,6 +66,14 @@ esac
 # pool + the size-class table + run-time GC limits). Unset = kit #9's runtime exactly; the member guard counts their files as patched.
 [[ -n ${SHEPHERD_K10_PATCHES:-} && $KIND != plain-* ]] && K9+=("${(@s.:.)SHEPHERD_K10_PATCHES}")
 K9J=(); [[ -z ${SHEPHERD_K9_PATCHES:-} && $KIND == jit && -f $V/patches/k9-jit.patch ]] && K9J=($V/patches/k9-jit.patch)   # (kit #9 integration: JIT round 2)
+# (kit 14.4 jit, vita/notes/kit14-4-jit.md) the tier's lean side data, after k9-jit.patch (kind jit only); SHEPHERD_K144_JIT_PATCH=0 = kit 14.3's JIT runtime
+[[ -z ${SHEPHERD_K9_PATCHES:-} && $KIND == jit && ${SHEPHERD_K144_JIT_PATCH:-1} != 0 && -f $V/patches/k144-jit.patch ]] && K9J+=($V/patches/k144-jit.patch)
+# (kit 15 evict, vita/notes/kit15-evict.md) JIT eviction, after k144-jit.patch (kind jit only: it builds on the lean tier's seeds, so it goes only with that
+# patch); SHEPHERD_K15_EVICT_PATCH=0 = kit 14.4's JIT runtime
+[[ -z ${SHEPHERD_K9_PATCHES:-} && $KIND == jit && ${SHEPHERD_K144_JIT_PATCH:-1} != 0 && ${SHEPHERD_K15_EVICT_PATCH:-1} != 0 && -f $V/patches/k144-jit.patch && -f $V/patches/k15-evict.patch ]] && K9J+=($V/patches/k15-evict.patch)
+# (kit 15 cardstore, vita/notes/kit15-cardstore.md) the card code store, after k15-evict.patch (kind jit only; it builds on eviction's free-space lists and
+# hole staging, so it goes only with that patch). OPT-IN in kit 15 (the Mac proof only: the kit's runtime is built WITHOUT it): SHEPHERD_K15_CARD_PATCH=1
+[[ -z ${SHEPHERD_K9_PATCHES:-} && $KIND == jit && ${SHEPHERD_K144_JIT_PATCH:-1} != 0 && ${SHEPHERD_K15_EVICT_PATCH:-1} != 0 && ${SHEPHERD_K15_CARD_PATCH:-0} == 1 && -f $V/patches/k144-jit.patch && -f $V/patches/k15-evict.patch && -f $V/patches/k15-cardstore.patch ]] && K9J+=($V/patches/k15-cardstore.patch)
 [[ $KIND == plain-* ]] && { K9=(); K9J=(); }
 RT=$REF/obj
 mkdir -p "$OUT"; OUT=${OUT:a}

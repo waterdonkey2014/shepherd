@@ -147,6 +147,16 @@ static uint64_t real_us (void) { struct lts t; sys2 (NR_clock_gettime, 0, &t); r
 static uint64_t g_boot_us;
 /* kit #8 boot track (declared here: the exit path and the sysmodule stand-ins use them before their own sections) */
 static unsigned g_disp_sets, g_disp_nulls; static uint32_t g_disp_hash = 2166136261u; static uint32_t g_disp_last;
+/* kit 14.1 boot: VLX_DISP_HASH=full (TEST ONLY) -- the launcher's shown frame buffers hashed WHOLE, in order (every 32-bit pixel of each, FNV-1a by word),
+ * up to the first NULL set (the launcher's release blanks the display); one [vlx] line then. Two launcher arms that show the same bytes give the same hash */
+static int g_disp_full, g_disp_fdone; static unsigned g_disp_fsets; static uint32_t g_disp_fhash = 2166136261u;
+/* kit 14.1 boot review (TEST ONLY): VLX_AVC_FILL=pattern -- the decoder stand-in's pictures vary pixel by pixel (the access unit's hash mixed with the
+ * pixel's position) instead of one word a picture, so a clear that writes the right bytes to the wrong pixels changes VLX_DISP_HASH=full's hash;
+ * VLX_THREAD_FAIL=<thread name>[:<n>] -- sceKernelCreateThread refuses that name its first n times (default 1; SCE_KERNEL_ERROR_NO_MEMORY), a start's
+ * failure path; VLX_MEMBLOCK_ALIGN=ignore|refuse[:<block name>] -- for the blocks of that name only (default 'shepherd-avcdec', the decoder's work
+ * area: the GL stand-in's own aligned blocks stay as they were), sceKernelAllocMemBlock's alignment option ignored (the block placed as without it)
+ * or refused (0x80020006, as an option the console does not take): the launcher's fallback for the decoder's 1 MiB work area */
+static int g_avc_fill_pattern, g_mb_align_mode; static char g_thr_fail_name [32], g_mb_align_name [32] = "shepherd-avcdec"; static unsigned g_thr_fail_n;
 static void disp_line (const char *why);
 static int g_avc_mod; static unsigned g_avc_fail_at;
 /* kit #13 bootc (vita/notes/kit13-bootc.md section 1): VLX_DEVADDR=0 -- no device-address model (kit #12's vlx: CDRAM / PHYCONT blocks wherever
@@ -431,6 +441,10 @@ SceUID sceKernelCreateThread (const char *name, SceKernelThreadEntry entry, int 
 {
 	(void) option;
 	if (!entry) return fail ("sceKernelCreateThread", SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+	if (g_thr_fail_n && name && !vstrncmp (name, g_thr_fail_name, sizeof g_thr_fail_name) ) {   /* kit 14.1 boot review (TEST ONLY): VLX_THREAD_FAIL */
+		g_thr_fail_n--; vlog ("[vlx] sceKernelCreateThread('%s'): REFUSED (VLX_THREAD_FAIL, test; %u more)\n", name, g_thr_fail_n);
+		return (SceUID) SCE_KERNEL_ERROR_NO_MEMORY;
+	}
 	unsigned sz = (stackSize + 0xfff) & ~0xfffu; if (sz < 0x1000) sz = 0x1000;
 	unsigned map_size = sz + 0x1000;   /* + a guard page below the stack (the Vita has none; this one turns overflow into a dump) */
 	void *m = (void *) sys6 (NR_mmap2, 0, map_size, 3, 0x22, -1, 0);
@@ -791,7 +805,16 @@ SceUID sceKernelAllocMemBlock (const char *name, SceKernelMemBlockType type, Sce
 	if (g_refuse_type && (unsigned) type == g_refuse_type) { vlog ("[vlx] sceKernelAllocMemBlock('%s', type 0x%08x): REFUSED (VLX_REFUSE_MEMTYPE, test)\n", name ? name : "?", (unsigned) type); return (SceUID) 0x8002000b; }
 	unsigned gran = kind == 1 ? 0x40000 : kind == 2 ? 0x100000 : 0x1000;
 	if (!size || (size & (gran - 1))) return fail ("sceKernelAllocMemBlock(size)", SCE_KERNEL_ERROR_ILLEGAL_SIZE);
+	int mb_align_this = g_mb_align_mode && name && !vstrncmp (name, g_mb_align_name, sizeof g_mb_align_name);   /* (VLX_MEMBLOCK_ALIGN: that name only) */
+	if (mb_align_this && g_mb_align_mode == 2 && opt && (opt->attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ALIGNMENT)) {   /* kit 14.1 boot review (TEST ONLY): VLX_MEMBLOCK_ALIGN=refuse */
+		vlog ("[vlx] sceKernelAllocMemBlock('%s', %u KiB): its alignment option REFUSED (VLX_MEMBLOCK_ALIGN=refuse, test)\n", name ? name : "?", size / 1024);
+		return (SceUID) 0x80020006;
+	}
 	unsigned align = (opt && (opt->attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ALIGNMENT) && opt->alignment > 0x1000) ? opt->alignment : 0x1000;
+	if (mb_align_this && g_mb_align_mode == 1 && align > 0x1000) {   /* (VLX_MEMBLOCK_ALIGN=ignore: placed as without the option) */
+		vlog ("[vlx] sceKernelAllocMemBlock('%s', %u KiB): its alignment option (0x%x) IGNORED (VLX_MEMBLOCK_ALIGN=ignore, test)\n", name ? name : "?", size / 1024, align);
+		align = 0x1000;
+	}
 	klock ();
 	if (g_used [kind] + size > g_budget [kind] || g_used [kind] + size < g_used [kind]) { kunlock (); return fail ("sceKernelAllocMemBlock(budget)", SCE_KERNEL_ERROR_NO_MEMORY); }
 	g_used [kind] += size;
@@ -1113,6 +1136,29 @@ int _vshSblAimgrGetConsoleId (char CID [32])
 	vmemset (CID, 0, 32); CID [3] = 1; CID [4] = 1; CID [5] = 4; CID [6] = 0; CID [7] = (char) (g_model == 2000 ? 0x10 : g_model == 9000 ? 0x20 : 0x02);   /* (made up) */
 	return 0;
 }
+/* kit 15 fixes (vita/notes/kit15-fixes.md section 4): the DMR plugin, modelled for the play apps' grow (k15_fixes.inc.c). VLX_DMR=1 = DMR "runs":
+ * the kernel module search finds a module named VLX_DMR_MODULE (default "DMR"), and sceAppMgrGrowMemory (the play eboots' static import, as on
+ * the device) adds what is asked (bytes; VLX_DMR_UNIT=mib = MiB units) to the user-memory budget, at most VLX_DMR_CAP_KIB (default 16384 KiB,
+ * DMR's 381 MiB cap over our 365) in all; killMiniApps changes nothing here. Unset: no such module, and the grow refuses (0x80800001, a made-up
+ * code: the stock firmware's answer to an app is not known here -- the apps never call it without the module). */
+static int g_dmr, g_dmr_mib;
+static unsigned g_dmr_cap = 16384u * 1024u, g_dmr_given;
+static char g_dmr_module [32] = "DMR";
+int sceAppMgrGrowMemory (unsigned int size, int kill)
+{
+	if (!g_dmr) { vlog ("[vlx] sceAppMgrGrowMemory (%u, killMiniApps %d): refused 0x80800001 (no VLX_DMR: the console without the plugin)\n", size, kill); return (int) 0x80800001; }
+	unsigned want = g_dmr_mib ? size * 1048576u : size, room = g_dmr_cap > g_dmr_given ? g_dmr_cap - g_dmr_given : 0u, got = want < room ? want : room;
+	got &= ~0xfffu;
+	g_budget [0] += got; g_dmr_given += got;
+	vlog ("[vlx] sceAppMgrGrowMemory (VLX_DMR model): %u asked (%s, killMiniApps %d) -> %u KiB more user memory (%u KiB given in all)\n", size, g_dmr_mib ? "MiB" : "bytes", kill, got / 1024u, g_dmr_given / 1024u);
+	return 0;
+}
+SceUID _vshKernelSearchModuleByName (const char *name, const void *buf)
+{
+	(void) buf;
+	if (g_dmr && name && !vstrncmp (name, g_dmr_module, sizeof g_dmr_module)) return 0x00510001;   /* (a made-up kernel module id) */
+	return (int) 0x8002D082;
+}
 int _vshSblGetSystemSwVersion (SceKernelFwInfo *v)
 {
 	if (g_vsh_fail) return fail ("_vshSblGetSystemSwVersion", (int) 0x80010058);
@@ -1291,7 +1337,16 @@ static void disp_line (const char *why) { vlog ("[vlx] display (%s): %u frame bu
 int sceDisplaySetFrameBuf (const SceDisplayFrameBuf *pParam, SceDisplaySetBufSync sync)
 {
 	(void) sync;
-	if (!pParam || !pParam->base) { g_disp_nulls++; disp_line ("NULL set: blanked"); return 0; }
+	if (!pParam || !pParam->base) {
+		g_disp_nulls++; disp_line ("NULL set: blanked");
+		if (g_disp_full && !g_disp_fdone) { g_disp_fdone = 1; vlog ("[vlx] display VLX_DISP_HASH=full: %u frame buffers before the first NULL set, their whole contents in order: %08x\n", g_disp_fsets, g_disp_fhash); }
+		return 0;
+	}
+	if (g_disp_full && !g_disp_fdone) {   /* kit 14.1 boot (TEST ONLY) */
+		const volatile uint32_t *px = (const volatile uint32_t *) pParam->base;
+		for (unsigned y = 0; y < pParam->height; y++) for (unsigned x = 0; x < pParam->width; x++) { g_disp_fhash ^= px [y * pParam->pitch + x]; g_disp_fhash *= 16777619u; }
+		g_disp_fsets++;
+	}
 	uint32_t w = *(const volatile uint32_t *) pParam->base;
 	g_disp_sets++; g_disp_last = w;
 	for (int i = 0; i < 4; i++) { g_disp_hash ^= (w >> (8 * i)) & 0xff; g_disp_hash *= 16777619u; }
@@ -1325,6 +1380,30 @@ static unsigned g_avc_lib_taken;
  * measured with the decoder created, so how they split between the library and the decoder is unknown; e.g. VLX_AVC_LIB_KIB=4096
  * VLX_AVC_DEC_KIB=2048 tests the split); refused 0x80024302 when it is not there, given back by sceAvcdecDeleteDecoder */
 static unsigned g_avc_dec_kib, g_avc_dec_taken;
+static unsigned g_avc_work_kib;   /* kit 14.3 vram: VLX_AVC_WORK_KIB (sceAvcdecQueryDecoderMemSize's answer) */
+/* kit 14.4 clip (vita/notes/kit14-4-clip.md): VLX_AVC_STALL -- the device's mid-clip stall as a MODEL OF ITS LOGS, not of the decoder (vlx has
+ * none): a decoder that returns 0 with no picture from some access unit on, until it is deleted and created again.
+ *   run:<n>[:<ms>]  after <n> access units in a row each handed in less than <ms> (default 2) after the call before it returned -- the
+ *                   device's stalls all came in one call that fed 20 to 42 access units back to back and got 8 to 26 pictures (run:8 = the
+ *                   shortest of them); one access unit a frame never stalled;
+ *   at:<k>          the FIRST decoder gives no picture from its <k>-th access unit on, whatever the rhythm; later decoders are whole (the
+ *                   restart's test);
+ *   every:<k>       every decoder does (the restarts run out: the hold's test).
+ *   ...,delhang:<ms> (after any of the three; review fix, finding 2) sceAvcdecDeleteDecoder on a decoder in that state sleeps <ms> before it
+ *                   returns -- a delete that does not come back, to test the engine's bounded restart and the decoder test's bounded delete. */
+static int g_avc_stall_mode; static unsigned g_avc_stall_n, g_avc_stall_us = 2000u, g_avc_stall_run, g_avc_stall_inst, g_avc_stall_fed, g_avc_stalled, g_avc_stall_logged;
+/* kit 15 fixes (vita/notes/kit15-fixes.md section 3): VLX_AVC_GROW=<k>[,<k>...] (up to 8) -- the other reading of kit 14.4 STEP 6a's "missing"
+ * pictures, as a MODEL OF ITS LOGS: HELD, not lost. Each decoder's <k>-th access unit (counted from 1 per decoder) gives no picture although one
+ * is due; the decoder's output delay grows by one from there (that picture stays held, in order, and comes out later -- with the drain, or
+ * when more access units are fed). STEP 6a's rhythm 3 ("2 missing", the first at access unit 4, runs of 1, 0 out of order) and 6b's end drain
+ * (6 held instead of 4) = VLX_AVC_GROW=4,40 on the clip test. */
+static unsigned g_avc_grow_at [8], g_avc_grow_n, g_avc_grow_fed, g_avc_grow_extra, g_avc_grow_logged;
+static unsigned g_avc_stall_delhang_ms;
+static uint64_t g_avc_stall_last;
+/* kit 14.3 vram, review fix: what the decoder was handed, per decoder -- FNV-1a 64 over each access unit's size (4 bytes) + bytes in feed order, printed
+ * when the decoder is deleted: a clip held in one block and the same clip held in pieces (SHEPHERD_K143_CLIP_PIECES) must print the same line */
+static unsigned long long g_avc_feed_fnv, g_avc_feed_bytes;
+static unsigned g_avc_feed_n;
 int sceVideodecInitLibrary (SceVideodecType codec, const SceVideodecQueryInitInfoHwAvcdec *init)
 {
 	if (!g_avc_mod) return fail ("sceVideodecInitLibrary (the AVCDEC sysmodule is not loaded)", (int) 0x8062080B);
@@ -1387,6 +1466,10 @@ static int avc_has_idr (const unsigned char *b, unsigned n)
 static void avc_fill (SceAvcdecPicture *p, uint32_t h)
 {
 	uint32_t *px = (uint32_t *) p->frame.pPicture [0];
+	if (g_avc_fill_pattern) {   /* (kit 14.1 boot review, TEST ONLY: every pixel its own word -- see VLX_AVC_FILL above) */
+		for (unsigned y = 0; y < p->frame.frameHeight; y++) for (unsigned x = 0; x < p->frame.frameWidth; x++) px [y * p->frame.framePitch + x] = h ^ (x * 0x9E3779B1u) ^ (y * 0x85EBCA77u) ^ ((x * y) << 7);
+		return;
+	}
 	for (unsigned y = 0; y < p->frame.frameHeight; y++) for (unsigned x = 0; x < p->frame.frameWidth; x++) px [y * p->frame.framePitch + x] = h;
 }
 static void avc_fill_held (SceAvcdecPicture *p)   /* the oldest held picture (and its time stamp) into p; it leaves the decoder */
@@ -1398,6 +1481,9 @@ int sceAvcdecQueryDecoderMemSize (SceVideodecType codec, const SceAvcdecQueryDec
 {
 	if (!g_avc_lib || codec != SCE_VIDEODEC_TYPE_HW_AVCDEC || !q || !di) return fail ("sceAvcdecQueryDecoderMemSize", (int) 0x80620002);
 	g_avc_need = q->horizontal * q->vertical * 3u / 2u * (q->numOfRefFrames + 2u) + 0x40000u;   /* (a plausible size: reference frames + slack) */
+	/* kit 14.3 vram: VLX_AVC_WORK_KIB=<KiB> -- the work area the decoder asks for, as the device answered (7168 for 960 x 544 with 3 references: kit 14's launcher line
+	 * "7168 KiB decoder work"); unset = the stand-in's own size above (4,096 KiB once rounded for that picture) */
+	if (g_avc_work_kib) g_avc_need = g_avc_work_kib * 1024u;
 	di->frameMemSize = g_avc_need; return 0;
 }
 int sceAvcdecCreateDecoder (SceVideodecType codec, SceAvcdecCtrl *c, const SceAvcdecQueryDecoderInfo *q)
@@ -1443,12 +1529,23 @@ int sceAvcdecCreateDecoder (SceVideodecType codec, SceAvcdecCtrl *c, const SceAv
 		g_used [2] += need; g_avc_dec_taken += need;
 		kunlock ();
 	}
-	c->handle = 0x5000u + ++g_avc_handles; g_avc_pend_n = g_avc_pend_r = 0; g_avc_due = 0; return 0;
+	c->handle = 0x5000u + ++g_avc_handles; g_avc_pend_n = g_avc_pend_r = 0; g_avc_due = 0;
+	g_avc_feed_fnv = 14695981039346656037ull; g_avc_feed_bytes = 0; g_avc_feed_n = 0;   /* kit 14.3 vram */
+	g_avc_stall_run = g_avc_stall_fed = g_avc_stalled = 0; g_avc_stall_last = 0; g_avc_stall_inst++;   /* kit 14.4 clip: a decoder made new is whole */
+	g_avc_grow_fed = g_avc_grow_extra = 0;   /* kit 15 fixes: VLX_AVC_GROW counts per decoder */
+	return 0;
 }
 int sceAvcdecDeleteDecoder (SceAvcdecCtrl *c)
 {
 	if (!c || !c->handle) return fail ("sceAvcdecDeleteDecoder", (int) 0x80620002);
+	if (g_avc_stall_delhang_ms && g_avc_stalled) {   /* kit 14.4 clip review: VLX_AVC_STALL=...,delhang:<ms> */
+		vlog ("[vlx] sceAvcdecDeleteDecoder 0x%x (VLX_AVC_STALL delhang): a stalled decoder's delete sleeps %u ms\n", (unsigned) c->handle, g_avc_stall_delhang_ms);
+		sceKernelDelayThread (g_avc_stall_delhang_ms * 1000u);
+		vlog ("[vlx] sceAvcdecDeleteDecoder 0x%x (VLX_AVC_STALL delhang): returns after %u ms\n", (unsigned) c->handle, g_avc_stall_delhang_ms);
+	}
 	if (g_avc_dec_taken) { unsigned give = g_avc_dec_kib * 1024u <= g_avc_dec_taken ? g_avc_dec_kib * 1024u : g_avc_dec_taken; klock (); g_used [2] -= give; g_avc_dec_taken -= give; kunlock (); }
+	vlog ("[vlx] sceAvcdecDeleteDecoder 0x%x: it was handed %u access units, %llu bytes; FNV-1a 64 of their sizes + bytes in feed order %016llx (kit 14.3 vram: one block and pieces compare here)\n",
+	      (unsigned) c->handle, g_avc_feed_n, g_avc_feed_bytes, g_avc_feed_fnv);
 	c->handle = 0; g_avc_pend_n = g_avc_pend_r = 0; g_avc_due = 0; return 0;
 }
 int sceAvcdecDecode (const SceAvcdecCtrl *c, const SceAvcdecAu *au, SceAvcdecArrayPicture *arr)
@@ -1458,8 +1555,24 @@ int sceAvcdecDecode (const SceAvcdecCtrl *c, const SceAvcdecAu *au, SceAvcdecArr
 	if (p->size != sizeof (*p) || !p->frame.pPicture [0] || p->frame.pixelType != SCE_AVCDEC_PIXELFORMAT_RGBA8888 || p->frame.framePitch < p->frame.frameWidth) return fail ("sceAvcdecDecode(picture)", (int) 0x80620006);
 	if (g_avc_fail_at && ++g_avc_decodes == g_avc_fail_at) { arr->numOfOutput = 0; return fail ("sceAvcdecDecode (VLX_AVC_FAIL)", (int) 0x8062000D); }
 	uint32_t h = 2166136261u; const unsigned char *b = (const unsigned char *) au->es.pBuf;
-	for (SceUInt32 i = 0; i < au->es.size; i++) { h ^= b [i]; h *= 16777619u; }
+	unsigned long long fd = g_avc_feed_fnv;   /* kit 14.3 vram: the feed digest (size, then bytes) */
+	for (int k = 0; k < 4; k++) { fd ^= (au->es.size >> (8 * k)) & 0xFFu; fd *= 1099511628211ull; }
+	for (SceUInt32 i = 0; i < au->es.size; i++) { h ^= b [i]; h *= 16777619u; fd ^= b [i]; fd *= 1099511628211ull; }
+	g_avc_feed_fnv = fd; g_avc_feed_bytes += au->es.size; g_avc_feed_n++;
 	h = (h & 0x00FFFFFFu) | 0xFF000000u;
+	if (g_avc_stall_mode) {   /* kit 14.4 clip: VLX_AVC_STALL (above) */
+		uint64_t now = mono_us ();
+		g_avc_stall_fed++;
+		g_avc_stall_run = g_avc_stall_last && now - g_avc_stall_last < g_avc_stall_us ? g_avc_stall_run + 1 : 1;
+		if (!g_avc_stalled && ((g_avc_stall_mode == 1 && g_avc_stall_run > g_avc_stall_n) || (g_avc_stall_mode == 2 && g_avc_stall_inst == 1 && g_avc_stall_fed >= g_avc_stall_n)
+				       || (g_avc_stall_mode == 3 && g_avc_stall_fed >= g_avc_stall_n))) {
+			g_avc_stalled = 1;
+			if (g_avc_stall_logged++ < 8)
+				vlog ("[vlx] sceAvcdecDecode (VLX_AVC_STALL): decoder %u gives no more pictures from its access unit %u on (%u in a row came less than %u us apart; %u picture(s) stay held) "
+				      "-- until it is deleted and created again\n", g_avc_stall_inst, g_avc_stall_fed, g_avc_stall_run, g_avc_stall_us, g_avc_pend_n);
+		}
+		if (g_avc_stalled) { arr->numOfOutput = 0; g_avc_stall_last = mono_us (); return 0; }
+	}
 	if (!g_avc_delay) { avc_fill (p, h); if (g_avc_pts) p->info.pts = au->pts; arr->numOfOutput = 1; return 0; }   /* kit #8's stand-in */
 	if (g_avc_idr_hang && g_avc_pend_n && avc_has_idr (b, au->es.size)) {   /* kit #10 integration review: VLX_AVC_IDR=hang */
 		vlog ("[vlx] sceAvcdecDecode (VLX_AVC_IDR=hang): an IDR access unit with %u picture(s) held -- the call hangs for 40 s\n", g_avc_pend_n);
@@ -1467,7 +1580,16 @@ int sceAvcdecDecode (const SceAvcdecCtrl *c, const SceAvcdecAu *au, SceAvcdecArr
 		vlog ("[vlx] sceAvcdecDecode (VLX_AVC_IDR=hang): returns after 40 s, no picture\n");
 		arr->numOfOutput = 0; return 0;
 	}
-	unsigned d = g_avc_delay < VLX_AVC_RING ? g_avc_delay : VLX_AVC_RING - 1;
+	if (g_avc_grow_n) {   /* kit 15 fixes: VLX_AVC_GROW (above) */
+		g_avc_grow_fed++;
+		for (unsigned k = 0; k < g_avc_grow_n; k++)
+			if (g_avc_grow_at [k] == g_avc_grow_fed) {
+				g_avc_grow_extra++;
+				if (g_avc_grow_logged++ < 16)
+					vlog ("[vlx] sceAvcdecDecode (VLX_AVC_GROW): decoder %u holds one picture more from its access unit %u on (output delay %u + %u)\n", g_avc_stall_inst, g_avc_grow_fed, g_avc_delay, g_avc_grow_extra);
+			}
+	}
+	unsigned d = g_avc_delay + g_avc_grow_extra < VLX_AVC_RING ? g_avc_delay + g_avc_grow_extra : VLX_AVC_RING - 1;
 	if (g_avc_idr_bump && avc_has_idr (b, au->es.size)) g_avc_due = g_avc_pend_n;   /* kit #10: every held picture is due before this IDR's */
 	int one_out = 0;
 	if (g_avc_idr_drop && g_avc_pend_n && avc_has_idr (b, au->es.size)) {   /* kit #10 review (finding 5): the decoder models that lose held pictures */
@@ -1480,11 +1602,13 @@ int sceAvcdecDecode (const SceAvcdecCtrl *c, const SceAvcdecAu *au, SceAvcdecArr
 	if (g_avc_pend_n >= VLX_AVC_RING) return fail ("sceAvcdecDecode (vlx: more held pictures than the stand-in's ring)", (int) 0x8062000A);
 	g_avc_pend_pts [(g_avc_pend_r + g_avc_pend_n) % VLX_AVC_RING] = au->pts;
 	g_avc_pend [(g_avc_pend_r + g_avc_pend_n++) % VLX_AVC_RING] = h;
+	if (g_avc_stall_mode) g_avc_stall_last = mono_us ();   /* kit 14.4 clip: when this call returned (the picture's fill below is the caller's time on the device too) */
 	if (one_out) { arr->numOfOutput = 1; return 0; }
 	if (g_avc_due || g_avc_pend_n > d) {
 		avc_fill_held (p); arr->numOfOutput = 1;
 		if (g_avc_due) g_avc_due--;
 	} else arr->numOfOutput = 0;
+	if (g_avc_stall_mode) g_avc_stall_last = mono_us ();
 	return 0;
 }
 /* (VLX_AVC_STOP=one: one held picture per call, as Vita3K's HLE has it; default all: as many as the array has elements -- the device's
@@ -1749,13 +1873,46 @@ void vlx_boot (uint32_t *sp0)
 			g_model_cd = g_model == 9000 ? 0x20000 : 0x10000;
 		}
 		else if (!vstrncmp (*v, "VLX_VSH_FAIL=", 13)) g_vsh_fail = (*v) [13] == '1';                   /* kit #8 boot */
+		else if (!vstrncmp (*v, "VLX_DMR=", 8)) g_dmr = (*v) [8] == '1';                                  /* kit 15 fixes: the DMR model */
+		else if (!vstrncmp (*v, "VLX_AVC_GROW=", 13)) {   /* kit 15 fixes: the held-pictures model (the decoder stand-in, above) */
+			const char *q = *v + 13;
+			while (*q && g_avc_grow_n < 8) { unsigned n = 0; while (*q >= '0' && *q <= '9') n = n * 10u + (unsigned) (*q++ - '0'); if (n) g_avc_grow_at [g_avc_grow_n++] = n; if (*q == ',') q++; else break; }
+		}
+		else if (!vstrncmp (*v, "VLX_DMR_UNIT=", 13)) g_dmr_mib = !vstrncmp (*v + 13, "mib", 4);
+		else if (!vstrncmp (*v, "VLX_DMR_CAP_KIB=", 16)) g_dmr_cap = parse_kib (*v + 16) * 1024u;
+		else if (!vstrncmp (*v, "VLX_DMR_MODULE=", 15)) vstrlcpy (g_dmr_module, *v + 15, sizeof (g_dmr_module));
 		else if (!vstrncmp (*v, "VLX_AVC_FAIL=", 13)) g_avc_fail_at = parse_kib (*v + 13);              /* kit #8 boot */
 		else if (!vstrncmp (*v, "VLX_AVC_DELAY=", 14)) g_avc_delay = parse_kib (*v + 14);              /* kit #9 device */
 		else if (!vstrncmp (*v, "VLX_AVC_STOP=", 13)) { g_avc_stop_one_only = !vstrncmp (*v + 13, "one-only", 8); g_avc_stop_one = !vstrncmp (*v + 13, "one", 3); g_avc_stop_drop = !vstrncmp (*v + 13, "drop", 4); g_avc_stop_hang = !vstrncmp (*v + 13, "hang", 4); g_avc_stop_refuse = !vstrncmp (*v + 13, "refuse", 6); }   /* kit #9 device (+ review: drop; kit #10: refuse = the default, one-only) */
 		else if (!vstrncmp (*v, "VLX_AVC_IDR=", 12)) { g_avc_idr_bump = !vstrncmp (*v + 12, "bump", 4); g_avc_idr_drop = !vstrncmp (*v + 12, "drop", 4) ? 1 : !vstrncmp (*v + 12, "one", 3) ? 2 : 0; g_avc_idr_hang = !vstrncmp (*v + 12, "hang", 4); }   /* kit #10 boot (+ review: drop / one; integration review: hang) */
 		else if (!vstrncmp (*v, "VLX_AVC_PTS=", 12)) g_avc_pts = (*v) [12] != '0';   /* kit #10 integration review: 0 = a decoder that hands back no time stamps */
 		else if (!vstrncmp (*v, "VLX_AVC_DEC_KIB=", 16)) g_avc_dec_kib = parse_kib (*v + 16);          /* kit #9 review */
+		else if (!vstrncmp (*v, "VLX_AVC_WORK_KIB=", 17)) g_avc_work_kib = parse_kib (*v + 17);        /* kit 14.3 vram: the decoder's work area as the device answered */
+		else if (!vstrncmp (*v, "VLX_AVC_STALL=", 14)) {   /* kit 14.4 clip: run:<n>[:<ms>] | at:<k> | every:<k> (the decoder stand-in, above) */
+			const char *q = *v + 14;
+			g_avc_stall_mode = !vstrncmp (q, "run:", 4) ? 1 : !vstrncmp (q, "at:", 3) ? 2 : !vstrncmp (q, "every:", 6) ? 3 : 0;
+			if (g_avc_stall_mode) {
+				q += g_avc_stall_mode == 1 ? 4 : g_avc_stall_mode == 2 ? 3 : 6;
+				unsigned n = 0; while (*q >= '0' && *q <= '9') n = n * 10u + (unsigned) (*q++ - '0');
+				g_avc_stall_n = n;
+				if (g_avc_stall_mode == 1 && *q == ':') { unsigned ms = 0; q++; while (*q >= '0' && *q <= '9') ms = ms * 10u + (unsigned) (*q++ - '0'); if (ms) g_avc_stall_us = ms * 1000u; }
+				if (!vstrncmp (q, ",delhang:", 9)) { unsigned ms = 0; q += 9; while (*q >= '0' && *q <= '9') ms = ms * 10u + (unsigned) (*q++ - '0'); g_avc_stall_delhang_ms = ms; }   /* (review fix, finding 2) */
+				if (!n) g_avc_stall_mode = 0;
+			}
+		}
 		else if (!vstrncmp (*v, "VLX_DEVADDR=", 12)) g_devaddr = (*v) [12] != '0';                     /* kit #13 bootc: the device's CDRAM / PHYCONT addresses */
+		else if (!vstrncmp (*v, "VLX_DISP_HASH=full", 18)) g_disp_full = 1;                              /* kit 14.1 boot: the launcher's frames hashed whole (TEST ONLY) */
+		else if (!vstrncmp (*v, "VLX_AVC_FILL=pattern", 20)) g_avc_fill_pattern = 1;                     /* kit 14.1 boot review (TEST ONLY) */
+		else if (!vstrncmp (*v, "VLX_MEMBLOCK_ALIGN=", 19)) {   /* (TEST ONLY) ignore|refuse[:<block name>] */
+			const char *x = *v + 19;
+			g_mb_align_mode = !vstrncmp (x, "ignore", 6) ? 1 : !vstrncmp (x, "refuse", 6) ? 2 : 0;
+			if (g_mb_align_mode && x [6] == ':' && x [7]) { unsigned i = 0; for (x += 7; x [i] && i + 1 < sizeof g_mb_align_name; i++) g_mb_align_name [i] = x [i]; g_mb_align_name [i] = 0; }
+		}
+		else if (!vstrncmp (*v, "VLX_THREAD_FAIL=", 16)) {   /* kit 14.1 boot review (TEST ONLY): <name>[:<n>] */
+			const char *x = *v + 16; unsigned i = 0;
+			while (x [i] && x [i] != ':' && i + 1 < sizeof g_thr_fail_name) { g_thr_fail_name [i] = x [i]; i++; }
+			g_thr_fail_name [i] = 0; g_thr_fail_n = x [i] == ':' ? parse_kib (x + i + 1) : 1;
+		}
 		else if (!vstrncmp (*v, "VLX_AVC_CHECK=", 14)) g_avc_check = (*v) [14] != '0';                 /* kit #13 bootc: the decoder's work-area rule */
 		else if (!vstrncmp (*v, "VLX_AVC_LIB_KIB=", 16)) g_avc_lib_kib = parse_kib (*v + 16);          /* kit #9 device */
 		else if (!vstrncmp (*v, "VLX_SUSPEND_CLK=", 16)) g_susp_clk = (*v) [16] == '1';                /* kit #9 device (review: default 0) */

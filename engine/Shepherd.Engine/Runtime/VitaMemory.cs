@@ -71,8 +71,11 @@ public static class VitaMemory
     {
         Log.Info($"[vitamem] parts: saves={Saves} newtonsoft={Newtonsoft} scans={Scans} builtin={Builtin} i2={I2} pool={Pool} bootgc={BootGc}; boxes={Shepherd.Assets.PackReader.ShareBoxes} keys={Shepherd.Assets.PackReader.ShareKeys} atlas={AtlasCache} lazytext={LazyText} alpha8={Alpha8} (SHEPHERD_VITA_MEM=no<part> turns one off)");
         if (SpineReadShare.ModeLine() is { } spine) Log.Info(spine);   // kit6 mem L1
+        if (SpineReadOnce.ModeLine() is { } once) Log.Info(once);     // kit 14.1 spine: read once
+        if (SpineBake.ModeLine() is { } bake) Log.Info(bake);         // kit 14.2 spine: pre-parsed Spine data
         if (SpineLazySkins.ModeLine() is { } lazy) Log.Info(lazy);     // kit #7 spine L2
         if (SpineClipNative.ModeLine() is { } clip) Log.Info(clip);    // kit #7 spine native clipping
+        if (ThreadStacks.ModeLine() is { } stk) Log.Info(stk);         // kit 14.3 mem (c): the engine's thread stacks (a line only under the test set SHEPHERD_STACKS=k143)
         if (Saves) SeedSaveStreams();
     }
 

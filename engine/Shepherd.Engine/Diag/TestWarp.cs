@@ -36,6 +36,8 @@ namespace Shepherd.Engine.Diag;
 /// own scene changes call: e.g. BufferScene -> Dungeon Ratau Home / Hub-Shore).
 /// SHEPHERD_TEST_SAVE=&lt;frame&gt;: the game's own SaveAndLoad.Save() into the current slot of the run's sandbox persistent folder (a
 /// fresh-built test save, e.g. for a Continue route; it saves only when the game's AllowSaving / DisableSaving allow it).</item>
+/// <item>Kit 14.2 gate (Diag/TestProbe.cs, game-neutral): SHEPHERD_TEST_PROBE + SHEPHERD_TEST_PROBE_SPEC (read-only state lines of the objects a spec
+/// file names) and SHEPHERD_TEST_DTREPLAY (a device run's recorded frame times replayed on the frame clock).</item>
 /// </list></summary>
 [ProfileOnly]   // reads no property-bag key; log text only
 public static class TestWarp
@@ -56,7 +58,7 @@ public static class TestWarp
     static readonly (int frame, string arg) SceneGo = FrameArg(Environment.GetEnvironmentVariable("SHEPHERD_TEST_SCENE"));
     static readonly int SaveAt = int.TryParse(Environment.GetEnvironmentVariable("SHEPHERD_TEST_SAVE"), out var sv) ? sv : -1;
     static readonly bool Asked = QsFrame >= 0 || Door.frame >= 0 || DumpAt.frame >= 0 || Fol.frame >= 0 || WatchEvery > 0 || Off.frame >= 0
-        || UncoverAt >= 0 || RoomAt.Count > 0 || SceneGo.frame >= 0 || SaveAt >= 0;
+        || UncoverAt >= 0 || RoomAt.Count > 0 || SceneGo.frame >= 0 || SaveAt >= 0 || TestProbe.Asked || TestDtReplay.Asked;
     static int _coverDeadline = -1;
     /// <summary>Why the hooks are refused (null: they may run): the Vita host, or a save root that looks real.</summary>
     static readonly string Refusal = !Asked ? null
@@ -88,6 +90,8 @@ public static class TestWarp
 
     public static void Before(int frame)
     {
+        if (TestDtReplay.Asked) TestDtReplay.Before(frame);   // kit 14.2 gate: the recorded frame times, before Lifecycle.Frame reads the clock
+        if (TestProbe.Asked) Run("probe", () => TestProbe.Before(frame));
         if (frame == QsFrame) Run("quickstart", QuickStart);
         if (frame == Door.frame) Run("door", DoorGo);
         if (frame == DumpAt.frame) Run("dump", Dump);

@@ -23,6 +23,10 @@ public static class K12UiDump
         return (f, string.IsNullOrEmpty(name) ? null : name);
     }
     static readonly string TexDir = Environment.GetEnvironmentVariable("SHEPHERD_K12_UIDUMP_TEX") is { Length: > 0 } td ? td : null;
+    /// <summary>Kit 14.1 looks: SHEPHERD_K12_UIDUMP_SHADERS=&lt;prefix&gt;,... -- more shader-name prefixes whose UI materials are listed with
+    /// their properties, and whose own textures go to SHEPHERD_K12_UIDUMP_TEX (a work dir's script names them: none by default).</summary>
+    static readonly string[] MatPrefixes = Environment.GetEnvironmentVariable("SHEPHERD_K12_UIDUMP_SHADERS") is { Length: > 0 } sp ? sp.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : Array.Empty<string>();
+    static bool Listed(string shader) { foreach (var p in MatPrefixes) if (shader.StartsWith(p, StringComparison.Ordinal)) return true; return false; }
     static readonly string[] Props = { "_Stencil", "_StencilComp", "_StencilOp", "_StencilReadMask", "_StencilWriteMask", "_ColorMask", "_UseUIAlphaClip" };
 
     static readonly (int frame, string[] terms) Loc = ParseLoc(Environment.GetEnvironmentVariable("SHEPHERD_K12_LOCDUMP"));
@@ -96,6 +100,9 @@ public static class K12UiDump
         var comps = string.Join(",", go.Components.Where(c => c is not NTransform).Select(c => c is NMono m ? (m.Managed?.GetType().Name ?? "?") + (m.Enabled ? "" : "(off)") : c.GetType().Name));
         Log.Info($"[k12 uidump] {pad}{go.Name} [{comps}]");
         foreach (var c in go.Components)
+            if (c is NBehaviour cb && cb.Managed is Canvas)   // kit 14.1 looks: a canvas's render mode, camera and sort (Unity draws a camera-space canvas before that camera's image effects, an overlay canvas after them)
+                Log.Info($"[k12 uidump] {pad}  Canvas renderMode={cb.Get("renderMode") ?? "0 (unset)"} worldCamera='{(cb.Get("worldCamera") as UnityEngine.Object)?.name}' planeDistance={cb.Get("planeDistance")} sortingOrder={cb.Get("sortingOrder")} overrideSorting={cb.Get("overrideSorting")} root={(Impl.RenderIcalls.RootCanvasOf(go) == cb)}");
+        foreach (var c in go.Components)
         {
             if (c is NMono m && m.Managed is UnityEngine.UI.Mask mk) Log.Info($"[k12 uidump] {pad}  Mask enabled={m.Enabled} showMaskGraphic={mk.showMaskGraphic}");
             if (c is NMono im && im.Managed is UnityEngine.UI.Image img)
@@ -124,8 +131,14 @@ public static class K12UiDump
             Log.Info($"[k12 uidump] {pad}  CR cull={cr.Cull} v={cr.Pos.Length} i={cr.Idx.Length} world=({x0:F1},{y0:F1})-({x1:F1},{y1:F1}) uv=({u0:F3},{v0:F3})-({u1:F3},{v1:F3}) color={cr.Color} alpha={Impl.RenderIcalls.UiAlpha(cr.Go):F3} tex={cr.Texture?.Name}({cr.Texture?.Width}x{cr.Texture?.Height} fmt {cr.Texture?.Format} filt {cr.Texture?.FilterMode} wrap {cr.Texture?.WrapMode}) mats={cr.MaterialCount} shader='{mat?.ShaderName}' kw=[{(mat != null ? string.Join(",", mat.Keywords) : "")}] {props} rectClip={cr.RectClipping}");
         }
         foreach (var c in go.Components)
-            if (c is NCanvasRenderer cr2 && !cr2.Destroyed && cr2.Materials.Length > 0 && cr2.Materials[0] is { } m2 && (m2.ShaderName.StartsWith("COTL/") || m2.ShaderName.StartsWith("Watercolor/")))
-                Log.Info($"[k12 uidump] {pad}  material '{m2.Name}' state {m2.Shader?.State} props: " + string.Join(" ", m2.P.Select(kv => $"{Impl.ShaderIds.Name(Math.Abs(kv.Key)) ?? kv.Key.ToString()}{(kv.Key < 0 ? "_ST" : "")}={(kv.Value is NTexture tx ? "tex:" + tx.Name + $"({tx.Width}x{tx.Height} wrap {tx.WrapMode})" : kv.Value is UnityEngine.Object uo ? "obj:" + uo.name : kv.Value)}")));
+            if (c is NCanvasRenderer cr2 && !cr2.Destroyed && cr2.Materials.Length > 0 && cr2.Materials[0] is { } m2 && (m2.ShaderName.StartsWith("COTL/") || m2.ShaderName.StartsWith("Watercolor/") || Listed(m2.ShaderName)))
+            {
+                if (TexDir != null && Listed(m2.ShaderName))   // kit 14.1 looks: a listed material's own textures too (SHEPHERD_K12_UIDUMP_SHADERS)
+                    foreach (var kv in m2.P)
+                        if (kv.Key > 0 && kv.Value != null && (kv.Value as NTexture ?? (kv.Value is UnityEngine.Texture ? Impl.RenderIcalls.Tex(kv.Value) : null)) is { } tx2 && tx2.Width <= 2048 && tx2.Height <= 2048 && Render.RenderKit.Pixels(tx2, keep: false) is { } px2)
+                        { Directory.CreateDirectory(TexDir); Render.Png.Write(Path.Combine(TexDir, $"{m2.Name.Replace('/', '_')}-{Impl.ShaderIds.Name(kv.Key)}-{tx2.Name}.png"), tx2.Width, tx2.Height, px2); }
+                Log.Info($"[k12 uidump] {pad}  material '{m2.Name}' state {m2.Shader?.State} props: " + string.Join(" ", m2.P.Select(kv => $"{Impl.ShaderIds.Name(Math.Abs(kv.Key)) ?? kv.Key.ToString()}{(kv.Key < 0 ? "_ST" : "")}={((kv.Value as NTexture ?? (kv.Value is UnityEngine.Texture ? Impl.RenderIcalls.Tex(kv.Value) : null)) is { } tx ? "tex:" + tx.Name + $"({tx.Width}x{tx.Height} wrap {tx.WrapMode} filt {tx.FilterMode} fmt {tx.Format})" : kv.Value is UnityEngine.Object uo ? "obj:" + uo.name : kv.Value)}")));
+            }
         foreach (var ch in go.Transform.Children) Walk(ch.Go, depth + 1);
     }
 }

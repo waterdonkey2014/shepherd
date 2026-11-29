@@ -138,6 +138,10 @@ public sealed class ObjectTable : IReadOnlyList<ObjectInfo>
     internal readonly int Id = Interlocked.Increment(ref s_ids);
     readonly byte[] _toc;
     readonly int _base;          // byte offset of the first record
+    readonly int _stride;        // kit 14.4 mem: a record's bytes: 32 (the pack TOC's layout, a loose file's rows), 20 (CompactToc's)
+    readonly int[] _cls;         // kit 14.4 mem: the compact form's class ids by index (null: the 32-byte layout)
+    readonly PackedToc _pk;      // kit 15 mem: the pack's bit-packed index (null: _toc's 32- or 20-byte records); _first = this file's first record in it
+    readonly int _first;
     readonly long _bias;         // added to every record's offset (the pack's payload offset; 0 for a loose file)
     readonly bool _loose;        // a loose file: TypeIndex = the last word, Type = the file's type list
     readonly List<SerializedType> _types;           // loose files
@@ -154,10 +158,13 @@ public sealed class ObjectTable : IReadOnlyList<ObjectInfo>
     /// <summary>The largest record end (ByteStart + ByteSize).</summary>
     public long MaxEnd { get; }
 
-    ObjectTable(byte[] toc, int first, int count, long bias, bool loose, List<SerializedType> types, Func<int, SerializedType> typeOfClass)
+    ObjectTable(byte[] toc, int first, int count, long bias, bool loose, List<SerializedType> types, Func<int, SerializedType> typeOfClass, int[] cls = null, PackedToc pk = null)
     {
-        _toc = toc; _base = checked(first * 32); Count = count; _bias = bias; _loose = loose; _types = types; _typeOfClass = typeOfClass;
-        if ((long)_base + (long)count * 32 > toc.Length) throw new InvalidDataException($"object table: {count} records from {first} do not fit a {toc.Length}-byte table");
+        _pk = loose ? null : pk; _first = first;
+        _cls = loose || _pk != null ? null : cls; _stride = _pk != null ? 0 : _cls != null ? CompactBytes : 32;
+        _toc = toc; _base = checked(first * _stride); Count = count; _bias = bias; _loose = loose; _types = types; _typeOfClass = typeOfClass;
+        if (_pk != null) { if (first < 0 || (long)first + count > _pk.Count) throw new InvalidDataException($"object table: {count} records from {first} do not fit a {_pk.Count}-record packed index"); }
+        else if ((long)_base + (long)count * _stride > toc.Length) throw new InvalidDataException($"object table: {count} records from {first} do not fit a {toc.Length}-byte table");
         long prev = long.MinValue, total = 0, maxEnd = 0;
         bool asc = true;
         for (int i = 0; i < count; i++)
@@ -187,8 +194,60 @@ public sealed class ObjectTable : IReadOnlyList<ObjectInfo>
     }
 
     /// <summary>A pack file's table: the pack TOC's records [first, first + count), offsets relative to <paramref name="payloadOffset"/>.</summary>
-    internal static ObjectTable FromPackToc(byte[] toc, int first, int count, long payloadOffset, Func<int, SerializedType> typeOfClass) =>
-        new(toc, first, count, payloadOffset, false, null, typeOfClass);
+    internal static ObjectTable FromPackToc(byte[] toc, int first, int count, long payloadOffset, Func<int, SerializedType> typeOfClass, int[] cls = null) =>
+        new(toc, first, count, payloadOffset, false, null, typeOfClass, cls);
+    /// <summary>Kit 15 mem: a pack file's table over the pack's bit-packed index (<see cref="PackedToc"/>).</summary>
+    internal static ObjectTable FromPacked(PackedToc pk, int first, int count, long payloadOffset, Func<int, SerializedType> typeOfClass) =>
+        new(null, first, count, payloadOffset, false, null, typeOfClass, null, pk);
+
+    // ---- kit 14.4 mem (vita/notes/kit14-4-mem.md): the pack's object index in a compact form ----
+    // The pack TOC keeps 32 bytes an object (i64 pathId, u64 offset, u32 size, i32 classId, u16 file, u16 typeIndex, u32 0); a pack file's
+    // table reads pathId, offset, size, classId and typeIndex only (the file is the table's own slice; the last word is a loose file's). The
+    // compact form keeps those five in 20 bytes -- i64 pathId, u32 offset, u32 size, u16 class index (into a table of the pack's class ids,
+    // in the order first seen), u16 typeIndex -- when every offset fits 32 bits and the pack has at most 65,536 class ids; each record is read
+    // back and compared field by field before the form is used (any difference: the 32-byte form, a note says why). N objects: 32 N -> 20 N
+    // bytes. SHEPHERD_K144_TOC=0 (blanks around the value ignored): the 32-byte form (kit 14.3).
+    // Verify round: one pass writes (the bytes stored directly: BinaryPrimitives' Write* were run by the interpreter on the Vita, a call per
+    // object -- VLX's aot-learn record) and one pass reads back; the [k144] line gives the time.
+    internal const int CompactBytes = 20;
+    public static readonly bool CompactPack = (Environment.GetEnvironmentVariable("SHEPHERD_K144_TOC") ?? "").Trim() != "0";
+    /// <summary>What the last <see cref="CompactToc"/> did (the [k144] end line).</summary>
+    public static string CompactNote = "the pack's object index: no pack opened";
+    internal static byte[] CompactToc(ReadOnlySpan<byte> src, int n, out int[] classes)
+    {
+        classes = null; long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        var ids = new Dictionary<int, int>(); var order = new List<int>();
+        var d = new byte[checked(n * CompactBytes)];
+        for (int i = 0; i < n; i++)   // the five fields into 20 bytes (little-endian, byte by byte)
+        {
+            var e = src.Slice(i * 32, 32); int o = i * CompactBytes;
+            ulong off = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(e[8..]);
+            if (off > uint.MaxValue) { CompactNote = $"the pack's object index kept in its 32-byte form (SHEPHERD_K144_TOC): object {i}'s offset {off} needs more than 32 bits"; return null; }
+            int c = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(e[20..]);
+            if (!ids.ContainsKey(c)) { if (order.Count == 65536) { CompactNote = "the pack's object index kept in its 32-byte form (SHEPHERD_K144_TOC): more than 65,536 class ids"; return null; } ids[c] = order.Count; order.Add(c); }
+            int ci = ids[c];
+            e[..8].CopyTo(d.AsSpan(o, 8));                                                                       // pathId
+            d[o + 8] = (byte)off; d[o + 9] = (byte)(off >> 8); d[o + 10] = (byte)(off >> 16); d[o + 11] = (byte)(off >> 24);   // offset (u32)
+            d[o + 12] = e[16]; d[o + 13] = e[17]; d[o + 14] = e[18]; d[o + 15] = e[19];                        // size
+            d[o + 16] = (byte)ci; d[o + 17] = (byte)(ci >> 8);                                                 // class index (u16)
+            d[o + 18] = e[26]; d[o + 19] = e[27];                                                              // typeIndex
+        }
+        var cls = order.ToArray();
+        for (int i = 0; i < n; i++)   // the read-back: every field as the table's readers will read it, against the 32-byte record
+        {
+            var e = src.Slice(i * 32, 32); var o = new ReadOnlySpan<byte>(d, i * CompactBytes, CompactBytes);
+            if (System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(o) != System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(e)
+                || (long)System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(o[8..]) != System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(e[8..])
+                || System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(o[12..]) != System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(e[16..])
+                || cls[System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(o[16..])] != System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(e[20..])
+                || System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(o[18..]) != System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(e[26..]))
+            { CompactNote = $"the pack's object index kept in its 32-byte form (SHEPHERD_K144_TOC): object {i} read back differently"; return null; }
+        }
+        classes = cls;
+        double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        CompactNote = $"the pack's object index compact: {n:N0} objects x {CompactBytes} B = {(long)n * CompactBytes / 1024:N0} KiB (the 32-byte form {(long)n * 32 / 1024:N0} KiB), {cls.Length} class ids; every record read back equal; made + checked in {ms:F0} ms";
+        return d;
+    }
 
     /// <summary>A loose file's table: <paramref name="count"/> records the parser wrote with <see cref="WriteRow"/> (the TOC layout).</summary>
     internal static ObjectTable FromRows(byte[] rows, int count, List<SerializedType> types) => new(rows, 0, count, 0, true, types, null);
@@ -229,12 +288,19 @@ public sealed class ObjectTable : IReadOnlyList<ObjectInfo>
         return a;
     }
 
-    long PathIdRaw(int i) => System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * 32, 8));
-    long ByteStartRaw(int i) => _bias + System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * 32 + 8, 8));
-    uint ByteSizeRaw(int i) => System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * 32 + 16, 4));
-    int ClassIdRaw(int i) => System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * 32 + 20, 4));
+    // (kit 14.4 mem: _stride 32 or the compact form's 20; with the compact form the offset is a u32, the class an index into _cls, typeIndex at 18)
+    // (kit 15 mem: _pk = the pack's bit-packed index, read by the record's place in the pack, _first + i)
+    long PathIdRaw(int i) => _pk != null ? _pk.PathId(_first + i) : System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * _stride, 8));
+    long ByteStartRaw(int i) => _bias + (_pk != null ? _pk.Offset(_first + i)
+                                       : _cls != null ? System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * _stride + 8, 4))
+                                                      : System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * 32 + 8, 8)));
+    uint ByteSizeRaw(int i) => _pk != null ? _pk.Size(_first + i) : System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * _stride + (_cls != null ? 12 : 16), 4));
+    int ClassIdRaw(int i) => _pk != null ? _pk.ClassId(_first + i)
+                           : _cls != null ? _cls[System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * _stride + 16, 2))]
+                                          : System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * 32 + 20, 4));
     int TypeIndexRaw(int i) => _loose ? System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * 32 + 28, 4))
-                                      : System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * 32 + 26, 2));
+                             : _pk != null ? _pk.TypeIndex(_first + i)
+                                      : System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(new ReadOnlySpan<byte>(_toc, _base + i * _stride + (_cls != null ? 18 : 26), 2));
     SerializedType TypeRaw(int i) => _loose ? _types[TypeIndexRaw(i)] : _typeOfClass(ClassIdRaw(i));
 
     internal long PathId(int i) => _mat != null ? _mat[i].PathId : PathIdRaw(i);
@@ -292,6 +358,163 @@ public sealed class ObjectTable : IReadOnlyList<ObjectInfo>
         public void Reset() => _i = -1;
         public void Dispose() { }
     }
+}
+
+/// <summary>Kit 15 mem (vita/notes/kit15-mem.md, the ledger row "The data file's index kept compressed, read in pieces"): the pack's object index
+/// bit-packed. The pack TOC's 148,788 records (32 B each on the card; kit 14.4's compact form 20 B in RAM, 2,906 KiB) are read in blocks of
+/// <see cref="B"/>: each block keeps its smallest path id, offset and size and the bit widths of its records' differences from them; a record is
+/// (path id - base, offset - base, size - base, class index, type index) in those widths, at a fixed place in the block -- so every field of every
+/// record is read directly by its place (no scan, no cache, any thread: the arrays are never written after the constructor). Exact: the
+/// constructor reads every record back and compares the five fields with its 32-byte record before the form is used (any difference, an
+/// offset over 32 bits, more than 65,536 class ids or a type index over 16 bits: null, and the reader keeps kit 14.4's compact form; the note
+/// says why). Path ids are differences in unsigned 64-bit arithmetic (a block may span two files: any order is fine). SHEPHERD_K15_TOC=0 (or the
+/// track master SHEPHERD_K15_MEM=0; blanks ignored) = kit 14.4's 20-byte form.</summary>
+public sealed class PackedToc
+{
+    public static readonly bool On = (Environment.GetEnvironmentVariable("SHEPHERD_K15_TOC") ?? "").Trim() != "0" && (Environment.GetEnvironmentVariable("SHEPHERD_K15_MEM") ?? "").Trim() != "0";
+    public const int B = 16;
+    /// <summary>Test only, SHEPHERD_K15_TOC=negctl: the check's negative control (one bit of record 1000 flipped after it is written: the read-back must
+    /// refuse the packed form and the reader keep kit 14.4's).</summary>
+    static readonly bool NegCtl = (Environment.GetEnvironmentVariable("SHEPHERD_K15_TOC") ?? "").Trim() == "negctl";
+    public static string Note = "the pack's packed object index: no pack opened";
+    public readonly int Count;
+    readonly long[] _pid;      // per block: the smallest path id
+    readonly uint[] _off, _size;   // per block: the smallest offset, size
+    readonly int[] _bit;       // per block: its first record's bit in _d
+    readonly int[] _w;         // per block: the widths, path id | offset << 7 | size << 13 (bits)
+    readonly int[] _cls;       // class ids by index
+    readonly byte _wc, _wt;    // the class index's and the type index's widths (the whole pack)
+    readonly uint[] _d;        // the records' bits in 32-bit words (little-endian bit order), + 2 words of zeros at the end
+    public long Bytes => _d.LongLength * 4 + _pid.LongLength * 8 + (_off.LongLength + _size.LongLength + _bit.LongLength + _w.LongLength + _cls.LongLength) * 4;
+
+    PackedToc(int n, long[] pid, uint[] off, uint[] size, int[] bit, int[] w, int[] cls, byte wc, byte wt, uint[] d)
+    { Count = n; _pid = pid; _off = off; _size = size; _bit = bit; _w = w; _cls = cls; _wc = wc; _wt = wt; _d = d; }
+
+    static int Width(ulong v) { int b = 0; while (v != 0) { b++; v >>= 1; } return b; }
+
+    /// <summary>The packed form of <paramref name="n"/> 32-byte pack TOC records (i64 pathId, u64 offset, u32 size, i32 classId, u16 file, u16
+    /// typeIndex, u32 0), checked record by record; null (and <see cref="Note"/> says why) when it cannot hold them exactly. Two passes: the class
+    /// table, then per block of 16 the bases and widths, the records written, and the block read back at once (its 512 source bytes still in the
+    /// cache) through the readers' own position rule and <see cref="Get"/>.</summary>
+    public static PackedToc Make(ReadOnlySpan<byte> src, int n)
+    {
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        int nb = (n + B - 1) / B;
+        var ids = new Dictionary<int, int>(); var order = new List<int>(); int maxTi = 0;
+        var ci = new int[n];   // each record's class index (the class table in the order first seen)
+        var pidB = new long[nb]; var offB = new uint[nb]; var sizeB = new uint[nb]; var bit = new int[nb]; var w = new int[nb];
+        int lastC = 0, lastI = -1;
+        for (int k = 0; k < nb; k++)
+        {   // pass 1, per block: the bases (the smallest values) and the widths of the largest unsigned differences; the class table; the type index's width
+            int lo = k * B, hi = Math.Min(lo + B, n);
+            long pmin = long.MaxValue, pmax = long.MinValue; uint omin = uint.MaxValue, omax = 0, smin = uint.MaxValue, smax = 0;
+            for (int i = lo; i < hi; i++)
+            {
+                int o = i * 32;
+                if (src[o + 12] != 0 || src[o + 13] != 0 || src[o + 14] != 0 || src[o + 15] != 0) { Note = $"the pack's object index not packed (SHEPHERD_K15_TOC): object {i}'s offset needs more than 32 bits -- kit 14.4's form"; return null; }
+                long p = Rd64(src, o); uint of = Rd32(src, o + 8), z = Rd32(src, o + 16);
+                if (p < pmin) pmin = p; if (p > pmax) pmax = p; if (of < omin) omin = of; if (of > omax) omax = of; if (z < smin) smin = z; if (z > smax) smax = z;
+                int c = (int)Rd32(src, o + 20);
+                if (lastI < 0 || c != lastC)
+                {
+                    if (!ids.TryGetValue(c, out lastI)) { if (order.Count == 65536) { Note = "the pack's object index not packed (SHEPHERD_K15_TOC): more than 65,536 class ids -- kit 14.4's form"; return null; } lastI = order.Count; ids[c] = lastI; order.Add(c); }
+                    lastC = c;
+                }
+                ci[i] = lastI;
+                int ti = src[o + 26] | src[o + 27] << 8; if (ti > maxTi) maxTi = ti;
+            }
+            pidB[k] = pmin; offB[k] = omin; sizeB[k] = smin;
+            w[k] = Width(unchecked((ulong)pmax - (ulong)pmin)) | Width(omax - omin) << 7 | Width(smax - smin) << 13;
+        }
+        var cls = order.ToArray();
+        byte wc = (byte)Width((ulong)Math.Max(cls.Length - 1, 0)), wt = (byte)Width((ulong)maxTi);
+        long bits = 0;
+        for (int k = 0; k < nb; k++)
+        {   // each block's first bit
+            int rec = (w[k] & 127) + (w[k] >> 7 & 63) + (w[k] >> 13 & 63) + wc + wt, cnt = Math.Min(B, n - k * B);
+            if (bits > int.MaxValue - (long)rec * cnt) { Note = "the pack's object index not packed (SHEPHERD_K15_TOC): over 2^31 bits -- kit 14.4's form"; return null; }
+            bit[k] = (int)bits; bits += (long)rec * cnt;
+        }
+        var d = new uint[checked((int)((bits + 31) / 32) + 2)];
+        var t = new PackedToc(n, pidB, offB, sizeB, bit, w, cls, wc, wt, d);
+        for (int k = 0; k < nb; k++)
+        {   // pass 2, per block: the records written, then the block read back at once (its 512 source bytes still in the cache)
+            int lo = k * B, hi = Math.Min(lo + B, n), wk = w[k], wp = wk & 127, wo = wk >> 7 & 63, ws = wk >> 13 & 63;
+            long pmin = pidB[k]; uint omin = offB[k], smin = sizeB[k]; long pos = bit[k];
+            for (int i = lo; i < hi; i++)
+            {
+                int o = i * 32;
+                Put(d, pos, wp, unchecked((ulong)Rd64(src, o) - (ulong)pmin)); pos += wp;
+                if (wo != 0) Put32(d, pos, wo, Rd32(src, o + 8) - omin); pos += wo;
+                if (ws != 0) Put32(d, pos, ws, Rd32(src, o + 16) - smin); pos += ws;
+                if (wc != 0) Put32(d, pos, wc, (uint)ci[i]); pos += wc;
+                if (wt != 0) Put32(d, pos, wt, (uint)(src[o + 26] | src[o + 27] << 8)); pos += wt;
+            }
+            if (NegCtl && lo <= 1000 && 1000 < hi) { long q = t.RecBit(1000, out _); d[q >> 5] ^= 1u << (int)(q & 31); }   // (test only)
+            for (int i = lo; i < hi; i++)
+            {   // the read-back: the record's place by the readers' own rule (RecBit), its five fields by Get, against the 32-byte record
+                int o = i * 32; long q = t.RecBit(i, out _);
+                long rp = unchecked((long)((ulong)pmin + t.Get(q, wp))); q += wp;
+                uint rof = omin + t.Get32(q, wo); q += wo;
+                uint rz = smin + t.Get32(q, ws); q += ws;
+                int rc = cls[(int)t.Get32(q, wc)]; q += wc;
+                int rti = (int)t.Get32(q, wt);
+                if (rp != Rd64(src, o) || rof != Rd32(src, o + 8) || rz != Rd32(src, o + 16) || rc != (int)Rd32(src, o + 20) || rti != (src[o + 26] | src[o + 27] << 8))
+                { Note = $"the pack's object index not packed (SHEPHERD_K15_TOC): object {i} read back differently -- kit 14.4's form"; return null; }
+            }
+        }
+        double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        Note = $"the pack's object index packed: {n:N0} objects in {nb:N0} blocks of {B} = {t.Bytes / 1024:N0} KiB ({(double)t.Bytes / n:F1} B an object; kit 14.4's 20-byte form {(long)n * 20 / 1024:N0} KiB, the card's 32-byte records {(long)n * 32 / 1024:N0} KiB), {cls.Length} class ids; every record read back equal; made + checked in {ms:F0} ms";
+        return t;
+    }
+
+    static long Rd64(ReadOnlySpan<byte> e, int o) => (long)((ulong)Rd32(e, o) | (ulong)Rd32(e, o + 4) << 32);
+    static uint Rd32(ReadOnlySpan<byte> e, int o) => (uint)(e[o] | e[o + 1] << 8 | e[o + 2] << 16 | e[o + 3] << 24);
+    /// <summary>OR <paramref name="v"/> (fewer than 2^w: the fields never overlap and d starts zero) in at bit <paramref name="p"/>.</summary>
+    static void Put(uint[] d, long p, int w, ulong v)
+    {
+        if (w == 0) return;
+        if (w <= 32) { Put32(d, p, w, (uint)v); return; }
+        int q = (int)(p >> 5), s = (int)(p & 31); ulong lo = v << s;
+        d[q] |= (uint)lo; d[q + 1] |= (uint)(lo >> 32);
+        if (s != 0 && w + s > 64) d[q + 2] |= (uint)(v >> (64 - s));
+    }
+    /// <summary>The same for a field of at most 32 bits, in 32-bit operations (the ARM's own width): every field but some path ids.</summary>
+    static void Put32(uint[] d, long p, int w, uint v)
+    {
+        int q = (int)(p >> 5), s = (int)(p & 31);
+        d[q] |= v << s;
+        if (s != 0 && w + s > 32) d[q + 1] |= v >> (32 - s);
+    }
+    /// <summary><paramref name="w"/> (0..64) bits at bit <paramref name="p"/>: three aligned word reads at most.</summary>
+    ulong Get(long p, int w)
+    {
+        if (w <= 32) return Get32(p, w);
+        var d = _d; int q = (int)(p >> 5), s = (int)(p & 31);
+        ulong v = d[q] | (ulong)d[q + 1] << 32;
+        if (s != 0) v = v >> s | (ulong)d[q + 2] << (64 - s);
+        return w == 64 ? v : v & ((1UL << w) - 1);
+    }
+    /// <summary><paramref name="w"/> (0..32) bits at bit <paramref name="p"/> in 32-bit operations: two aligned word reads at most.</summary>
+    uint Get32(long p, int w)
+    {
+        if (w == 0) return 0;
+        var d = _d; int q = (int)(p >> 5), s = (int)(p & 31);
+        uint v = d[q] >> s;
+        if (s != 0 && w + s > 32) v |= d[q + 1] << (32 - s);
+        return w == 32 ? v : v & ((1u << w) - 1);
+    }
+    /// <summary>Record g's first bit and its block's widths (the readers' one position rule).</summary>
+    long RecBit(int g, out int wk)
+    {
+        int k = g / B; wk = _w[k];
+        return _bit[k] + (long)(g - k * B) * ((wk & 127) + (wk >> 7 & 63) + (wk >> 13 & 63) + _wc + _wt);
+    }
+    public long PathId(int g) { long p = RecBit(g, out int wk); return unchecked((long)((ulong)_pid[g / B] + Get(p, wk & 127))); }
+    public long Offset(int g) { long p = RecBit(g, out int wk); return (long)(_off[g / B] + Get32(p + (wk & 127), wk >> 7 & 63)); }
+    public uint Size(int g) { long p = RecBit(g, out int wk); return _size[g / B] + Get32(p + (wk & 127) + (wk >> 7 & 63), wk >> 13 & 63); }
+    public int ClassId(int g) { long p = RecBit(g, out int wk); return _cls[(int)Get32(p + (wk & 127) + (wk >> 7 & 63) + (wk >> 13 & 63), _wc)]; }
+    public int TypeIndex(int g) { long p = RecBit(g, out int wk); return (int)Get32(p + (wk & 127) + (wk >> 7 & 63) + (wk >> 13 & 63) + _wc, _wt); }
 }
 #endif
 

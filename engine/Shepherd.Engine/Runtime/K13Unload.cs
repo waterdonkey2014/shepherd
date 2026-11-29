@@ -41,6 +41,22 @@ public static class K13Unload
     /// <summary>SHEPHERD_K13_UNLOAD=1 (OPT-IN since the measurements: kit13-walkc.md): the ephemeron test of every asset record inside the covered
     /// collections. Default off: on the Vita (VLX) it released ~200 records on the walk for ~0.5-1.3 s of bookkeeping (VLX) per collection.</summary>
     public static readonly bool On = Master && Assets.Loader.LiveIndex && Environment.GetEnvironmentVariable("SHEPHERD_K13_UNLOAD") == "1";
+    /// <summary>Kit 15 mem (vita/notes/kit15-mem.md, "Let go of the intro as the base loads"): the release inside the covered SCENE-CHANGE collections
+    /// that unload a big scene (1,000 game objects or more: the Main Menu's exit, the intro's exit to the base through the BufferScene) -- Unity's
+    /// own unload at every non-additive scene load, at a loading screen the player cannot walk back through -- and not inside the game's covered
+    /// Resources.UnloadUnusedAssets calls (its room changes: rooms the player can walk back into) nor where only the small BufferScene / QuoteScreen
+    /// goes (MEASURED-M: 0 records released there, ~80 ms of bookkeeping each). OPT-IN (SHEPHERD_K15_UNLOAD=1 or SHEPHERD_K13_UNLOAD=scene): on the
+    /// Vita build it released 196 asset records at the Main Menu's exit (the Mac's CoreCLR engine: 7,377) for 640 + 290 ms of VLX bookkeeping and a
+    /// heap 2.5 MiB higher after that collection (VLX m98d vs m98r0, vita/notes/kit15-mem.md section 3) -- no gain on kit 15's walk; the base's exit
+    /// (kit 16) is where it is to be measured. SHEPHERD_K13_UNLOAD=1 = kit 13's (every covered collection), =0 = none.</summary>
+    /// Kit 15.1 (owner 28 Nov, the base): ON by default. Mac, the intro's route into the base on the Vita pack: 288 MiB total (32-bit + SGen) with
+    /// it off, 262 with it on, 247 with it on and the lighting renderer list dropped (DropStaleMaskList): 61,234 asset records released at the
+    /// intro's exit. SHEPHERD_K15_UNLOAD=0 = kit 15 (off).
+    public static readonly bool SceneOnly = Master && Assets.Loader.LiveIndex && !On && Environment.GetEnvironmentVariable("SHEPHERD_K13_UNLOAD") is var k13u
+        && (k13u == "scene" || (string.IsNullOrEmpty(k13u) && K15Mem.Master && (Environment.GetEnvironmentVariable("SHEPHERD_K15_UNLOAD") ?? "").Trim() != "0"));   // (kit 15.1: ON by default -- see below)
+    /// <summary>The release can run in this start (kit 13's mode or kit 15's scene-change mode).</summary>
+    public static bool Active => On || SceneOnly;
+    public static int SceneReleases;
     static readonly bool ByKind = Environment.GetEnvironmentVariable("SHEPHERD_K13_UNLOAD_LOG") == "1";
     /// <summary>Test only (vlx): SHEPHERD_K13_UNLOAD_MIDGC=1 makes a full collection halfway through the detach loop -- the window a collection
     /// started by another thread's allocation (or by this loop's own) can land in; with the array armed first it must change nothing (the same
@@ -59,14 +75,17 @@ public static class K13Unload
 
     static readonly HashSet<SerializedFile> SceneFiles = new();
     /// <summary>Loader.InstantiateCore: a scene file (its records belong to a scene, never to the assets).</summary>
-    public static void NoteSceneFile(SerializedFile f) { if (On && f != null) SceneFiles.Add(f); }
+    public static void NoteSceneFile(SerializedFile f) { if (Active && f != null) SceneFiles.Add(f); }
 
     /// <summary>A full collection (the callers' GC.Collect). With the row on, the release of unreached assets happens inside it. Returns a short
     /// note for the caller's log line (null with the row off).</summary>
-    public static string Collect()
+    public static string Collect() => Collect(false);
+    /// <summary><paramref name="sceneChange"/>: the covered scene-change cleanup of a big scene (Icalls/BundleIcalls.cs) -- kit 15's scene-only release runs there.</summary>
+    public static string Collect(bool sceneChange)
     {
         if (Stale) { AnimPurged += Anim.AnimatorRuntime.K13Purge(); DropStale(); }   // (kit #13 walkc: the caches' destroyed records -- before the collection)
-        if (!On) { GC.Collect(); return null; }
+        if (!On && !(SceneOnly && sceneChange)) { K15Dead.Collect(); return null; }   // (kit 15 memdive: the collection, with the run-time ScriptableObjects' release inside it -- Runtime/K15Dead.cs)
+        if (!On) SceneReleases++;
         if (!Objects.SlotsExact) { GC.Collect(); return " [k13 unload: skipped -- a record was bound twice (the slot mirror is not exact)]"; }
         var sw = Stopwatch.StartNew();
         // 1. the candidates (ById's order)
@@ -114,7 +133,7 @@ public static class K13Unload
             // 3. the collection
             if (ArmLate) tie.Arm();
             gsw.Start();
-            GC.Collect();
+            K15Dead.Collect();   // (kit 15 memdive: + the run-time ScriptableObjects' release, Runtime/K15Dead.cs)
             gsw.Stop();
             tie.KeepAlive();
         }
@@ -173,6 +192,37 @@ public static class K13Unload
             if (_postLayer != null && !typeof(NObj).IsAssignableFrom(_postLayer.FieldType)) _postLayer = null;
         }
         if (_postLayer != null && _postLayer.GetValue(null) is NObj { Destroyed: true }) { _postLayer.SetValue(null, null); StaleDropped++; }
+        DropStaleMaskList();
+    }
+
+    /// <summary>Kit 15.1 (owner 28 Nov, the base): the lighting pass's renderer list (Derived Render/StencilLighting._maskList, a cache of the
+    /// world renderers on the light camera's layers, re-listed only when that pass next runs and the registry's version moved) kept a left
+    /// scene's renderers -- and through them that scene's whole object graph -- alive until the next lighting pass: the Mac's holder walk charged
+    /// 50,733 kept asset records to it at the intro's exit to the base. With a destroyed entry in it, the list is emptied and its version reset,
+    /// so the next pass re-lists from the registry (what it does anyway after any registry change): exact, no frame differs.
+    /// SHEPHERD_K151_MASKDROP=0 = kit 15 (the list kept). Looked up by name (no Derived change); absent = nothing to do.</summary>
+    static readonly bool MaskDrop = Environment.GetEnvironmentVariable("SHEPHERD_K151_MASKDROP") != "0";
+    static FieldInfo _maskList, _maskVer; static bool _maskLooked; public static int MaskListsDropped;
+    static void DropStaleMaskList()
+    {
+        if (!MaskDrop) return;
+        if (!_maskLooked)
+        {
+            _maskLooked = true;
+            foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+                if (a.GetName().Name == "Shepherd.Engine.Derived")
+                {
+                    var t = a.GetType("Shepherd.Engine.Derived.Render.StencilLighting");
+                    _maskList = t?.GetField("_maskList", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+                    _maskVer = t?.GetField("_maskVer", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+                }
+            if (_maskList != null && !typeof(System.Collections.Generic.List<NComponent>).IsAssignableFrom(_maskList.FieldType)) _maskList = null;
+            if (_maskVer != null && _maskVer.FieldType != typeof(int)) _maskVer = null;
+        }
+        if (_maskList?.GetValue(null) is not System.Collections.Generic.List<NComponent> list || list.Count == 0) return;
+        bool dead = false; foreach (var c in list) if (c.Destroyed) { dead = true; break; }
+        if (!dead) return;
+        list.Clear(); _maskVer?.SetValue(null, -1); MaskListsDropped++;
     }
 
     /// <summary>The ephemerons for one collection. On Mono (the Vita) ONE array of the runtime's own ephemeron entries, registered once
@@ -180,7 +230,7 @@ public static class K13Unload
     /// small ephemeron array per entry -- 54,710 of them in one release (`SHEPHERD_K10_CENSUS`), each processed on its own by sgen -- so the
     /// collection took ~9x as long and their arrays stayed until the next collection. Where the runtime has no such entry point (CoreCLR on
     /// the Mac) a ConditionalWeakTable, as before. Either way: entry i's value lives while its key does.</summary>
-    sealed class Tie
+    internal sealed class Tie
     {
         static readonly Type EphT = typeof(object).Assembly.GetType("System.Runtime.Ephemeron");
         const BindingFlags EF = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
@@ -245,7 +295,7 @@ public static class K13Unload
     static readonly HashSet<Type> _ok = new(), _no = new();
     /// <summary>A managed type whose objects may go without a call: no finalizer (it would run on a released object), and for a
     /// ScriptableObject no OnDisable / OnDestroy (Unity calls them when it unloads one; the release cannot).</summary>
-    static bool TypeOk(Type t)
+    internal static bool TypeOk(Type t)
     {
         if (_ok.Contains(t)) return true;
         if (_no.Contains(t)) return false;
@@ -279,6 +329,6 @@ public static class K13Unload
     /// <summary>Loader.LiveRemove: a released asset's key left the live-record list (its tombstone stays in ById).</summary>
     public static void Forget(int pos) { if (_resAt.TryGetValue(pos, out var k)) { _resAt.Remove(pos); _resFree.Push(k); } }
 
-    public static string Summary() => !Master ? null : !On ? $"[k13] unload: the asset release off (SHEPHERD_K13_UNLOAD=1 turns it on); caches' destroyed records {(Stale ? $"dropped: {AnimPurged} animators' runtimes, {StaleDropped} post-effects layer records" : "kept (SHEPHERD_K13_STALE=0)")}; finished async operations {(Async ? $"let go: {AsyncOps.K13Forgotten}" : "kept (SHEPHERD_K13_ASYNC=0)")}" :
-        $"[k13] unload: {Passes} releases inside the covered collections, {ReleasedTotal} asset records released ({Kept} tests still reached), {Remade} made again with their old id ({RemadeMissed} not), {AnimPurged} destroyed animators' runtimes dropped, {StaleDropped} destroyed records dropped from the post effects' cache, {AsyncOps.K13Forgotten} finished async operations let go{(Async ? "" : " (SHEPHERD_K13_ASYNC=0: kept)")}, tombstones now {Objects.K13Tombs}, live places released {Assets.Loader.K13Holes}; bookkeeping {_ms:F0} ms, the collections themselves {_gcMs:F0} ms";
+    public static string Summary() => !Master ? null : !Active ? $"[k13] unload: the asset release off (SHEPHERD_K13_UNLOAD=1 turns it on everywhere; SHEPHERD_K15_UNLOAD unset / 1 where a big scene is unloaded (kit 15.1 default), 0 = off); caches' destroyed records {(Stale ? $"dropped: {AnimPurged} animators' runtimes, {StaleDropped} post-effects layer records, {MaskListsDropped} lighting renderer lists (kit 15.1; SHEPHERD_K151_MASKDROP=0 = kit 15)" : "kept (SHEPHERD_K13_STALE=0)")}; finished async operations {(Async ? $"let go: {AsyncOps.K13Forgotten}" : "kept (SHEPHERD_K13_ASYNC=0)")}" :
+        $"[k13] unload ({(On ? "kit 13's: every covered collection" : "kit 15's: the covered scene changes only")}): {Passes} releases inside the covered collections, {ReleasedTotal} asset records released ({Kept} tests still reached), {Remade} made again with their old id ({RemadeMissed} not), {AnimPurged} destroyed animators' runtimes dropped, {StaleDropped} destroyed records dropped from the post effects' cache, {MaskListsDropped} lighting renderer lists emptied (kit 15.1), {AsyncOps.K13Forgotten} finished async operations let go{(Async ? "" : " (SHEPHERD_K13_ASYNC=0: kept)")}, tombstones now {Objects.K13Tombs}, live places released {Assets.Loader.K13Holes}; bookkeeping {_ms:F0} ms, the collections themselves {_gcMs:F0} ms";
 }

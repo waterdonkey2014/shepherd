@@ -29,8 +29,9 @@ static class Program
 
     /// <summary>Plain files (not serialized assets) the boot reads besides the pack, found by booting strict pack mode against a
     /// Data folder holding only these and Managed/: the engine's RuntimeInitializeOnLoads.json and the game's Addressables
-    /// settings + catalog. Copied as they are to &lt;out&gt;/data/ (the device's Data folder, next to Managed/).</summary>
-    public static readonly string[] RawFiles = { "RuntimeInitializeOnLoads.json", "StreamingAssets/aa/settings.json", "StreamingAssets/aa/catalog.json" };
+    /// settings + catalog. Copied as they are to &lt;out&gt;/data/ (the device's Data folder, next to Managed/). Engine release 2026-11-28: and the
+    /// game's app.info (its company and product names: Application.companyName / productName, the window title -- Runtime/AppInfo.cs).</summary>
+    public static readonly string[] RawFiles = { "RuntimeInitializeOnLoads.json", "StreamingAssets/aa/settings.json", "StreamingAssets/aa/catalog.json", "app.info" };
     static void CopyRawFiles()
     {
         long total = 0;

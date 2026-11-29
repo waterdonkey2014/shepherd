@@ -1,5 +1,23 @@
 #!/bin/zsh
-# SHEPHERD DEVICE KIT #14 (2026-11-10; template since kit #11) -- copies every Shepherd log from the Vita's memory card to the Mac.
+# SHEPHERD DEVICE KIT #14 (2026-11-10; template since kit #11; kit 14.1 2026-11-11, kit 14.2 2026-11-12) -- copies every Shepherd log from the Vita's memory card to the Mac.
+# (kit 15: + the README-KIT15 steps' per-start folders runtime/logs/k15-*/ (step0-ev4l, walk1-playmt, walk2-rowsoff, walk3-evict-off, boot5a / boot5b launcher,
+#  x*-extras) and STEP 6's plain start (no env file: runtime/logs/play-mt/); section 5k7: the integration's kit 15 lines (eviction, the interpreter rows, the core
+#  census, the end reports, mem's holds and index, fixes' guard band and quotes, the plain start, the aot learn count, the room at the end))
+# (kit 14.4: + the README-KIT14-4 steps' per-start folders runtime/logs/k144-*/ (walk1-playmt, walk2-rowsoff, m-a4 / m-b4, settings3c, boot4a / boot4b launcher,
+#  walk5a-il-vram / walk5b-il-main, clip6a-test / clip6b-pace, x*-extras, if-asked) and STEP 7's plain start (no env file: the app's own runtime/logs/play-mt/);
+#  section 5k6: the integration's 14.4 lines (runonce, the clip, the JIT, the room at the end, the engine rows, the profiler windows against 14.3, the
+#  IL-in-video-memory pair side by side); 5k5 / 5n4 / 5n5: the cprep / logic / boot tracks')
+# (kit 14.3: + the README-KIT14-3 steps' per-start folders runtime/logs/k143-*/ (walk1-playmt, walk2-rowsoff, walk3-prepcheck, boot4a / boot4b launcher, settings5a /
+#  settings5b, m-a3 / m-b3, x*-extras, if-asked); section 5k4: THE WALK's kit 14.3 lines of the integration (the crown clip's memory, the IL text let go, every STK end
+#  line, the late-binding atlases, the Settings parts, the render prep + the Start pass, the memory's room at the end); 5k3 / 5n1b / 5s3: the pics / boot / spine tracks'; kit 14.4: 5n5 the boot track's lines)
+# (kit 14.2: + the README-KIT14-2 steps' per-start folders runtime/logs/k142-*/ (walk1-playmt, walk2-rowsoff, boot3a / boot3b launcher, settings4 / settings4b, m-a2 / m-b2,
+#  pics1-selftest, x*-extras, if-asked); section 5k2: THE WALK's kit 14.2 lines (the picture fence's counters, the scene clip's video memory through the intro room, the
+#  profiler's anchored windows, the lit draws, the fight's enemy check in game time); 5n1 / 5n2 / 5o: the boot / logic / gpu tracks' lines, the probes' RESULT lines; 5s3: kit 14.3 spine's lines;
+#  5n4: kit 14.4 logic's lines -- the trigger step's dispatch, our own diagnostics, the heartbeat frames in the black box)
+# (kit 14.1: + the README-KIT14-1 steps' per-start folders runtime/logs/k141-*/ (walk1-playmt, walk2-rowsoff, boot3-mtlauncher, menu4-settings, m-a1 / m-b1,
+#  x1-bootoff / x2-looksoff / m-p1 / m-p2, if-asked-k141-off), and in THE WALK section the kit 14.1 lines: vitaGL's GPU memory in newlib at the checkpoints ('CP<n> vgl spill': the highest
+#  'now' -- with the texture row ON it should read 0), the runtime rows ('K141 RTMEM rows', the 'k141 ilz' card reads), the Follower read once ('[spineonce]'), the render
+#  rows' line; section 5n: the kit 14.1 boot lines of the launchers' host logs (the clip order, the luma clear's time, the work area))
 # (kit #14: + THE WALK -- each walk step's per-start folder runtime/logs/k14-*/ (walk1-playmt ... walk5-gameaot-il8, off6-kit14off, m-a1 / m-b1, x1 / x2) and every play
 #  app's host log: how far each start got (the rebirth, the swings, hits, the enemies' deaths from the engine log), how it ended (PASS / FAIL END, the FAIL MEM rule), the
 #  K14 NEWLIB flags line, IL in video memory, and VIDEO MEMORY IN THE FIGHT: the lowest free vram and the highest newlib among the checkpoints (the walk steps log one every
@@ -138,7 +156,7 @@ show hello-diag.txt '^(BEGIN|CLK|M99|PASS|FAIL|STALL nothing)'
 #  the 4 MiB IL pool = newlib room); STK = the stack watch: the Mono thread's deepest use at the GL programs / CP0 / the end;
 #  kit #6: H1 stacks = the sizes from kit #5's STK lines (IL pool 10 MiB), H1 frame clock = the Devolver splash's re-base of the scripted
 #  frames (+376 on the frame clock, the measurement apps), H1 engine arguments (the default, re-based) = boot 1836)
-K5H='H8 runtime|H1 stacks|H1 frame clock|H1 engine arguments \(the default|H2 partition|H2 IL pool|STK (watch|gl-programs|cp0)|STK end: (the Mono|shepherd-render)|K7 (BOOT|black box (NOT )?written|first-call trace|sampler|TEST)'
+K5H='H8 runtime|H1 stacks|H1 frame clock|H1 engine arguments \(the default|H2 partition|H2 IL pool|STK (watch|gl-programs|cp0)|STK end|K7 (BOOT|black box (NOT )?written|first-call trace|sampler|TEST)'
 # (kit #7 measure: K7 BOOT = the boot numbers of that start -- time to splash, the splash, work left after the splash, total; K7 black
 #  box written = a FAIL END / STALL / fatal wrote runtime/logs/<app>/blackbox.txt (NOT written = that dump was skipped: the line says why);
 #  K7 first-call trace (H11 / FAIL END) / sampler = the opt-in profiler)
@@ -200,9 +218,61 @@ for x in play.txt play-mt.prev.txt play-mt.txt play-gaot.txt play-mt-launcher.tx
 #  [jsonbake] = the catalog bake ("the catalog came from the bake"); [Icall] hook list = the hook-list cache; [blackgc] = the black-frame
 #  GC at the Main Menu transition (mode scene); the long frames = every frame over 1 s after the Main Menu arrived (simstats-frames.tsv):
 #  Settings open / close, Credits open, the New Game load)
-for a in ${${(f)"$(cd $O/runtime/logs 2>/dev/null && print -l k14-*(N/) k13-*(N/) k12-*(N/) k11-step*(N/) k11-x*(N/) k10-step*(N/))"}} menu_gl-measure menu-aot play play-mt play-gaot play-mt-launcher play-gaot-launcher ${${(f)"$(cd $O/runtime/logs 2>/dev/null && print -l play-ab-*(N/))"}} menu_gl-measure-llvm play-mt-llvm play-gaot-readahead; do
+for a in ${${(f)"$(cd $O/runtime/logs 2>/dev/null && print -l k15-*(N/) k144-*(N/) k143-*(N/) k142-*(N/) k141-*(N/) k14-*(N/) k13-*(N/) k12-*(N/) k11-step*(N/) k11-x*(N/) k10-step*(N/))"}} menu_gl-measure menu-aot play play-mt play-gaot play-mt-launcher play-gaot-launcher ${${(f)"$(cd $O/runtime/logs 2>/dev/null && print -l play-ab-*(N/))"}} menu_gl-measure-llvm play-mt-llvm play-gaot-readahead; do
   e=$O/runtime/logs/$a/engine.log; [[ -f $e ]] || continue
   case $a in
+    k15-step0*) echo "--- runtime/logs/$a/engine.log = kit 15 STEP 0 (REQUIRED, first), Play MT (00098): JIT eviction's stress arm in LOCKSTEP (evict EV4L: every trace checked against the interpreter, eviction forced every 100 frames; Spine in its exact order) -- 5k7 prints J2's MISMATCHES / on a first run";;
+    k15-walk1*) echo "--- runtime/logs/$a/engine.log = kit 15 STEP 1, THE WALK on Play MT (00098) with every kit 15 default (+ the profiler's windows; a Settings visit at the Main Menu: memdive MD1)";;
+    k15-walk2*) echo "--- runtime/logs/$a/engine.log = kit 15 STEP 2, the same walk with every kit 15 row OFF (= kit 14.4 on this build; the JIT on), to the fight room: the A/B of every kit 15 row";;
+    k15-walk3*) echo "--- runtime/logs/$a/engine.log = kit 15 STEP 3, the walk with JIT eviction OFF (SHEPHERD_JIT_EVICT=0; evict EV2): the block's use against STEP 1's";;
+    k15-boot5a*) echo "--- runtime/logs/$a/engine.log = kit 15 STEP 5a, the MT launcher (00193) boot with the logos row OFF (SHEPHERD_K15_LOGOS=0 = kit 14.4's order)";;
+    k15-boot5b*) echo "--- runtime/logs/$a/engine.log = kit 15 STEP 5b, the MT launcher (00193) boot with the engine's boot during the logos (the kit 15 default): K7 BOOT TOTAL against 5a";;
+    k15-x*) echo "--- runtime/logs/$a/engine.log = kit 15 optional extra ${a#k15-} (README-KIT15.txt)";;
+    k15-*) echo "--- runtime/logs/$a/engine.log = kit 15 step / arm ${a#k15-} (README-KIT15.txt)";;
+    k144-walk1*) echo "--- runtime/logs/$a/engine.log = kit 14.4 STEP 1, THE WALK on Play MT (00098) with every kit 14.4 default (+ the profiler's windows): the native drawing prep, the dispatch lists, the trigger step, the heartbeat at the render join, the lit decisions kept, the post path, Spine on the game's own schedule, the object diet, run-once code let go, the boot rows, the route read ahead, the sphere / menu text fixes, the clip's pace";;
+    k144-walk2*) echo "--- runtime/logs/$a/engine.log = kit 14.4 STEP 2, the same walk with every kit 14.4 row OFF (= kit 14.3 on this build) to the fight room: the A/B of every 14.4 row in the same windows";;
+    k144-m-a*|k144-m-b*) echo "--- runtime/logs/$a/engine.log = kit 14.4 STEP 3 ${a#k144-}: THE IDLE-MENU FPS CHECK on Measure (00099; a = the kit 14.4 defaults, b = every kit 14.4 switch off = kit 14.3): the [sim] window 1677-1776";;
+    k144-settings3c*) echo "--- runtime/logs/$a/engine.log = kit 14.4 STEP 3c, game AOT (00095) Settings x3 with every kit 14.4 default: six profiler windows (three opens, three closes) against 14.3's 5a; the menu text fix's re-check line";;
+    k144-boot4a*) echo "--- runtime/logs/$a/engine.log = kit 14.4 STEP 4a, the MT launcher (00193) boot + New Game with the kit 14.4 boot and load rows OFF (SHEPHERD_K144_BOOT=0 SHEPHERD_K144_RUNONCE=0)";;
+    k144-boot4b*) echo "--- runtime/logs/$a/engine.log = kit 14.4 STEP 4b, the MT launcher (00193) boot + New Game with the kit 14.4 boot and load rows ON: K7 BOOT TOTAL and the intro's load against 4a";;
+    k144-walk5a*) echo "--- runtime/logs/$a/engine.log = kit 14.4 STEP 5a, the walk with game code (the IL pool) in cached video memory (SHEPHERD_K10_IL_VRAM_MB): the A arm of the owner's A/B (5k6 prints the pair)";;
+    k144-walk5b*) echo "--- runtime/logs/$a/engine.log = kit 14.4 STEP 5b, the same walk with the IL pool in main memory (as shipped): the B arm (5k6 prints the pair)";;
+    k144-clip6*) echo "--- runtime/logs/$a/engine.log = kit 14.4 STEP 6 ${a#k144-}: the clip test on Play MT (a = kit 14.3's player + a 1 s long frame at the logo's frame 40 + the decoder test; b = kit 14.4's pace, the same long frame): the host log's K144 clip / CLIPTEST lines decide";;
+    k144-x*) echo "--- runtime/logs/$a/engine.log = kit 14.4 optional / if-asked extra ${a#k144-} (README-KIT14-4.txt)";;
+    k144-if-asked*) echo "--- runtime/logs/$a/engine.log = kit 14.4 if-asked arm: every kit 14.4 switch off (only run when asked)";;
+    k144-*) echo "--- runtime/logs/$a/engine.log = kit 14.4 step / arm ${a#k144-} (README-KIT14-4.txt)";;
+    k143-walk1*) echo "--- runtime/logs/$a/engine.log = kit 14.3 STEP 1, THE WALK on Play MT (00098) with every kit 14.3 default (aligned picture copies, the crown clip's memory taken early, the dialogue icons, the IL text let go, the Start pass, the render prep on the spare cores, Spine on the spare cores in the original order, the catalog file) + kit 14.2's profiler windows (the Pause Menu at the altar, the intro room, the fight room)";;
+    k143-walk2*) echo "--- runtime/logs/$a/engine.log = kit 14.3 STEP 2, the same walk with every kit 14.3 row OFF (= kit 14.2 on this build) to the fight room: the A/B of every 14.3 row in the same windows";;
+    k143-walk3*) echo "--- runtime/logs/$a/engine.log = kit 14.3 STEP 3, the walk with the render prep's CHECK on the real cores (SHEPHERD_K143_PREP=check, the workers in every chunk) + the lit zone's split rows: the [k143] render prep check line (N compared, 0 differ wanted)";;
+    k143-boot4a*) echo "--- runtime/logs/$a/engine.log = kit 14.3 STEP 4a, the MT launcher (00193) boot with the kit 14.3 boot rows OFF (SHEPHERD_K143_BOOT=0: the catalog built here, kit 14.2's launcher order)";;
+    k143-boot4b*) echo "--- runtime/logs/$a/engine.log = kit 14.3 STEP 4b, the MT launcher (00193) boot with the kit 14.3 boot rows ON (the catalog file, the engine behind the logos): against 4a";;
+    k143-settings5b*) echo "--- runtime/logs/$a/engine.log = kit 14.3 STEP 5b, game AOT (00095) Settings x3 with the kit 14.3 ui rows OFF (SHEPHERD_K143_UI=0): the [k12] parts and the windows against 5a";;
+    k143-settings5*) echo "--- runtime/logs/$a/engine.log = kit 14.3 STEP 5a, game AOT (00095) Settings x3 with every kit 14.3 default (the PS Vita tab's ordered walks): six profiler windows (three opens, three closes)";;
+    k143-m-a*|k143-m-b*) echo "--- runtime/logs/$a/engine.log = kit 14.3 STEP 6 ${a#k143-}: THE IDLE-MENU FPS CHECK on Measure (00099; a = the kit 14.3 defaults, b = every kit 14.3 switch off = kit 14.2): the [sim] window 1677-1776";;
+    k143-x*) echo "--- runtime/logs/$a/engine.log = kit 14.3 optional / if-asked extra ${a#k143-} (README-KIT14-3.txt)";;
+    k143-if-asked*) echo "--- runtime/logs/$a/engine.log = kit 14.3 if-asked arm: every kit 14.3 switch off (only run when asked)";;
+    k143-*) echo "--- runtime/logs/$a/engine.log = kit 14.3 step / arm ${a#k143-} (README-KIT14-3.txt)";;
+    k142-walk1*) echo "--- runtime/logs/$a/engine.log = kit 14.2 STEP 1, THE WALK on Play MT (00098) with every kit 14.2 default (the chunked pack, the bake, the scene clip, the lit draws on the render thread, Rewired, the picture fence ...) + the profiler's anchored windows (the Pause Menu at the altar, the intro room, the fight room): New Game -> the intro -> the deal -> the scene clip -> the rebirth -> the first fight (stand still ~20 s first); the FIRST GL start after the install (the shader cache's per-program reuse)";;
+    k142-walk2*) echo "--- runtime/logs/$a/engine.log = kit 14.2 STEP 2, the same walk with every kit 14.2 row OFF (= kit 14.1's walk on this build; the shader cache per program stays: warm) to the fight room's arrival: the A/B for the picture fence, the lit draws, Rewired / the trigger step / the clock lines, the chunked pack, the bake, the scene clip";;
+    k142-boot3a*) echo "--- runtime/logs/$a/engine.log = kit 14.2 STEP 3a, the MT launcher (00193) boot with the kit 14.2 boot rows OFF by their own switches (SHEPHERD_K142_OVERLAP=0 SHEPHERD_K10_PACK=0 SHEPHERD_K142_CATALOG=0); the shader cache's one check of the new program lands here (its [gl] line's ms: subtract it)";;
+    k142-boot3b*) echo "--- runtime/logs/$a/engine.log = kit 14.2 STEP 3b, the MT launcher (00193) boot with the kit 14.2 boot rows ON (the partition behind the logos, the chunked pack, the catalog worker), warm: K142 boot steps, K7 BOOT TOTAL against 3a";;
+    k142-settings4b*) echo "--- runtime/logs/$a/engine.log = kit 14.2 STEP 4b, game AOT (00095) Settings x3 with the multiply-blend row OFF (SHEPHERD_K142_MODGRAB=0): the screenshots against STEP 4's";;
+    k142-settings4*) echo "--- runtime/logs/$a/engine.log = kit 14.2 STEP 4, game AOT (00095) Settings x3 with screenshots, the multiply blend's self-test (auto) and the open / close profiled (press:Cross#2 / press:Circle windows)";;
+    k142-m-a*|k142-m-b*) echo "--- runtime/logs/$a/engine.log = kit 14.2 STEP 5 ${a#k142-}: THE IDLE-MENU FPS CHECK on Measure (00099; a = the kit 14.2 defaults, b = every kit 14.2 switch off = kit 14.1): the [sim] window 1677-1776";;
+    k142-pics1*) echo "--- runtime/logs/$a/engine.log = kit 14.2 STEP 6b, the picture self-test on Play MT (00098: SHEPHERD_K142_PICTEST=150,quit): the '[k142] pictest' lines, the probes, END vgl xfer / swaps";;
+    k142-x*) echo "--- runtime/logs/$a/engine.log = kit 14.2 optional extra ${a#k142-} (README-KIT14-2.txt)";;
+    k142-if-asked*) echo "--- runtime/logs/$a/engine.log = kit 14.2 if-asked arm: every kit 14.2 switch off (only run when asked)";;
+    k142-*) echo "--- runtime/logs/$a/engine.log = kit 14.2 step / arm ${a#k142-} (README-KIT14-2.txt)";;
+    k141-walk1*) echo "--- runtime/logs/$a/engine.log = kit 14.1 STEP 1, THE WALK on Play MT (00098) with every kit 14.1 default (+ the profiler's intro-room window): New Game -> the intro -> the deal -> the rebirth -> the first fight";;
+    k141-walk2*) echo "--- runtime/logs/$a/engine.log = kit 14.1 STEP 2, the same walk on Play MT (00098) with the kit 14.1 walk rows OFF: memory (TEXMEM, RTMEM, SPINE_ONCE) AND render (RENDER) = kit 14's walk; vgl spill logging stays on (expected red around the rebirth's load, as P1)";;
+    k141-boot3*) echo "--- runtime/logs/$a/engine.log = kit 14.1 STEP 3, the boot look on the MT launcher (00193): the logo clip first, then Devolver (the clip lines are in play-mt-launcher.txt)";;
+    k141-menu4*) echo "--- runtime/logs/$a/engine.log = kit 14.1 STEP 4, the Main Menu + Settings look on game AOT (00095): the see-through backdrop and its ink edge";;
+    k141-m-a*|k141-m-b*) echo "--- runtime/logs/$a/engine.log = kit 14.1 STEP 5 ${a#k141-}: THE IDLE-MENU FPS CHECK on Measure (00099; a = the kit 14.1 defaults, b = every kit 14.1 switch off = kit 14): the [sim] window 1677-1776";;
+    k141-x1*) echo "--- runtime/logs/$a/engine.log = kit 14.1 X1, the MT launcher (00193) with the boot rows OFF (SHEPHERD_K141_BOOT=0 = kit 14's boot: Devolver first, the old red clear)";;
+    k141-x2*) echo "--- runtime/logs/$a/engine.log = kit 14.1 X2, game AOT (00095) with the looks rows OFF (kit 14's Settings panel and crowd)";;
+    k141-m-p1*|k141-m-p2*) echo "--- runtime/logs/$a/engine.log = kit 14.1 X3 / X4 ${a#k141-}: the menu PROFILE on Measure (00099), p1 = drawing rows on, p2 = SHEPHERD_K141_RENDER=0";;
+    k141-if-asked*|k141-off*) echo "--- runtime/logs/$a/engine.log = kit 14.1 if-asked arm: every kit 14.1 switch off (only run when asked)";;
+    k141-*) echo "--- runtime/logs/$a/engine.log = kit 14.1 optional / arm ${a#k141-} (README-KIT14-1.txt)";;
     k14-walk1*) echo "--- runtime/logs/$a/engine.log = kit #14 STEP 1, THE WALK on Play MT (00098) as shipped (IL in video memory off): the owner plays New Game -> the intro -> the altar -> the deal -> the rebirth -> the first fight";;
     k14-walk2*) echo "--- runtime/logs/$a/engine.log = kit #14 STEP 2, the walk on game AOT (00095) as shipped (VLX: memory runs out between the death scene and the rebirth)";;
     k14-walk3*) echo "--- runtime/logs/$a/engine.log = kit #14 STEP 3, the walk on the MT launcher (00193) as shipped (VLX: 2 of 3 end in the fight)";;
@@ -284,7 +354,7 @@ done
 #     host line 'FAIL derived: ...' and a red FAIL END). An older api that the engine still loads (3 = kit #5's DLL) runs, but means the
 #     card's DLL is not the kit's (push-kit.sh step 5 checks it). The derived-AOT apps refuse a foreign DLL at start instead: 'Failed to
 #     load AOT module 'Shepherd.Engine.Derived' ... doesn't match assembly' + 'FAIL runtime fatal error' in their host log.
-DERIVED_API=${SHEPHERD_DERIVED_API:-6}   # the render contract of the kit's Derived DLL (engine/Shepherd.Engine/Render/DerivedRender.cs Api): kit #6-#10 4, kit #11-#12 5 (gpu2's LUT blend fields), kit #13 6 (looks' world programs)
+DERIVED_API=${SHEPHERD_DERIVED_API:-7}   # the render contract of the kit's Derived DLL (engine/Shepherd.Engine/Render/DerivedRender.cs Api): kit #6-#10 4, kit #11-#12 5 (gpu2's LUT blend fields), kit #13-14 6 (looks' world programs), kit 14.1 7 (looks' ramp panel); a kit 14 card's logs: SHEPHERD_DERIVED_API=6
 echo "--- the owner-local Derived DLL each app loaded ('[derived] render'; the kit's DLL: api $DERIVED_API)"
 dbad=0
 for e in $O/runtime/logs/*/engine.log(N); do
@@ -363,15 +433,477 @@ for f in sorted(glob.glob(os.path.join(O, 'play*.txt'))):
     if nl:
         hi = max(nl, key=lambda x: x[1])
         print(f"      newlib: highest sbrk {hi[1]} KiB at CP{hi[0]} (the guard's rule ends the session within 4 MiB of the cap)")
-for e in sorted(glob.glob(os.path.join(O, 'runtime', 'logs', 'k14-*', 'engine.log'))):
+    sp = [(int(m[0]), int(m[1])) for m in re.findall(r'^CP(\d+) vgl spill: vitaGL holds (\d+) KiB', s, re.M)]
+    spo = re.search(r'^CP\d+ vgl spill: not counted[^\n]*', s, re.M)
+    if sp:
+        hs = max(sp, key=lambda x: x[1])
+        print(f"      vgl spill (kit 14.1: vitaGL's GPU memory in newlib): {len(sp)} checkpoints; highest 'now' {hs[1]} KiB at CP{hs[0]}, last {sp[-1][1]} KiB at CP{sp[-1][0]}"
+              + ("  !! not 0 with the texture row ON: report it" if hs[1] > 0 and ev.get('SHEPHERD_K141_TEXMEM') != '0' else ''))
+    elif spo: print(f"      vgl spill: {spo[0][:160]}")
+    rt = re.search(r'^K141 RTMEM rows (0x[0-9a-f]+)[^\n]*', s, re.M)
+    ilz = re.findall(r'^CP(\d+) k141 ilz:([^\n]*)', s, re.M)
+    if rt or ilz:
+        print(f"      kit 14.1 runtime rows: {rt[0][:120] if rt else 'no K141 RTMEM line (a kit 14 app?)'}" + (f"; last CP{ilz[-1][0]} k141 ilz:{ilz[-1][1][:200]}" if ilz else ''))
+    k141env = ' '.join(f'{k}={v}' for k, v in env if k.startswith(('SHEPHERD_K141_', 'SHEPHERD_SPINE_ONCE', 'SHEPHERD_K7_PROF', 'SHEPHERD_K142_SPINE')))
+    if k141env: print(f"      kit 14.1 env lines: {k141env}")
+for e in sorted(glob.glob(os.path.join(O, 'runtime', 'logs', 'k14-*', 'engine.log')) + glob.glob(os.path.join(O, 'runtime', 'logs', 'k141-*', 'engine.log')) + glob.glob(os.path.join(O, 'runtime', 'logs', 'k142-*', 'engine.log'))):
     s = rd(e); n = os.path.basename(os.path.dirname(e))
     fr = lambda pat: (re.search(r'^\[\s*(\d+)\][^\n]*' + pat, s, re.M) or [None, '-'])[1]
     last = re.findall(r'^\[\s*(\d+)\]', s, re.M)
     print(f"   {n}: last frame {last[-1] if last else '-'} | the intro load f{fr('Game Biome Intro')} | rebirth: sword f{fr('WEAPON SET Sword')}, HUD f{fr('Spawn Dungeon Single Player HUD')} | "
           f"Square seen {len(re.findall(r'\[pad\] Square', s))}, hit-stops {len(re.findall(r'HitStopRoutine[^\n]*Coroutines\.Start\)', s))}, the Lamb hit {len(re.findall(r'UIDodgePromptTutorial\.Play < Health\.DealDamage', s))}, "
           f"enemy deaths (sound) first f{fr('enemy/enemy_death_small')} | MISSING from pack {s.count('MISSING from pack')}")
+    for pat in (r'\[spineonce\][^\n]*(copies the parse|parses its own)[^\n]*', r"\[spineonce\][^\n]*'Follower'[^\n]*parsed:[^\n]*", r'\[spineonce\] totals:[^\n]*',
+                r"\[spinebake\][^\n]*('Follower'|'Player')[^\n]*(built from the bake|parses \(the live read\)|left to read once)[^\n]*", r'\[spinebake\] (totals|[^\n]*(bake file|made for this pack|differed from its hash))[^\n]*',   # kit 14.2 spine: pre-parsed Spine data
+                r'\[k141\] render rows:[^\n]*', r'\[k141\] texmem at the end[^\n]*', r"\[k7\] profile: scene 'BufferScene'[^\n]*"):
+        for m in re.finditer(r'^\[\s*(\d+)\][^\n]*?(' + pat + ')', s, re.M):
+            print(f"      f{m[1]} {m[2][:230]}")
 PYEOF
 
+# 5k2. (kit 14.2 integration, vita/notes/kit14-2-integration.md) THE WALK, the kit 14.2 lines of each walk start (host log + its k142-* engine log): the picture
+#     mitigation's counters ('END vgl xfer' / 'vgl swaps': the fence's DXT uploads, refusals, the data pool's overflow frames, the collector's pending rounds; pics), the
+#     scene clip and its video memory through the intro room (apps D1: the largest P-line vram / phycont used from the intro's load on, the smallest checkpoint vram /
+#     phycont free, the run's largest spill; the K142 / K9 / K8 / K10 'Intro' lines), the profiler's anchored windows ('[k7] window ...': where each landed; menu / world),
+#     the lit draws' line and the render thread's float rules (world), the texture verifier / picture self-test lines when an env file asked (pics), and THE FIGHT's
+#     enemy check in GAME time (gate: E = 'Are we in dungeon to start with? True', P = the first dodge prompt from a hit after it; G = the sum over simstats rows E..P-1 of
+#     min(ms + 3.6, 333.3) ms; expected ~12.5-13.5 s, under ~20 s = the enemies attack a still Lamb; the rows stop at frame 8,192 on the Vita: then it says so).
+echo "--- kit 14.2: THE WALK's 14.2 lines (pictures, the scene clip's video memory, the profiler windows, the lit draws, the fight's enemy check in game time)"
+python3 -I - "$O" <<'PYEOF'
+import glob, os, re, sys
+O = sys.argv[1]
+def rd(p):
+    try: return open(p, errors='replace').read()
+    except OSError: return ''
+for f in sorted(glob.glob(os.path.join(O, 'play*.txt'))):
+    s = rd(f)
+    if not re.search(r'^H1 env SHEPHERD_LOG_DIR=\S*/k14[23]-', s, re.M) and 'K142 ' not in s: continue
+    ld = re.search(r'^H1 env SHEPHERD_LOG_DIR=(\S+)', s, re.M)
+    print(f"   {os.path.basename(f)} ({ld[1].rsplit('/', 1)[-1] if ld else 'no log dir line'}):")
+    for pat in (r'K142 pics:[^\n]*', r'END vgl xfer[^\n]*', r'END vgl swaps[^\n]*', r'CP\d+ vgl xfer refusals[^\n]*', r'K142 scene clip[^\n]*', r'K9 video reserve[^\n]*',
+                r'G1 vgl pools[^\n]*', r"K(8|9|10) video 'Intro'[^\n]*"):
+        ms = re.findall(r'^(' + pat + ')', s, re.M)
+        for m in (ms if len(ms) <= 4 else ms[:2] + ms[-2:]):
+            m = m if isinstance(m, str) else m[0]
+            print(f"      {m[:240]}" + ('  !!' if re.search(r'refus|WARN|timeout', m) and not re.search(r' 0 refus|refusals 0|0 timeouts', m) else ''))
+    pl = [(int(a), float(v), float(r), float(p)) for a, v, r, p in re.findall(r'^P f=(\d+)[^\n]*?vgl vram ([\d.]+)/[\d.]+ ram ([\d.]+)/[\d.]+ phycont ([\d.]+)/[\d.]+ MiB', s, re.M)]
+    eng = rd(os.path.join(O, 'runtime', 'logs', ld[1].rsplit('/', 1)[-1], 'engine.log')) if ld else ''
+    il = re.search(r'^\[\s*(\d+)\][^\n]*Game Biome Intro', eng, re.M); i0 = int(il[1]) if il else 0
+    pli = [x for x in pl if x[0] >= i0]
+    if pli:
+        va = max(pli, key=lambda x: x[1]); pa = max(pli, key=lambda x: x[3])
+        print(f"      video memory from the intro's load (f{i0}) on, P lines (1 in 50 frames): vram used peak {va[1]:.1f} of 96 MiB at f{va[0]}{'  !! >= 95.5' if va[1] >= 95.5 else ''}; "
+              f"phycont used peak {pa[3]:.1f} MiB at f{pa[0]}{'  !! > 12 (textures in PHYCONT: the margin is gone)' if pa[3] > 12 and pa[3] < 20 else ''}")
+    cp = [(int(a), int(v), int(p), int(pt)) for a, v, p, pt in re.findall(r'^CP(\d+) vgl pools free/total KiB: vram (\d+)/\d+, ram \d+/\d+, phycont (\d+)/(\d+)', s, re.M)]
+    if cp:
+        lv = min(cp, key=lambda x: x[1]); lp = min(cp, key=lambda x: x[2])
+        print(f"      checkpoints: vram free lowest {lv[1]} KiB at CP{lv[0]}; phycont free lowest {lp[2]} of {lp[3]} KiB at CP{lp[0]}{'  !! under 8000 (apps D1 finding 1)' if lp[3] == 20480 and lp[2] < 8000 else ''}")
+    sp = [(int(a), int(k)) for a, k in re.findall(r'^CP(\d+) vgl spill: vitaGL holds (\d+) KiB', s, re.M)]
+    if sp:
+        hs = max(sp, key=lambda x: x[1]); print(f"      vgl spill: the run's largest 'now' {hs[1]} KiB at CP{hs[0]}{'  !! not 0: report it' if hs[1] else ''}")
+for e in sorted(glob.glob(os.path.join(O, 'runtime', 'logs', 'k142-*', 'engine.log')) + glob.glob(os.path.join(O, 'runtime', 'logs', 'k143-*', 'engine.log')) + glob.glob(os.path.join(O, 'runtime', 'logs', 'k144-*', 'engine.log')) + glob.glob(os.path.join(O, 'runtime', 'logs', 'k15-*', 'engine.log'))):   # (kit 15: + its folders) (kit 14.3: + its folders)
+    s = rd(e); d = os.path.dirname(e); n = os.path.basename(d)
+    print(f"   {n}/engine.log:")
+    for pat in (r'\[k7\] window[^\n]*', r'\[k142\] menu rows:[^\n]*', r'\[k142\] window f[^\n]*', r'\[k142\] lit draws on the render thread:[^\n]*', r'\[k142\] float rules[^\n]*',
+                r"\[k8\] video 'Intro'[^\n]*", r'\[k142\] texverify[^\n]*', r'\[k142\] pictest[^\n]*'):
+        ms = [(m[0], m[1]) for m in re.findall(r'^\[\s*(\d+)\][^\n]*?(' + pat + ')', s, re.M)]
+        for fr, m in (ms if len(ms) <= 12 else ms[:6] + ms[-6:]):
+            print(f"      f{fr} {m[:250]}" + ('  !!' if re.search(r'never came|NO rows|NOT the main|NOT their pack|FAIL|FINDING|WRN', m) else ''))
+    E = re.search(r'^\[\s*(\d+)\][^\n]*Are we in dungeon to start with\? True', s, re.M)
+    if not E: continue
+    e0 = int(E[1]); hits = [int(x) for x in re.findall(r'^\[\s*(\d+)\][^\n]*UIDodgePromptTutorial\.Play < Health\.DealDamage < HealthPlayer\.DealDamage', s, re.M) if int(x) > e0]
+    rows = {}
+    for l in rd(os.path.join(d, 'simstats-frames.tsv')).splitlines()[1:]:
+        c = l.split('\t')
+        try: rows[int(c[0])] = float(c[1])
+        except (ValueError, IndexError): pass
+    last = max(rows) if rows else 0
+    P = hits[0] if hits else None
+    if last and last < e0:
+        print(f"      THE FIGHT (gate check): E = f{e0}, {'the first dodge prompt from a hit P = f' + str(hits[0]) if hits else 'NO dodge prompt from a hit after it'}; game time NOT computed: simstats-frames.tsv stops at f{last}"
+              + (" (the Vita's 8,192-row cap)" if last >= 8191 else '') + ", before E -- the owner's count of seconds stands")
+    elif P is None:
+        span = [f for f in range(e0, last + 1) if f in rows]
+        g = sum(min(rows[f] + 3.6, 333.3) for f in span) / 1000
+        print(f"      THE FIGHT (gate check): E = f{e0}; NO dodge prompt from a hit after it  !! (the rows f{e0}-f{last}: {g:.1f} s of game time with no prompt"
+              + (" -- the rows stop at frame 8,192: the owner's count of seconds stands" if last >= 8191 else '') + ')')
+    else:
+        span = [f for f in range(e0, P) if f in rows]
+        g = sum(min(rows[f] + 3.6, 333.3) for f in span) / 1000
+        cut = P - 1 > last
+        print(f"      THE FIGHT (gate check): E = f{e0}, the first dodge prompt from a hit P = f{P}: G = {g:.1f} s of game time" + (" (the rows stop before P: NOT computed -- the owner's count stands)" if cut else '')
+              + ('' if cut else ('  (PASS: under ~20 s)' if g < 20 else '  !! over 20 s')))
+    oh = len([x for x in re.findall(r'^\[\s*(\d+)\][^\n]*PlayerWeapon\.OnHit', s, re.M) if int(x) > e0]); sw = len([x for x in re.findall(r'^\[\s*(\d+)\][^\n]*Releasing gameobject InstanceSwipe', s, re.M) if int(x) > e0])
+    pt = rd(os.path.join(d, 'prof.tsv'))
+    ec = re.findall(r'^((?:\[window [^\]]*\] )?Game Biome Intro)\t\d+\t\w+\tEnemySwordsman\.<(EnableDamageCollider|WaitForTarget)>[^\t]*\t(\d+)', pt, re.M)
+    print(f"      after E: {len(hits)} dodge prompt(s) from hits, {oh} PlayerWeapon.OnHit line(s), {sw} 'Releasing gameobject InstanceSwipe' line(s); prof.tsv: "
+          + ('; '.join(f'{sc}: EnemySwordsman.<{a}> {b} steps' for sc, a, b in ec) if ec else 'no EnemySwordsman rows (no prof.tsv, no profiler, or its last write failed)'))
+PYEOF
+
+# 5k3. (kit 14.3 pics, vita/notes/kit14-3-pics.md) THE DXT COPIES: kit 14.2's device run found 43 copies per walk REFUSED by the transfer unit (sources not aligned:
+#     those textures drew as nothing (alpha 0) or as stale blocks). Per host log with kit 14.3 lines: 'K143 xfer align' (the staging ON / =cpu / off), the 'K143 xfer
+#     staging pool' lines (each pool's memory kind as the device reports it: uncached expected), every 'K143 xfer REFUSED' (rc, the GL texture, its size, the source's
+#     offset, how it ended -- the target is NONE; one that ends 'written on the CPU instead' drew right but says the unit refuses the staging blocks too), the first 'K143
+#     xfer staged' / 'swizzled on the CPU' lines, the last 'vgl xfer' line's kit 14.3 part (sources that broke their format's rule, moved to an aligned block, refused there,
+#     written on the CPU and why, not moved; the collector waits; the time); per engine log the '[k143] xfer' lines (the ASSET names of the moved / refused textures, for
+#     the kit note's device check) and its END line (a 'NOT NAMED' count = copies made outside the engine's DXT creates).
+echo "--- kit 14.3: THE DXT COPIES (the transfer unit's alignment rule: refused copies, the copies moved to an aligned block, the textures by name)"
+python3 -I - "$O" <<'PYEOF'
+import glob, os, re, sys
+O = sys.argv[1]
+def rd(p):
+    try: return open(p, errors='replace').read()
+    except OSError: return ''
+for f in sorted(glob.glob(os.path.join(O, 'play*.txt')) + glob.glob(os.path.join(O, 'menu*.txt'))):
+    s = rd(f)
+    if 'K143 xfer' not in s: continue
+    ld = re.search(r'^H1 env SHEPHERD_LOG_DIR=(\S+)', s, re.M)
+    print(f"   {os.path.basename(f)} ({ld[1].rsplit('/', 1)[-1] if ld else 'no log dir line'}):")
+    for m in re.findall(r'^(K143 xfer align:[^\n]*)', s, re.M)[:1]: print(f"      {m[:240]}")
+    for m in re.findall(r'^(K143 xfer staging pool[^\n]*)', s, re.M)[:4]: print(f"      {m[:240]}" + ('  !!' if 'CACHED' in m else ''))
+    ref = re.findall(r'^(K143 xfer REFUSED[^\n]*)', s, re.M)
+    rcpu = [m for m in ref if 'written on the CPU instead' in m]; ref = [m for m in ref if m not in rcpu]
+    print(f"      refused copies: {len(ref)}" + ('  !! the target is 0: each line names the GL texture (the engine lines below name the asset)' if ref else ' (the target)'))
+    for m in ref[:24]: print(f"      !! {m[:260]}")
+    if rcpu:
+        print(f"      refused from the aligned block too, then written on the CPU (the pictures exact; the unit does not take the staging blocks -- report it): {len(rcpu)}  !")
+        for m in rcpu[:6]: print(f"      !  {m[:260]}")
+    for m in re.findall(r'^(K143 xfer (?:staged|swizzled on the CPU)[^\n]*)', s, re.M)[:4]: print(f"      {m[:240]}")
+    xs = re.findall(r'^((?:CP\w+|END) vgl xfer: [^\n]*)', s, re.M)
+    if xs:
+        x = xs[-1]; i = x.find('kit 14.3')
+        print(f"      {x.split(':')[0]}: {x[x.find(':') + 2:x.find(';') if x.find(';') > 0 else 120][:150]} ... {x[i:] if i >= 0 else '(no kit 14.3 part: an older host)'}"
+              + ('  !!' if re.search(r'refused [1-9]|[1-9]\d* over 100 ms|cached pools skipped [1-9]', x) else ''))
+for e in sorted(glob.glob(os.path.join(O, 'runtime', 'logs', '*', 'engine.log'))):
+    s = rd(e)
+    ms = re.findall(r'^\[\s*(\d+)\][^\n]*?(\[k143\] xfer[^\n]*)', s, re.M)
+    if not ms: continue
+    n = os.path.basename(os.path.dirname(e))
+    end = [m for m in ms if m[1].startswith('[k143] xfer END')]; ms = [m for m in ms if m not in end]   # (the END line counts; it is not a texture)
+    rf = [m for m in ms if 'REFUSED by' in m[1]]                    # (refused: the texture keeps what its memory held)
+    rc = [m for m in ms if 'REFUSED the copy' in m[1]]              # (refused from the aligned block too, then written on the CPU: exact)
+    print(f"   {n}/engine.log: {len(ms)} [k143] xfer texture lines, {len(rf)} REFUSED" + ('  !!' if rf else '') + (f", {len(rc)} refused then written on the CPU (exact)  !" if rc else ''))
+    for fr, m in (rf[:30] + rc[:6] + [x for x in ms if x not in rf and x not in rc][:12] if len(ms) > 48 else ms):
+        print(f"      f{fr} {m[:250]}" + ('  !!' if 'REFUSED by' in m else '  !' if 'REFUSED the copy' in m else ''))
+    for fr, m in end[-1:]:
+        print(f"      f{fr} {m[:250]}" + ('  !!' if rf or 'NOT NAMED' in m else '  !' if re.search(r'saw REFUSED [1-9]', m) else ''))
+PYEOF
+
+# 5k4. (kit 14.3 integration, vita/notes/kit14-3-integration.md) THE WALK, the kit 14.3 lines of each start (host log + its k143-* engine log) that the other 14.3
+#     sections do not print: the crown clip's decoder memory (vram: 'K143 clip memory' at boot / at the clip / given back, the valve, any 'WARN K8 video' or 'WARN K143'
+#     = !!, the vgl pools / spill at CP4000-5000 against kit 14.2 STEP 1's 23,402 / 12,649 / 11,533 KiB vram free), the IL text let go (ilmem: 'K143 ILMEM', every
+#     'k143 il window' line = the IL card reads / unpacks after each load, 'K143 il (CPend)', row C's 'CPend k141 ilz'), EVERY 'STK end' line with !! over half its
+#     stack (mem D1), the memory's room at the end ('MEM end' largest free + gap, 'K10 MEM end' ladder / refusals, 'K13 SHORT', the ARENA FAIL count: jit's lesson --
+#     0 heap-cap refusals alone is not a fit); per engine log the late-binding atlases (ui: requested / registered, !! 'wasn't listened to' / 'not in its map' > 0 /
+#     '[SpriteAtlasLoader] Failed to load'), the Settings parts ('[k12] ... [k143 parts' and the first-use type tables), the render prep and the Start pass (prep: the
+#     ON line, the float rules, the guard's exit line, the =check line 'N compared, 0 differ', !! any 'FAIL [k143]'), the lit row's line; and per profiler window of
+#     prof.tsv the 14.3 rows a frame: 'Start calls' (self ms) + its parked count, the walk + the prep chunks, the prep workers' blocks, the lit zone's split.
+echo "--- kit 14.3: THE WALK's 14.3 lines (the crown clip's memory, the IL text, the stacks, the room at the end, the atlases, Settings, the render prep, the windows)"
+python3 -I - "$O" <<'PYEOF'
+import glob, os, re, sys
+O = sys.argv[1]
+def rd(p):
+    try: return open(p, errors='replace').read()
+    except OSError: return ''
+def show(s, pat, n=4, bad=None, ok=None):
+    ms = re.findall(r'^(' + pat + ')', s, re.M)
+    ms = [m if isinstance(m, str) else m[0] for m in ms]
+    for m in (ms if len(ms) <= n else ms[:n // 2] + ms[-(n - n // 2):]):
+        flag = bad and re.search(bad, m) and not (ok and re.search(ok, m))
+        print(f"      {'!! ' if flag else ''}{m[:300]}")
+    return ms
+for f in sorted(glob.glob(os.path.join(O, 'play*.txt')) + glob.glob(os.path.join(O, 'menu*.txt'))):
+    s = rd(f)
+    if 'K143 ' not in s: continue
+    ld = re.search(r'^H1 env SHEPHERD_LOG_DIR=(\S+)', s, re.M)
+    print(f"   {os.path.basename(f)} ({ld[1].rsplit('/', 1)[-1] if ld else 'no log dir line'}):")
+    show(s, r'(?:WARN )?K143 clip memory[^\n]*', 10, r'^WARN|NOT ARMED|drawn black')
+    show(s, r"K8 video 'Intro'[^\n]*", 4)
+    show(s, r'WARN K8 video[^\n]*', 4, r'.')
+    for c in ('CP4000', 'CP4500', 'CP5000'):
+        show(s, c + r' vgl (?:pools|spill)[^\n]*', 2, r'holds [1-9]')
+    show(s, r'K143 ILMEM[^\n]*', 2, r'off \(no k143-ilbody')
+    w = show(s, r'k143 il window[^\n]*', 12)
+    show(s, r'K143 il \(CPend\)[^\n]*', 3, r' [1-9]\d* error|[1-9]\d* still held')
+    show(s, r'CPend k141 ilz[^\n]*', 1, r'[1-9]\d* FAILED|[1-9]\d* bad bytes')
+    show(s, r'(?:WARN K143 il|FAIL K141 ilz)[^\n]*', 4, r'.')
+    show(s, r'H1 stacks[^\n]*', 1); show(s, r'H2 partition[^\n]*', 1)
+    for m in re.findall(r'^(STK end: [^\n]*)', s, re.M):
+        st = re.search(r'stack (\d+) KiB, deepest use (\d+) KiB', m)
+        over = st and int(st[2]) * 2 > int(st[1])
+        print(f"      {'!! over half its stack: ' if over else ''}{m[:200]}")
+    show(s, r'MEM end:[^\n]*', 1)
+    mem = re.search(r'^MEM end:[^\n]*largest free (\d+) KiB[^\n]*gap (\d+) KiB', s, re.M)
+    if mem: print(f"      the room at the end: largest free {mem[1]} KiB, gap {mem[2]} KiB" + ('  !! gap 0 / under 512 KiB largest free (jit\'s verify round: not a fit)' if int(mem[2]) == 0 or int(mem[1]) < 512 else ''))
+    show(s, r'K10 MEM end[^\n]*', 1, r'[1-9]\d* takes refused|[1-9]\d* guard refusals')
+    sh = re.findall(r'^(K13 SHORT[^\n]*)', s, re.M)
+    if sh: print(f"      {sh[-1][:300]}")
+    af = len(re.findall(r'ARENA FAIL', s))
+    print(f"      ARENA FAIL lines: {af}" + ('  !! (halved block requests: the arena ran short)' if af else ''))
+    show(s, r'PIN shepherd-prep[^\n]*', 2, r'NOT PINNED|differs')
+    show(s, r'(?:PASS|FAIL) END frame[^\n]*', 1, r'^FAIL')
+for e in sorted(glob.glob(os.path.join(O, 'runtime', 'logs', 'k143-*', 'engine.log'))):
+    s = rd(e); d = os.path.dirname(e)
+    print(f"   {os.path.basename(d)}/engine.log:")
+    def eng(pat, n=4, bad=None, ok=None):
+        ms = [(a, b) for a, b in re.findall(r'^\[\s*(\d+)\][^\n]*?(' + pat + ')', s, re.M)]
+        for fr, m in (ms if len(ms) <= n else ms[:n // 2] + ms[-(n - n // 2):]):
+            flag = bad and re.search(bad, m) and not (ok and re.search(ok, m))
+            print(f"      {'!! ' if flag else ''}f{fr} {m[:300]}")
+        return ms
+    eng(r'\[k143\] late-binding sprite atlases[^\n]*', 1, r' OFF|off \(', r'SHEPHERD_K143_(?:ATLAS|UI)=0\)')
+    a = eng(r"\[k143\] f\d+: atlas '[^\n]*", 8)
+    for bad in (r"wasn't listened to[^\n]*", r'not in its map[^\n]*', r'\[SpriteAtlasLoader\] Failed to load[^\n]*'):
+        eng(bad, 4, r"listened|Failed|[1-9]\d* not in its map", r' 0 not in its map')
+    eng(r'\[k12\] Settings: the PS Vita tab added[^\n]*', 6)
+    eng(r'\[k143\] f\d+ first-use type tables[^\n]*', 3)
+    eng(r'\[k143\] render prep[^\n]*', 4, r'off \(|[1-9]\d* job faults|[1-9]\d* differ|WRN', r'off \(SHEPHERD_K143_PREP=0\)')
+    eng(r'\[k143\] float rules[^\n]*', 4, r'NOT|differ')
+    eng(r'FAIL \[k143\][^\n]*', 6, r'.')
+    eng(r"\[k143\] the Start pass's queue[^\n]*", 2)
+    eng(r'\[k143\] lit[^\n]*', 2)
+    pt = rd(os.path.join(d, 'prof.tsv'))
+    rows = {}
+    for l in pt.splitlines():
+        c = l.split('\t')
+        if len(c) < 6 or not c[0].startswith('[window'): continue
+        w = c[0][8:c[0].index(']')]
+        try: fr = int(c[1])
+        except ValueError: continue
+        if fr <= 0: continue
+        if re.match(r'(Start calls|render: world: renderer walk|render: world: prep chunks|world: prep blocks|world: render prep chunks|world: the main thread\'s wait for prep|world: lit zone|render: world: lit draws|world: lit draws)', c[3]):
+            try: v = float(c[4]) / fr if c[2] == 'count' else float(c[5]) / fr
+            except ValueError: continue
+            rows.setdefault(w, []).append(f"{c[3][:70]} {v:.3f}{' /f' if c[2] == 'count' else ' ms/f'}")
+    for w, rs in rows.items():
+        print(f"      [{w}]")
+        for r in rs[:14]: print(f"         {r}")
+PYEOF
+
+# 5k5. (kit 14.4 cprep, vita/notes/kit14-4-cprep.md) THE WORLD WALK PER RECORD: the native drawing prep's engine lines ('[k144] native drawing prep' ON / off /
+#     the exit line, !! any 'FAIL [k144]' or '[k144] native prep check' / 'native sort check' WRN line) and, per profiler window of every prof.tsv in this pull, the
+#     walk row ('render: world: renderer walk + mask + cull + items', incl.: kit 14.3's prep chunks are inside it) in ms a frame AND per record: us per renderer
+#     walked, us per draw item, the share the C code took, us per record inside the native calls (+ their reference fix-ups), us per record left to managed
+#     code, the sort. The owner's hand-played starts anchor their windows at different moments, so two steps' windows hold different content (kit 14.3:
+#     STEP 1 intro 2,028 renderers / 814 items a frame against STEP 2's 2,304 / 447; fight 2,897 against 5,773): compare the walk between two starts PER
+#     RECORD, never in ms a frame, and only call a gain when the two windows' content matches -- renderers a frame within ~15 % AND draw items a frame within
+#     ~25 % (kit 14.3's STEP 1 / STEP 2 pairs match in neither window: the line says so for every window against those references).
+#     Kit 14.3's DEVICE references (us per renderer walked): its chunks (STEP 1) 16.4 intro / 11.1 fight; the managed walk (STEP 2) 12.6 / 6.3.
+echo "--- kit 14.4 cprep: the world walk per record (the native drawing prep's lines; per profiler window: ms a frame, us per renderer walked / per draw item, the C share)"
+python3 -I - "$O" <<'PYEOF'
+import glob, os, re, sys
+O = sys.argv[1]
+def rd(p):
+    try: return open(p, errors='replace').read()
+    except OSError: return ''
+REF = {'scene:Game Biome Intro': (16.36, 12.61, 2028, 2304, 814, 447), 'log:Spawn Dungeon': (11.11, 6.29, 2897, 5773, 290, 660)}   # kit 14.3 DEVICE: (STEP 1 chunks, STEP 2 managed) us per renderer; renderers, draw items a frame
+seen = 0
+for d in sorted(glob.glob(os.path.join(O, 'runtime', 'logs', '*'))):
+    s = rd(os.path.join(d, 'engine.log')); pt = rd(os.path.join(d, 'prof.tsv'))
+    if '[k144] native' not in s and 'FAIL [k144]' not in s and 'render: world: renderer walk' not in pt: continue
+    seen += 1
+    print(f"   {os.path.basename(d)}:")
+    for pat, n in ((r'\[k144\] native drawing prep (?:ON|off)[^\n]*', 1), (r'FAIL \[k144\][^\n]*', 4), (r'\[k144\] native drawing prep: [^\n]*', 1), (r'\[k144\] native (?:prep|sort) check[^\n]*', 4), (r'\[k143\] render prep (?:ON|off)[^\n]*', 1)):
+        for fr, m in re.findall(r'^\[\s*(\d+)\][^\n]*?(' + pat + ')', s, re.M)[:n]:
+            bad = m.startswith('FAIL') or 'check:' in m[:30] or re.search(r'check: \d+ answers compared, [1-9]|[1-9]\d* permutations differ', m)
+            print(f"      {'!! ' if bad else ''}f{fr} {m[:420]}")
+    win = {}
+    for l in pt.splitlines():
+        c = l.split('\t')
+        if len(c) < 7 or not c[0].startswith('[window'): continue
+        w = c[0][8:c[0].index(']')]
+        try: fr = int(c[1]); n5 = float(c[4]); incl = float(c[5])
+        except ValueError: continue
+        if fr <= 0: continue
+        r = win.setdefault(w, {'f': fr}); nm = c[3]
+        if c[2] == 'scene': r['span'] = nm
+        elif nm.startswith('render: world: renderer walk'): r['walk'] = incl
+        elif nm == 'render: world: sort': r['sort'] = incl
+        elif nm.startswith('world: renderers walked'): r['rec'] = n5
+        elif nm == 'world: draw items': r['items'] = n5
+        elif nm.startswith('world: records the native prep read and applied in C'): r['inc'] = n5
+        elif nm.startswith("world: time in the native prep's calls"): r['cus'] = n5
+        elif nm.startswith('world: native prep calls'): r['calls'] = n5
+        elif nm.startswith('world: time in the native sort'): r['sus'] = n5
+    for w, r in win.items():
+        if 'walk' not in r or not r.get('rec'): continue
+        f = r['f']; rec = r['rec']; it = r.get('items', 0); up = r['walk'] * 1000 / rec
+        line = (f"[{w}] {r.get('span', '')} {f} frames: walk {r['walk'] / f:.2f} ms a frame = {up:.2f} us per renderer walked ({rec / f:.0f} a frame)"
+                + (f", {r['walk'] * 1000 / it:.1f} us per draw item ({it / f:.0f} a frame)" if it else ''))
+        if r.get('inc'):
+            ic = r['inc']; cus = r.get('cus', 0); left = rec - ic
+            line += (f"; C took {100 * ic / rec:.1f} % ({ic / f:.0f} a frame in {r.get('calls', 0) / f:.0f} calls): {cus / ic:.2f} us per record in the native calls + fix-ups"
+                     + (f", the rest of the zone {(r['walk'] * 1000 - cus) / left:.2f} us per record left to managed code" if left > 0 else ''))
+        if 'sort' in r: line += f"; sort {r['sort'] / f:.2f} ms a frame" + (f" ({r['sort'] * 1000 / it:.2f} us per draw item{'; C ' + format(r['sus'] / f / 1000, '.2f') + ' ms' if r.get('sus') else ''})" if it else '')
+        print(f"      {line}")
+        for k, (u1, u2, n1, n2, i1, i2) in REF.items():
+            if w.startswith(k):
+                rf, itf = rec / f, it / f; near = [x for x, nn, ii in (('STEP 1 (chunks)', n1, i1), ('STEP 2 (managed walk)', n2, i2)) if abs(rf / nn - 1) <= 0.15 and abs(itf / ii - 1) <= 0.25]
+                print(f"         kit 14.3 DEVICE in this window: STEP 1 (chunks) {u1} / STEP 2 (managed walk) {u2} us per renderer walked ({n1} / {n2} renderers, {i1} / {i2} draw items a frame); "
+                      + (f"the content matches {', '.join(near)} (renderers within 15 %, items within 25 %)" if near else f"!! {rf:.0f} renderers / {itf:.0f} items a frame match neither (renderers within 15 % AND items within 25 %): a content difference, not a verdict"))
+if not seen: print("   (no runtime/logs/*/ folder in this pull with a world walk row or a [k144] line)")
+PYEOF
+
+# 5k6. (kit 14.4 integration, vita/notes/kit14-4-integration.md) THE KIT 14.4 STEPS: per host log (its H1 SHEPHERD_LOG_DIR names the step), the 14.4 host lines
+#     the other 14.4 sections do not print -- runonce ('K144 RUNONCE', every 'K144 sweep' with !! over 60 ms, 'k144 runonce:' at the checkpoints, 'K144 runonce
+#     (CPend)'), clip ('K144 clip', 'K8 video ... closed', !! 'WARN K8 video' / 'WARN K144' / 'THE CLIP HELD ITS PICTURE', the nine 'K144 CLIPTEST' lines with !! a
+#     STALL in rhythms 1-4 or 8), the JIT ('J1' / 'J2' when the app has it), the boot ('K7 BOOT TOTAL'), the room at the end ('MEM end' largest free + gap, 'K10
+#     MEM end' ladder / refusals, 'K13 SHORT', the ARENA FAIL count: 0 heap-cap refusals alone is not a fit); per k144-* engine log the 14.4 lines 5k5 / 5n4 / 5n5
+#     do not print (mem: the id table, the memos, the pack index, the child lists -- !! the shared empty list not 0; cdispatch: the dispatch line; render: the lit
+#     decisions kept, the post path; spine: the schedule's exit line; ahead: the ON / end lines; fixes: the end line whole; !! any 'FAIL [k144]' / 'FAIL k144');
+#     per prof.tsv window the main thread's ms a frame (the sum of self) and the 14.4 rows against kit 14.3 STEP 1's DEVICE numbers (intro / fight: the walk
+#     zone 33.2 / 32.2 with the prep chunks, the sort 2.19 / 0.99, lit draws 46.5 / 16.8, post + Stylizer 8.51 / 6.32, 'Update loop' self 14.25 / 11.83,
+#     Triggers2D.Step 6.42 / 13.7, diagnostics after the frame 2.46 / 1.11; the whole frame 189.2 / 165.7: the sum of self of every zone, type, coroutine and scene row); and THE IL-IN-VIDEO-MEMORY PAIR (k144-walk5a-il-vram
+#     against k144-walk5b-il-main) side by side: K7 BOOT TOTAL, K13 SHORT spare, the GC heap at CPend against its cap, newlib's top, the intro and fight ms a frame,
+#     the transfer refusals, any WARN K8 video -- the owner's A/B for kit 15's default.
+echo "--- kit 14.4: THE STEPS' 14.4 lines (runonce, clip, the JIT, the room at the end, the engine rows, the windows against 14.3, the IL-in-video-memory pair)"
+python3 -I - "$O" <<'PYEOF'
+import glob, os, re, sys
+O = sys.argv[1]
+def rd(p):
+    try: return open(p, errors='replace').read()
+    except OSError: return ''
+def show(s, pat, n=4, bad=None, ok=None):
+    ms = re.findall(r'^(' + pat + ')', s, re.M)
+    ms = [m if isinstance(m, str) else m[0] for m in ms]
+    for m in (ms if len(ms) <= n else ms[:n // 2] + ms[-(n - n // 2):]):
+        flag = bad and re.search(bad, m) and not (ok and re.search(ok, m))
+        print(f"      {'!! ' if flag else ''}{m[:330]}")
+    return ms
+host = {}
+for f in sorted(glob.glob(os.path.join(O, 'play*.txt')) + glob.glob(os.path.join(O, 'menu*.txt'))):
+    s = rd(f)
+    if not re.search(r'^(?:WARN |FAIL )?K144 ', s, re.M): continue
+    ld = re.search(r'^H1 env SHEPHERD_LOG_DIR=(\S+)', s, re.M); step = ld[1].rsplit('/', 1)[-1] if ld else '(no SHEPHERD_LOG_DIR line: a plain start or a test start)'
+    host[step] = s
+    print(f"   {os.path.basename(f)} ({step}):")
+    show(s, r'K7 BOOT[^\n]*TOTAL[^\n]*', 1)
+    show(s, r'K144 RUNONCE[^\n]*', 1)
+    for m in re.findall(r'^(K144 sweep[^\n]*)', s, re.M)[:12]:
+        ms = re.search(r'([\d.]+) ms in all', m); print(f"      {'!! over 60 ms: ' if ms and float(ms[1]) > 60 else ''}{m[:260]}")
+    show(s, r'K144 runonce \(CPend\)[^\n]*', 1)
+    show(s, r"(?:K144 clip|K8 video 'Intro' closed|K8 video 'Devolver[^']*' closed)[^\n]*", 8, r'HELD ITS PICTURE|restarts [1-9]')
+    for m in re.findall(r'^(K144 CLIPTEST[^\n]*)', s, re.M):
+        r = re.search(r'rhythm (\d)', m); bad = 'STALL' in m and r and r[1] in '12348'
+        print(f"      {'!! ' if bad else ''}{m[:300]}")
+    show(s, r'(?:WARN K8 video|WARN K144|FAIL K144)[^\n]*', 6, r'.')
+    show(s, r'J[12] [^\n]*', 4, r'block full [1-9]|MISMATCHES [1-9]')
+    mem = re.search(r'^MEM end:[^\n]*largest free (\d+) KiB[^\n]*gap (\d+) KiB', s, re.M)
+    if mem: print(f"      the room at the end: largest free {mem[1]} KiB, gap {mem[2]} KiB" + ('  !! gap 0 / under 1,024 KiB largest free' if int(mem[2]) == 0 or int(mem[1]) < 1024 else ''))
+    show(s, r'K10 MEM end[^\n]*', 1, r'[1-9]\d* takes refused|[1-9]\d* guard refusals')
+    sh = re.findall(r'^(K13 SHORT[^\n]*)', s, re.M)
+    if sh: print(f"      {sh[-1][:300]}")
+    af = len(re.findall(r'^[^\n]*ARENA FAIL', s, re.M)); print(f"      ARENA FAIL lines: {af}" + ('  !!' if af else ''))
+    show(s, r'(?:PASS|FAIL) END frame[^\n]*', 1, r'^FAIL')
+ENG = r'\[k144\] (?:id table|transform memos|the pack\'s object index|child lists|dispatch|lit decisions|the post path|ahead|clip|spine)[^\n]*|\[k144 fixes\][^\n]*|\[k143\] spine[^\n]*kit 14\.4[^\n]*|FAIL \[k144\][^\n]*|FAIL k144[^\n]*'
+for e in sorted(glob.glob(os.path.join(O, 'runtime', 'logs', 'k144-*', 'engine.log'))):
+    s = rd(e); d = os.path.basename(os.path.dirname(e)); print(f"   {d}/engine.log:")
+    for m in re.findall(r'^\[\s*(\d+)\]\s+(' + ENG + ')', s, re.M)[:24]:
+        t = m[1]; bad = t.startswith('FAIL') or re.search(r'shared empty list holds [1-9]|capacity [1-9]', t)
+        print(f"      {'!! ' if bad else ''}f{m[0]} {t[:420]}")
+REF = {'scene:Game Biome Intro': dict(frame=189.2, walk=33.2, sort=2.19, lit=46.5, post=8.51, upd=14.25, trig=6.42, diag=2.46),
+       'log:Spawn Dungeon Single Player HUD': dict(frame=165.7, walk=32.2, sort=0.99, lit=16.8, post=6.32, upd=11.83, trig=13.7, diag=1.11)}
+ROWS = [('walk', r'^render: world: (?:renderer walk|prep chunks)'), ('sort', r'^render: world: sort'), ('lit', r'^render: world: lit draws'), ('post', r'^render: post \+ Stylizer'),
+        ('upd', r'^Update loop$'), ('late', r'^LateUpdate loop$'), ('fixed', r'^FixedUpdate loop$'), ('trig', r'^Triggers2D\.Step$'), ('diag', r'^diagnostics after the frame'),
+        ('sync', r'^render: main thread\'s wait at sync points')]
+wins = {}
+for p in sorted(glob.glob(os.path.join(O, 'runtime', 'logs', 'k144-*', 'prof.tsv'))):
+    d = os.path.basename(os.path.dirname(p)); W = {}
+    for l in open(p, errors='replace'):
+        c = l.rstrip('\n').split('\t')
+        if len(c) < 7 or not c[0].startswith('[window '): continue
+        w = c[0][8:c[0].index(']')]; r = W.setdefault(w, dict(f=int(c[1]) if c[1].isdigit() else 0, tot=0.0))
+        try: sf = float(c[6])
+        except ValueError: continue
+        if c[2] in ('zone', 'type', 'coro', 'scene'): r['tot'] += sf   # (every kind but the counts: the main thread's frame = the sum of self)
+        for k, pat in ROWS:
+            if c[2] == 'zone' and re.search(pat, c[3]): r[k] = r.get(k, 0.0) + sf
+    wins[d] = W
+    for w, r in W.items():
+        if not r['f']: continue
+        f = r['f']; ref = next((v for k, v in REF.items() if w.startswith(k)), None)
+        parts = [f"{k} {r[k] / f:.2f}" + (f" ({ref[k]})" if ref and k in ref else '') for k, _ in ROWS if k in r]
+        print(f"   {d} [{w}] {f} frames: the main thread {r['tot'] / f:.1f} ms a frame" + (f" (kit 14.3 STEP 1 DEVICE {ref['frame']})" if ref else '') + '; ' + ', '.join(parts))
+A, B = 'k144-walk5a-il-vram', 'k144-walk5b-il-main'
+if A in host or B in host or A in wins or B in wins:
+    print(f"   THE IL-IN-VIDEO-MEMORY PAIR: {A} (ON) vs {B} (OFF)")
+    def hv(s, pat):
+        m = re.findall(pat, s or '', re.M); return m[-1] if m else '-'
+    for lab, pat in (('K7 BOOT TOTAL s', r'^K7 BOOT[^\n]*TOTAL ([\d.]+) s'), ('K13 SHORT', r'^K13 SHORT[^\n]*?((?:spare|SHORT) [\d.]+ MiB)'),
+                     ('GC heap at CPend KiB', r'^CPend[^\n]*gc heap(?:@gc)? (\d+) KiB'), ('the GC cap MiB', r'cap (\d+) MiB'),
+                     ('newlib top (sbrk peak) KiB', r'^MEM end:[^\n]*peak (\d+)'), ('transfers refused', r'^END vgl xfer:[^\n]*refused (\d+)'),
+                     ('WARN K8 video', r'^(WARN K8 video[^\n]{0,80})'), ('IL pool line', r'^(H2 IL pool[^\n]{0,120})')):
+        print(f"      {lab}: ON {hv(host.get(A), pat)} | OFF {hv(host.get(B), pat)}")
+    for w in ('scene:Game Biome Intro+20:240', 'log:Spawn Dungeon Single Player HUD+30:330'):
+        a = wins.get(A, {}).get(w); b = wins.get(B, {}).get(w)
+        fa = f"{a['tot'] / a['f']:.1f}" if a and a['f'] else '-'; fb = f"{b['tot'] / b['f']:.1f}" if b and b['f'] else '-'
+        print(f"      [{w}] the main thread ms a frame: ON {fa} | OFF {fb}")
+PYEOF
+# 5k7. (kit 15 integration, vita/notes/kit15-integration.md) THE KIT 15 STEPS: per host log (its H1 SHEPHERD_LOG_DIR names the step) the kit 15 host lines --
+#     evict ('J1 evict', every 'J3 evict' pass with its EVICTED / left alone / ms, !! 'WARN J3', the END's 'J2 kit 15 evict' / 'J2 kit 15 block' and the J2
+#     lockstep line: !! MISMATCHES or 'on a first run' above 0 (STEP 0's decision, kit15-evict.md section 9), the FAIL END's J2 lines), interp ('K15 INTERP rows':
+#     !! rows 0x0 without the OFF arm's line), engine ('K15 CORE' census: the main thread's preemptions; CPend's threads), memdive ('K15 end reports', !! a 'NOTE
+#     K15'), mem ('K15 mem defaults'), fixes ('K15 fixes defaults', 'K15 DMR'), route ('K15 plain start' / '[scenestop]'), tools ('K15 SPROF'), aot ('K10 learn
+#     (CPend)'), the room at the end ('K13 SHORT', 'MEM end', 'K10 MEM end', ARENA FAIL count) and 'K7 BOOT TOTAL'; per k15-* engine log the engine's [k15 ...]
+#     lines (dead references / loose objects, quick native calls, churn, the loading holds and the packed index, the guard band, the quote zoom, the order row,
+#     !! '[k15] end report NOT MADE', !! a '300 %' / '317 % drawn on top' scene-change line = mem's fix missing).
+echo "--- kit 15: THE STEPS' kit 15 lines (eviction, the interpreter rows, the core census, the end reports, mem, fixes, the plain start, the room at the end)"
+python3 -I - "$O" <<'PYEOF'
+import glob, os, re, sys
+O = sys.argv[1]
+def rd(p):
+    try: return open(p, errors='replace').read()
+    except OSError: return ''
+def show(s, pat, n=4, bad=None):
+    ms = [m if isinstance(m, str) else m[0] for m in re.findall(r'^(' + pat + ')', s, re.M)]
+    for m in (ms if len(ms) <= n else ms[:n // 2] + ms[-(n - n // 2):]):
+        print(f"      {'!! ' if bad and re.search(bad, m) else ''}{m[:330]}")
+    return ms
+for f in sorted(glob.glob(os.path.join(O, 'play*.txt')) + glob.glob(os.path.join(O, 'menu*.txt'))):
+    s = rd(f)
+    if not re.search(r'^(?:WARN |NOTE |FAIL )?K15[ T]|^J1 evict', s, re.M): continue
+    ld = re.search(r'^H1 env SHEPHERD_LOG_DIR=(\S+)', s, re.M); step = ld[1].rsplit('/', 1)[-1] if ld else '(no SHEPHERD_LOG_DIR line: a plain start or a test start)'
+    print(f"   {os.path.basename(f)} ({step}):")
+    show(s, r'K7 BOOT[^\n]*TOTAL[^\n]*', 1)
+    show(s, r'K15 plain start[^\n]*', 1)
+    show(s, r'K15 INTERP rows[^\n]*', 1, r'rows 0x0' if 'SHEPHERD_K15_INTERP=0' not in s else None)
+    show(s, r'K15 (?:mem defaults|fixes defaults|DMR)[^\n]*', 3)
+    show(s, r'J1 evict[^\n]*', 1)
+    j3 = re.findall(r'^((?:WARN )?J3 evict[^\n]*)', s, re.M)
+    if j3:
+        print(f"      J3 evict passes: {len(j3)} line(s); first / last:")
+        for m in j3[:2] + (j3[-2:] if len(j3) > 4 else j3[2:]): print(f"      {'!! ' if m.startswith('WARN') else ''}{m[:300]}")
+    for m in re.findall(r'^(WARN J3[^\n]*)', s, re.M)[:4]: print(f"      !! {m[:300]}")
+    show(s, r'J2 kit 15 (?:evict|block)[^\n]*', 2)
+    for m in re.findall(r'^(J2 [^\n]*lockstep runs[^\n]*)', s, re.M)[:2]:
+        mm = re.search(r'MISMATCHES (\d+)', m); fr = re.search(r'on a first run (\d+)', m)
+        bad = (mm and int(mm[1]) > 0) or (fr and int(fr[1]) > 0)
+        print(f"      {'!! (STEP 0 decision: kit15-evict.md section 9) ' if bad else ''}{m[:330]}")
+    show(s, r'\[shepjit\] LOCKSTEP RACE[^\n]*', 4, r'.')
+    show(s, r'J2 (?:baseline JIT at the FAIL END|\(FAIL END\))[^\n]*', 4)
+    show(s, r'K15 CORE (?:ON|CPend|CP\d+)[^\n]*', 3)
+    show(s, r'K15 end reports[^\n]*', 1, r'[1-9]\d* OutOfMemory')
+    show(s, r'NOTE K15[^\n]*', 4, r'.')
+    show(s, r'K15 SPROF[^\n]*', 3, r'WARN')
+    show(s, r'K10 learn \(CPend\)[^\n]*', 1)
+    show(s, r'K13 SHORT[^\n]*', 2)
+    show(s, r'MEM end[^\n]*', 1)
+    show(s, r'K10 MEM end[^\n]*', 1)
+    af = len(re.findall(r'ARENA FAIL', s))
+    if af: print(f"      !! ARENA FAIL lines: {af}")
+for e in sorted(glob.glob(os.path.join(O, 'runtime', 'logs', 'k15-*', 'engine.log')) + glob.glob(os.path.join(O, 'runtime', 'logs', 'play-mt', 'engine.log'))):
+    s = rd(e)
+    if '[k15' not in s: continue
+    print(f"   {os.path.relpath(e, O)}:")
+    lines = re.findall(r'^\[ *(\d+)\] *((?:FAIL |WRN )?\[k15[^\]]*\][^\n]*)', s, re.M)
+    seen = {}
+    for fr, m in lines:
+        key = re.match(r'\[k15[^\]]*\]\s*(?:f\d+\s+)?[^\s(]+\s*[^\s(]*', m)[0]
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] <= 2: print(f"      {'!! ' if 'NOT MADE' in m or m.startswith('FAIL') else ''}f{fr} {m[:300]}")
+    for fr, m in re.findall(r'^\[ *(\d+)\] *(\[k12\] scene change[^\n]*(?:300 %|317 %)[^\n]*)', s, re.M)[:3]:
+        print(f"      !! (mem's fix missing on this path) f{fr} {m[:260]}")
+    show(s, r'\[scenestop\][^\n]*', 2)
+PYEOF
 # 5c. (kit #7, track probes) the Devolver splash: kit #6's device run had no splash time (data/video-lengths.tsv was not on the card:
 #     every engine log said VIDEO(0 clip lengths), the measurement apps' H1 line "not re-based"). Per app: the host's H1 frame-clock line
 #     (frame-clock apps: "re-based by 376" = the table was read), the engine's Devolver clip line (its length: 6.267 s from the table, or 0 s),
@@ -564,6 +1096,135 @@ for e in $O/runtime/logs/*/engine.log(N); do
 done
 [[ -f $O/cache/gxp/LISTING.txt ]] && echo "   cache/gxp/: $(grep -c 'gxpc' $O/cache/gxp/LISTING.txt) program set file(s)"
 grep -hE 'gxp cache|FALLBACK: the shader compiler rejected' $O/runtime/logs/*/engine.log(N) 2>/dev/null | grep -E 'empty slot|rejected' | sort -u | cut -c1-220 | sed 's/^/   REFUSED: /' | head -8
+# 5n. (kit 14.1 boot, vita/notes/kit14-1-boot.md) the launchers' clip lines in their host logs: the order (the logo clip first, the game's), the first clip's decoder
+#     work area (on a 1 MiB boundary: which way the console took is device evidence), clip 2 on the re-created decoder, the luma-red clear's time (ESTIMATE ~6-10 ms
+#     a picture; kit 13.1 DEVICE 52 ms), the boot's TIME TO SPLASH / release, and any K141 fallback line.
+echo "--- kit 14.1 boot lines (the launchers' host logs)"
+for f in $O/play-*launcher*.txt(N); do
+  [[ $f == *.prev.txt ]] && continue
+  n=$(grep -cE 'kit 14\.1|K141' "$f" 2>/dev/null); (( n )) || { echo "   ${f:t}: no kit 14.1 line (a kit 14 launcher's log?)"; continue; }
+  echo "   ${f:t}:"; grep -hE 'K8 L launcher: kit #12 boot sequence|K13 clip [12]:|K141|K8 BOOT|K12 boot sequence' "$f" | cut -c1-240 | sed 's/^/      /' | head -${SHOW_K141B:-14}
+done
+# 5n1. (kit 14.2 boot, vita/notes/kit14-2-boot.md) the host's K142 lines -- every app: "K142 boot steps" (the process time of each host step: where the
+#      boot goes); the launchers: "K142 launcher boot" (the order this start took) and "K142 the partition behind the logos" (a WARN = the launcher gave
+#      back a whole MiB or more of user memory at its release: report it). The engine: a refused shepherd.pk2 ("not used": the version-1 file was read) and
+#      the chunked pack's decoded-hash checks (any BAD = report it; "N on the reading thread, X ms" = what the first-decode check cost that start).
+echo "--- kit 14.2 boot lines (the host's K142 lines; the chunked pack's refusal / hash checks)"
+for f in $O/*.txt(N); do
+  [[ $f == *.prev.txt ]] && continue
+  n=$(grep -cE '^(WARN )?K142 ' "$f" 2>/dev/null); (( n )) || continue
+  echo "   ${f:t}:"; grep -hE '^(WARN )?K142 ' "$f" | cut -c1-300 | awk '/^WARN/ { print "      !! " $0; next } { print "      " $0 }' | head -${SHOW_K142:-8}
+done
+# 5n1b. (kit 14.3 boot, vita/notes/kit14-3-boot.md) the launchers' "K143 launcher boot" (did the engine start behind the logos this start?), "K143 the engine's
+#      start behind the logos" (the user memory the early threads took, vitaGL's threshold, where vitaGL's malloc (1) came from: a WARN = report it), "K143
+#      the fast-TLS survey at the gate" (a WARN = a slot set after the runtime chose its slots: report it) and "K143 boot steps"; the engine's "[k143] catalog"
+#      lines (loaded from pack/shepherd.catbake or built here, with the reason; the calls into the game; any "not used" / "refused" / "CHECK ... FAIL" = report
+#      it) beside kit 14's "kept compact ... (built | loaded from the pre-built file in N ms)".
+echo "--- kit 14.3 boot lines (the engine's start behind the logos; the catalog from its pre-built file)"
+for f in $O/*.txt(N); do
+  [[ $f == *.prev.txt ]] && continue
+  n=$(grep -cE '^(WARN )?K143 (launcher boot|the engine|boot steps|the early|the fast-TLS)' "$f" 2>/dev/null); (( n )) || continue
+  echo "   ${f:t}:"; grep -hE '^(WARN )?K143 (launcher boot|the engine|boot steps|the early|the fast-TLS)' "$f" | cut -c1-420 | awk '/^WARN/ { print "      !! " $0; next } { print "      " $0 }' | head -${SHOW_K143:-6}
+done
+for e in $O/runtime/logs/*/engine.log(N); do
+  grep -hoE '\[k14\] catalog .*kept compact.*|\[k143\] catalog.*' "$e" 2>/dev/null | awk '/not used|refused|FAIL|were not used/ { print "!! " $0; next } { print }' | cut -c1-560 | sed "s|^|   ${e:h:t}: |" | head -4
+done
+for e in $O/runtime/logs/*/engine.log(N); do
+  grep -hoE 'shepherd\.pk2 not used: .{0,160}|decoded-hash checks \(mode [0-9]\) [^;]*' "$e" 2>/dev/null | awk '/not used| [1-9][0-9]* BAD/ { print "!! " $0; next } { print }' | cut -c1-240 | sed "s|^|   ${e:h:t}: |" | head -4
+done
+# 5n5. (kit 14.4 boot, vita/notes/kit14-4-boot.md) the host's "K144 match" (the card's engine file is the one this app was built with; "FAIL K144" = the app and
+#      the engine file come from different kits: install all seven apps of the kit), "K144 vpkilz" (the VPK's own pairs taken by the build's record: the first
+#      start after an install reads none of them whole) beside "K12 vpkilz" (pairs checked in full / by stamp); the engine's "[k144] catalog file" (the
+#      identity taken by the stamp of an earlier check, or why not), "[k144] icall table" (replayed from its file / made here, and why) and the registry's time.
+echo "--- kit 14.4 boot lines (one kit's apps + engine file; the VPK pairs by the build's record; the catalog identity's stamp; the icall table)"
+for f in $O/*.txt(N); do
+  [[ $f == *.prev.txt ]] && continue
+  n=$(grep -cE '^(WARN |FAIL )?K144 |^K12 vpkilz' "$f" 2>/dev/null); (( n )) || continue
+  echo "   ${f:t}:"; grep -hE '^(WARN |FAIL )?K144 |^K12 vpkilz' "$f" | cut -c1-420 | awk '/^(WARN|FAIL)/ { print "      !! " $0; next } { print "      " $0 }' | head -${SHOW_K144:-8}
+done
+for e in $O/runtime/logs/*/engine.log(N); do
+  grep -hoE '\[k144\] (catalog|icall).*|icalls: rows from .*registry up in .*' "$e" 2>/dev/null | awk '/FAIL|DIFFERS|not written|refused|damaged/ { print "!! " $0; next } { print }' | cut -c1-400 | sed "s|^|   ${e:h:t}: |" | head -6
+done
+# 5n6. (kit 15 boot, vita/notes/kit15-boot.md) the launchers' "K15 boot work during the logos" (ON: the engine's boot behind the logos -- where the hold was
+#      answered, how long the GL gate waited; the second K15 line: the boot's seconds behind the logos / while vitaGL came up, the hold's wait, newlib's allocator
+#      held, and the start's own saving against kit 14.4's order (DERIVED in the line); OFF: kit 14.4's order and the K143 steps line's park), the "K15 logos"
+#      line (BOTH arms: each clip's pictures, late pictures, slowest decode, span, and its sound's gaps / ms behind its own clock -- 5a vs 5b: the same counts = the logos
+#      whole), the K143 pin verdict beside it (a WARN = the pin missed), the registry's stop note, and every app's K15T lines (the interpreter's transform
+#      counters at each checkpoint and at the Main Menu: each transforming thread's own clock summed, the two passes of the optimized tier only).
+echo "--- kit 15 boot lines (the engine's boot during the logos; the logos' pacing; the interpreter's transform counters)"
+for f in $O/*.txt(N); do
+  n=$(grep -cE '^(WARN )?K15 |K15T |^(WARN )?K143 (boot steps|the engine)' "$f" 2>/dev/null); (( n )) || continue
+  echo "   ${f:t}:"; grep -hE '^(WARN )?K15 |^(WARN )?K143 (boot steps|the engine)|^(CP0|K7 BOOT|CPend|H11) K15T ' "$f" | cut -c1-720 | awk '/^WARN|NOT seen to end/ { print "      !! " $0; next } { print "      " $0 }' | head -${SHOW_K15B:-14}
+done
+for e in $O/runtime/logs/*/engine.log(N); do
+  grep -hoE 'registry up in .*stopped at kit 15 boot.s checkpoint.*' "$e" 2>/dev/null | cut -c1-300 | sed "s|^|   ${e:h:t}: |" | head -2
+done
+# 5m. (kit 14.1 looks, vita/notes/kit14-1-looks.md) the engine's [k141] looks lines -- the menus' backdrop by its own program
+#     (SHEPHERD_K141_BACKDROP): a count line at the 1st, 10th, 100th, ... panel ("N panel(s) by its program, M handed back (provider P, black
+#     hold H, no triangle T)"), the first panel of each hand-back reason, the provider's own reason line (it says the panel was "drawn as before" by the ramp rule: a
+#     refused program, the GPU-mesh path off, a refused draw, a keyword / blend it does not draw); the world sprites' pass blend
+#     (SHEPHERD_K141_WORLDBLEND): the first changed sprite of each shader. With the row ON and the menu's Settings opened, no count line =
+#     the row never ran; "provider P" > 0 or a "drawn as before" line = the panel fell back to kit 14's (a !! line).
+echo "--- kit 14.1 looks lines (the menus' backdrop by its program, the world sprites' pass blend)"
+for e in $O/runtime/logs/*/engine.log(N); do
+  n=$(grep -cE '\[k141\] (backdrop|worldblend)' "$e" 2>/dev/null); (( n )) || continue
+  echo "   ${e:h:t}/engine.log:"
+  grep -hE '\[k141\] (backdrop|worldblend)' "$e" | grep -v 'backdrop probe' | sed 's/^\[ *\([0-9]*\)\] *//' | cut -c1-260 | awk '/drawn as before|provider [1-9]|declined it/ { print "      !! " $0; next } { print "      " $0 }' | head -${SHOW_K141:-12}
+done
+# 5n2. (kit 14.2 logic, vita/notes/kit14-2-logic.md) the measured CPU clock every 5 s (the host logs' "CLK at <s> s (engine frame ~N): measured ~M MHz
+#     (T timed, best of a / b / c / d)" lines: the clock the walk really ran at; the whole-run "CLK every 5 s" summary), Rewired without the keyboard
+#     ("[k142] rewired": the set-up line at boot, the summary at the end -- "keyboard stays enabled" = the row stood down: the pad as keys or
+#     SHEPHERD_PRESS; "!! a Rewired.Glyphs component" = a glyph that reads the keyboard's state was on screen), and the trigger step's split
+#     ("[phys] k142 trigger step": the dispatch a step = the game's handlers + the engine's part; the sync Exits' handlers outside the step apart).
+#     The CLK lines are the watchdog's own (no activity, not in the black box's ring): a silent load of > 120 s still gets its STALL? line.
+echo "--- kit 14.2 logic: the measured clock every 5 s, Rewired without the keyboard, the trigger step's dispatch split"
+for f in $O/play*.txt(N) $O/menu_gl-measure.txt(N); do
+  [[ $f == *.prev.txt ]] && continue
+  n=$(grep -cE '^CLK at [0-9.]+ s \(engine frame' "$f" 2>/dev/null); (( n )) || continue
+  echo "   ${f:t}: $n CLK line(s) every 5 s ($(grep -c '^STALL? ' "$f") STALL? line(s) in this log); the measured step by engine frame (first, then one in every ${SHOW_CLK_EVERY:-12}):"
+  grep -hE '^CLK at [0-9.]+ s \(engine frame' "$f" | awk -v k=${SHOW_CLK_EVERY:-12} 'NR == 1 || NR % k == 0 { print "      " substr($0, 1, 200) }'
+  grep -hE '^CLK every 5 s' "$f" | cut -c1-240 | sed 's/^/      /'
+done
+for e in $O/runtime/logs/*/engine.log(N); do
+  n=$(grep -cE '\[k142\] rewired|\[phys\] k142 trigger step' "$e" 2>/dev/null); (( n )) || continue
+  echo "   ${e:h:t}/engine.log:"
+  grep -hE '\[k142\] rewired|\[phys\] k142 trigger step' "$e" | sed 's/^\[ *\([0-9]*\)\] *//' | cut -c1-440 | awk '/stays enabled|no ConfigVars|!! / { print "      !! " $0; next } { print "      " $0 }' | head -${SHOW_K142:-8}
+done
+# 5n4. (kit 14.4 logic, vita/notes/kit14-4-logic.md) the trigger step's dispatch ("[phys] k144 trigger step": the attached-body walks and their component
+#     visits a step, the asks the pairs answered, the listener masks read by the byte; =check's verdict -- a FAIL is a kept answer the walk did not
+#     give: !!) and our own diagnostics ("K144 diagnostics" in the host log: the mode and why -- a plain start = quiet; "[k144] diagnostics" in the
+#     engine log: heartbeats at the render join / after the frame, full / quiet, the menu watch's stop; CPend's quiet count). Then the HEARTBEAT
+#     FRAMES in each black box's frame ring (the last 120 frames): each frame at a multiple of 50 against the mean of its neighbours (+-5, no GC,
+#     not themselves heartbeats) -- kit 14.3 paid +70..141 ms there on Play MT (the drain) and +16..18 on Measure. With the row a heartbeat at the
+#     join makes no sync point (no drain); what it still costs is in the engine line's [full N: ... each | quiet N: ... each, the host's part]
+#     -- the device's own reading of each kind (kit 14.3's counters put a Play MT heartbeat's non-drain part at >= ~30-38 ms; a quiet one's cost
+#     is not known before the device reads it). The ring is noisy (+-tens of ms a frame): read the engine line first. A quiet start's last P
+#     line can be up to 499 frames before the end: the end's memory is CPend's (printed below for each quiet start).
+echo "--- kit 14.4 logic: the trigger step's dispatch, our own diagnostics, the heartbeat frames in the black box"
+for f in $O/play*.txt(N); do
+  [[ $f == *.prev.txt ]] && continue
+  n=$(grep -cE '^K144 diagnostics' "$f" 2>/dev/null); (( n )) || continue
+  echo "   ${f:t}: $(grep -cE '^P f=' "$f") P line(s), $(grep -cE '^CP[0-9]+ f=' "$f") checkpoint(s)"
+  grep -hE '^K144 diagnostics' "$f" | cut -c1-300 | sed 's/^/      /'
+  if grep -qE '^K144 diagnostics: QUIET' "$f"; then   # (a quiet start: the last P line is not the end's memory)
+    echo "      a quiet start: the last P line is $(grep -E '^P f=' "$f" | tail -1 | grep -oE '^P f=[0-9]+' | sed 's/^P //'), the end $(grep -E '^CPend f=' "$f" | tail -1 | grep -oE '^CPend f=[0-9]+' | sed 's/^CPend //') -- the end's memory:"
+    grep -E '^CPend (ram|gc):' "$f" | tail -2 | cut -c1-300 | sed 's/^/        /'
+  fi
+done
+for e in $O/runtime/logs/*/engine.log(N); do
+  n=$(grep -cE '\[phys\] k144 trigger step|\[k144\] diagnostics|FAIL k144' "$e" 2>/dev/null); (( n )) || continue
+  echo "   ${e:h:t}/engine.log:"
+  grep -hE '\[phys\] k144 trigger step|\[k144\] diagnostics|FAIL k144' "$e" | sed 's/^\[ *\([0-9]*\)\] *//' | cut -c1-820 | awk '/-- FAIL|FAIL k144/ { print "      !! " $0; next } { print "      " $0 }' | head -${SHOW_K144:-12}
+done
+for b in $O/runtime/logs/*/blackbox-live.txt(N); do
+  awk '/^f[0-9]+\t/ { sub("f", "", $1); fr[NR] = $1; w[NR] = $2; g[NR] = $3 }
+       END { for (i in fr) if (fr[i] % 50 == 0) { s = 0; c = 0; for (j = i - 5; j <= i + 5; j++) if (j != i && (j in fr) && g[j] == 0 && fr[j] % 50 != 0) { s += w[j]; c++ }
+             if (c > 0) printf "%d\t%.1f\t%.1f\t%.1f\t%.1f\n", fr[i], w[i], g[i], s / c, w[i] - s / c } }' "$b" | sort -n > $O/.k144hb.tsv
+  [[ -s $O/.k144hb.tsv ]] || { rm -f $O/.k144hb.tsv; continue; }
+  echo "   ${b:h:t}/blackbox-live.txt, the heartbeat frames (frame, wall ms, its GC pause, the neighbours' mean, extra ms):"
+  awk -F'\t' '{ printf "      f%s %s ms (GC %s) vs %s: %+.1f ms%s\n", $1, $2, $3, $4, $5, ($1 % 500 == 0 ? " (a 500 mark)" : "") }' $O/.k144hb.tsv
+  rm -f $O/.k144hb.tsv
+done
 if [[ -d $O/shepherd-probes ]]; then
   echo "--- the hardware probes (ux0:data/shepherd-probes/)"
   for f in $O/shepherd-probes/*.txt(N); do
@@ -572,6 +1233,58 @@ if [[ -d $O/shepherd-probes ]]; then
   done
   [[ -d $O/shepherd-probes/gpu-exactness-gxp ]] && echo "   gpu-exactness-gxp/: $(find $O/shepherd-probes/gpu-exactness-gxp -type f | wc -l | tr -d ' ') compiled shader file(s)"
 fi
+# 5o. (kit 14.2 gpu, vita/notes/kit14-2-gpu.md) the multiply blend: the engine's [k142] modgrab lines (SHEPHERD_K142_MODGRAB: 1 = auto -- the
+#     self-test's verdict on this GPU: "the blend unit multiplies" (exact, or N px within 1 level) / "the blend unit is wrong: the grab path" /
+#     undecided, with each try's ms; 2 = the grab path forced; the running counts of MOD mesh draws by each; the grab path's two targets made /
+#     released with vitaGL's pools on the Vita) and the two kit 14.2 probes in full: gpu-blend.txt (the Shepherd Blend Probe,
+#     SHPP00007: every GlBackend.SetBlend mode read back on vitaGL, the MOD grab path) and dmr-probe.txt (the Shepherd DMR Probe, SHPP00008:
+#     sceAppMgrGrowMemory through DMR, the OFF arm "DMR absent" before the install). A !! line = the multiply is wrong on this GPU, the check
+#     could not decide (undecided after its tries), the readback was not usable, the composite program was refused, a stencil-writing MOD draw
+#     was kept on the blend unit, or a probe answer that is not the expected one. Each log's verdict is printed first (the self-test line that
+#     decided: "VERDICT ..." comes right after the try number, so the cut never hides it), then every [k142] line in order.
+echo "--- kit 14.2 gpu lines (the multiply blend's self-test and counts; the blend probe; the DMR probe)"
+for e in $O/runtime/logs/*/engine.log(N); do
+  n=$(grep -cE '\[k142\] (modgrab|FALLBACK)' "$e" 2>/dev/null); (( n )) || continue
+  v=$(grep -hE '\[k142\] modgrab self-test try [0-9]+: VERDICT' "$e" | tail -1 | sed 's/^\[ *\([0-9]*\)\] */f\1 /' | cut -c1-200)
+  echo "   ${e:h:t}/engine.log: ${v:-no verdict line (SHEPHERD_K142_MODGRAB=2 forced, or no MOD draw was tested)}"
+  grep -hE '\[k142\] (modgrab|FALLBACK)' "$e" | sed 's/^\[ *\([0-9]*\)\] */f\1 /' | cut -c1-520 | awk '/WRONG|not usable|VERDICT undecided|verdict undecided|tries -- the blend|rejected|no composite|has no u_xform|stencil state writes/ { print "      !! " $0; next } { print "      " $0 }' | head -${SHOW_K142:-16}
+done
+for pf in gpu-blend dmr-probe; do
+  f=$O/shepherd-probes/$pf.txt; [[ -f $f ]] || { echo "   shepherd-probes/$pf.txt: not on the card (that probe has not run)"; continue; }
+  echo "   shepherd-probes/$pf.txt: $(grep -cE '^RESULT' "$f") RESULT line(s); last line: $(tail -1 "$f" | tr -d '\r' | cut -c1-120)"
+  grep -hE '^RESULT' "$f" | tr -d '\r' | cut -c1-260 | awk '/=WRONG|=BAD|=MISSED|=NOT_BUILT|=CHECK|unit=unclear/ { print "      !! " $0; next } { print "      " $0 }'
+done
+
+# 5s3. (kit 14.3 spine, vita/notes/kit14-3-spine.md) the skeleton jobs on the spare cores: each walk's "[k143] spine" lines (the bind -- the frame, the
+#     game's thread let go and how long it took, pinned or not -- the job kind, the exit line: jobs, busy time per thread, jobs run alone, exceptions,
+#     the frames whose LateUpdate phase began with a job unfinished and how far into it the last job ran = an upper bound of the main thread's
+#     wait), the host log's PIN lines of the shepherd-spine threads, the per-thread CPU line's spine / Dispatch Thread entries and their stack
+#     lines, and per profiler window the LOD updaters' ms a frame + the "spine:" count rows (per frame; the batch schedule's joins: how many, the
+#     main thread's time in them, the jobs it ran itself). A !! line = the row stood down (bind failed / never bound / an engine thread did not
+#     start: the game's thread untouched), the game's thread took more than 2 s to leave, a job threw, a job of an unknown kind ran, a spine
+#     thread was not pinned, an updater type of a shape the check does not know, or (batch schedule) a LateUpdate phase began with a job
+#     unfinished (a job handed by code outside the joined places: the schedule's completeness, must be 0) or an engine callback was entered
+#     inside a run with a job unfinished (the updater check missed a path: must be 0). (verify round) The exit line also gives, per spine
+#     thread, how long the joins waited for a job that thread held (thread 1 = the 4th core when the C3 probe passed).
+echo "--- kit 14.3 spine: the skeleton jobs on the spare cores (the bind, the exit line, the threads, the profiler windows)"
+for e in $O/runtime/logs/*/engine.log(N); do
+  n=$(grep -cE '\[k143\] spine' "$e" 2>/dev/null); (( n )) || continue
+  echo "   ${e:h:t}/engine.log:"
+  grep -hE '\[k143\] spine' "$e" | sed 's/^\[ *\([0-9]*\)\] */f\1 /' | cut -c1-1600 | awk '/not active|bind failed|did NOT leave|did not start|could not be|still draining|!!|threw|not pinned|keeps its affinity|not a shape this code can check|NEGATIVE|[1-9][0-9]* of an unknown kind|[1-9][0-9]* exception|job unfinished: [1-9][0-9]* of .*schedule batch|inside a run with a job unfinished: [1-9]/ { print "      !! " $0; next } { print "      " $0 }' | head -${SHOW_K143S:-8}
+  pt=${e:h}/prof.tsv
+  if [[ -f $pt ]]; then
+    awk -F'\t' '$1 ~ /^\[window/ && ($4 ~ /^SkeletonAnimationLODManager\.(Update|LateUpdate)/ || $4 ~ /^spine: /) { w = $1; sub(/^\[window /, "", w); sub(/\].*/, "", w); f = $2 + 0; if (f <= 0) next;
+        v = ($3 == "count") ? $5 / f : $6 / f; u = ($3 == "count") ? (($4 ~ /\(us/) ? " us/f" : " /f") : " ms/f"; printf "      [%s] %-60s %10.3f%s\n", w, substr($4, 1, 60), v, u }' "$pt" | head -${SHOW_K143P:-24}
+  fi
+done
+for f in $O/play*.txt(N); do
+  [[ $f == *.prev.txt ]] && g=" (the previous start)" || g=""
+  n=$(grep -cE '^PIN shepherd-spine|^H11 K7 CPU time per thread' "$f" 2>/dev/null); (( n )) || continue
+  echo "   ${f:t}$g:"
+  grep -hE '^PIN shepherd-spine' "$f" | cut -c1-220 | awk '/NOT PINNED|differs/ { print "      !! " $0; next } { print "      " $0 }'
+  grep -hE '^H11 K7 CPU time per thread' "$f" | grep -oE '(Main|Dispatch Thread|shepherd-spine-[0-9]) [0-9.]+' | tr '\n' ';' | sed 's/^/      CPU s: /; s/;$/\n/'
+  grep -hE '^STK end: (Dispatch Thread|shepherd-spine)' "$f" | cut -c1-160 | sed 's/^/      /'
+done
 
 # 6. the numbers, version by version (owner request 2026-10-13): this pull's runs -> vita/perf-history.tsv + .md in the repo, then
 #    "vs last version" (idle Main Menu ms / fps, boot, memory, GC). Reads $O only. The two files are left for a commit after a look.

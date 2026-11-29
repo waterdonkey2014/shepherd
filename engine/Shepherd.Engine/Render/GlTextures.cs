@@ -33,6 +33,7 @@ public static class GlTextures
                 {
                     var blocks = DxtBlocks.FlipY(raw, t.Width, t.Height, fmt);
                     h = cu.CreateCompressedTexture(t.Width, t.Height, fmt, blocks, t.FilterMode != 0, () => RenderIcalls.Pixels(t, keep: false));
+                    K143Xfer.After(t.Name, t.Width, t.Height, fmt, blocks.Length, h);   // kit 14.3 pics: the Vita host moved / saw refused this upload's GPU copy -> its name (three counter reads)
                     if (h == IntPtr.Zero) why = "over the size cap / upload refused";
                 }
             }

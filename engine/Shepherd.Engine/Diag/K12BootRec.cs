@@ -39,9 +39,23 @@ public static class K12BootRec
         }
     }
 
+    /// <summary>Kit 14.1 boot: SHEPHERD_K141_REC_GLOBALTIME="&lt;shader property&gt; ..." -- for the boot screen's moving recordings, each named global shader
+    /// float is set every frame to the unscaled time (Time.unscaledTime at the frame's start), as a game's own per-frame script does in its play scenes.
+    /// A scene whose script is gone (a loading screen between scenes) otherwise keeps the last value, and every material that scrolls by it stands
+    /// still. A recording aid: shader inputs only, nothing in the game's logic or flow changes; a run without the variable is untouched.</summary>
+    static readonly int[] TimeIds = (Environment.GetEnvironmentVariable("SHEPHERD_K141_REC_GLOBALTIME") ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries)
+        .Select(Impl.ShaderIds.Id).ToArray();
+    static bool _timeSaid;
+
     public static void Before(int frame)
     {
         if (Texts.Length > 0) RecText(frame);
+        if (TimeIds.Length > 0)
+        {
+            float t = (float)Runtime.Time.UnscaledNow;
+            foreach (var id in TimeIds) Impl.RenderIcalls.SetGlobalFloatForTools(id, t);
+            if (!_timeSaid) { _timeSaid = true; Log.Info($"[k141 rec] frame {frame}: the global shader float(s) {string.Join(", ", TimeIds.Select(Impl.ShaderIds.Name))} = the unscaled time every frame (SHEPHERD_K141_REC_GLOBALTIME)"); }
+        }
         if (Want == null) return;
         try
         {

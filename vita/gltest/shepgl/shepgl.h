@@ -113,6 +113,9 @@ int shepgl_boot_frame(void);
  * NULL when the pool has no room. shepgl_vram_free takes the pointer shepgl_vram_alloc returned. */
 void *shepgl_vram_alloc(unsigned bytes, unsigned align);
 void shepgl_vram_free(void *p);
+/* kit 14.3 vram: 1 = shepgl_vram_alloc asks the pool by alignment (the alignment's rest goes back to the pool: the block costs `bytes`),
+ * 0 = kit 14.2's way (the block costs bytes + align): SHEPHERD_K143_VRAM_ALIGN=0 or SHEPHERD_K143_CLIPMEM=0 in the environment. */
+int shepgl_vram_exact(void);
 /* the data pointer of texture `name` (vglGetTexDataPointer; the GL_TEXTURE_2D binding is restored): where the decoder writes its pictures. */
 void *shepgl_tex_data(GLuint name);
 int shepgl_has_extension(const char *name);     /* exact token match in GL_EXTENSIONS (replaces SDL_GL_ExtensionSupported) */

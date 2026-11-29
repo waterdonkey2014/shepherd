@@ -232,6 +232,7 @@ static void k9_gc_worker_started (int index)
 		   : rc < 0 ? " (NOT PINNED: the kernel refused the mask)" : "", p0,
 	     k9g.prio > 0 ? (prc < 0 ? " (SHEPHERD_GC_PRIO refused)" : " -> SHEPHERD_GC_PRIO") : " (Mono's default)",
 	     stack_kib, frc >= 0 ? (unsigned) (fm.size_user / 1024) : 0u);
+	k15c_pinned (me, "sgen worker", 0);   /* kit 15 engine: into the main-core census */
 	if (mask && rc >= 0 && (k9g.core == 1 || k9g.core == 3))
 		k6_worker_note (me, "sgen worker");   /* the 4th CPU Core row moves it with the other latency-tolerant workers */
 }

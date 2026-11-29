@@ -284,6 +284,39 @@ class MakeKitZip(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.td, "shepherd-kit7.zip")))
 
+    def add_hotfix_env(self, files):
+        """(kit 14.1) a hotfix's own env folder: extras/card-env/kit7-1-env/ + data/shepherd/kit7-1-env-files.zip"""
+        bio = io.BytesIO()
+        with zipfile.ZipFile(bio, "w") as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+        self.kit.add("data/shepherd/kit7-1-env-files.zip", bio.getvalue())
+
+    def test_update_carries_a_hotfix_env_folder(self):
+        old = self.update_kit()
+        env = {"kit7-1-env/walk1/env_play.txt": b"SHEPHERD_C=1\n", "kit7-1-env/m-a1/env_gl_measure.txt": b"SHEPHERD_D=0\n"}
+        for name, data in env.items():
+            self.kit.add("extras/card-env/" + name, data)
+        self.add_hotfix_env(env)
+        self.kit.write_sums()
+        out = os.path.join(self.td, "update.zip")
+        r = run(self.kit.k, "--update-from", old, "--out", out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with zipfile.ZipFile(out) as z:
+            files = sorted(zi.filename for zi in z.infolist() if not zi.is_dir())
+            self.assertIn("shepherd/kit7-1-env/walk1/env_play.txt", files)
+            self.assertIn("shepherd/kit7-1-env/m-a1/env_gl_measure.txt", files)
+            self.assertIn("shepherd/kit7-1-env-files.zip", files)
+            self.assertNotIn("shepherd/kit7-env/step1/env_play.txt", files)   # unchanged: the older kit's folder is already on the card
+            self.assertEqual(z.read("shepherd/kit7-1-env/walk1/env_play.txt"), b"SHEPHERD_C=1\n")
+
+    def test_refuses_hotfix_env_zip_mismatch(self):
+        env = {"kit7-1-env/walk1/env_play.txt": b"SHEPHERD_C=1\n"}
+        self.kit.add("extras/card-env/kit7-1-env/walk1/env_play.txt", b"SHEPHERD_C=2\n")
+        self.add_hotfix_env(env)
+        self.kit.write_sums()
+        self.refused("differs from extras/card-env/kit7-1-env/")
+
     def test_refuses_two_readmes(self):
         open(os.path.join(self.kit.k, "README-KIT8.txt"), "w").write("x")
         self.refused("exactly one README-KIT")

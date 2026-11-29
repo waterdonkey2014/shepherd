@@ -18,7 +18,8 @@
  *                               GetILOffset). Off = Mono's own debug option "no-compact-seq-points" (MONO_DEBUG, read by mini_init): no table
  *                               per method; the game's code, its results and every frame are the same -- an exception's stack text then
  *                               shows interpreted frames without their IL offset (the engine's and the black box's exception lines lose that
- *                               detail: a diagnostic cost, hence opt-in). Not in the JIT app (as tiering).
+ *                               detail: a diagnostic cost, hence opt-in). In a JIT app too since kit 14.3 (SHEPHERD_K143_JIT_SEQPOINTS=0 =
+ *                               kit 14.2: a JIT app keeps the tables; the tier never reads them).
  *   SHEPHERD_K12_VPKILZ=1       THE VPK'S OWN DLLs IN COMPRESSED-IL FORM (opt-in since the review; default 0 = kit #11: the originals): a build
  *                               with SHEPHERD_K12_VPKILZ=1 (build.sh) packs every VPK DLL's IL bodies as kit #10's ILZ form
  *                               (vita/tools/k10_ilz.py pack + verify at build time: every body checked) into app0:managed-ilz/ beside the
@@ -101,7 +102,12 @@ static void k12_walkb_pre_init (void)
 	int seq_off = k12w_on () && !k12w_env_bool ("SHEPHERD_K12_SEQPOINTS", 1);
 	const char *seq_why = "";
 #if defined (SHEPHERD_JIT)
-	if (seq_off) { seq_off = 0; seq_why = " -- SHEPHERD_K12_SEQPOINTS=0 IGNORED in the JIT app"; }
+	/* kit 14.3 (jit track): a JIT app takes SHEPHERD_K12_SEQPOINTS=0 like every other app. The tier never reads a sequence-point table (its
+	 * entry points and its learning cache use the IL offsets the transform keeps on its own instructions), so kit #12's "ignored in the JIT
+	 * app" only cost the JIT apps the tables' memory. SHEPHERD_K143_JIT_SEQPOINTS=0 = kit 14.2: a JIT app keeps the tables whatever
+	 * SHEPHERD_K12_SEQPOINTS says. */
+	if (seq_off && !k12w_env_bool ("SHEPHERD_K143_JIT_SEQPOINTS", 1)) { seq_off = 0; seq_why = " -- SHEPHERD_K12_SEQPOINTS=0 IGNORED in the JIT app (SHEPHERD_K143_JIT_SEQPOINTS=0 = kit 14.2)"; }
+	else if (seq_off) seq_why = " (in a JIT app too since kit 14.3; SHEPHERD_K143_JIT_SEQPOINTS=0 = kit 14.2: its tables kept)";
 #endif
 	if (seq_off) {
 		const char *md = getenv ("MONO_DEBUG");
@@ -143,13 +149,23 @@ static const char *k12z_verified_why (const char *name, const char *orig, unsign
 	if (sceIoGetstat (orig, &so) < 0 || sceIoGetstat (p, &sz) < 0 || !k10a_crc_file (orig, ~0u, 1024u, &hcrc1k, &h1k))
 		return "unreadable";
 	char sname [200], dto [32], dtz [32], key [320];
-	snprintf (sname, sizeof (sname), "app0/%s", name);
+	k144v_stamp_name (sname, sizeof (sname), name);   /* kit 14.4 boot (c): "app0:<title id>/<name>"; SHEPHERD_K144_VPKSTAMP=0: "app0/<name>" (kit 14.3) */
 	k10a_dt (dto, sizeof (dto), &so.st_mtime);
 	k10a_dt (dtz, sizeof (dtz), &sz.st_mtime);
 	snprintf (key, sizeof (key), K10A_STAMP_TAG "%s\t%u\t%s\t%08x\t%u\t%s", sname, (unsigned) so.st_size, dto, hcrc1k, (unsigned) sz.st_size, dtz);
-	if (k10a_stamp_has (key)) {
+	int k144 = k144v_mode ();   /* kit 14.4 boot (c): 0 kit 14.3, 1 the build's record, 2 =check (every pair read whole and compared with its row) */
+	if (k144 != 2 && k10a_stamp_has (key)) {
 		k12z_stamped++;
 		return NULL;
+	}
+	if (k144 == 1) {   /* kit 14.4 boot (c): the build verified this pair (app0:managed-ilz/VERIFIED.tsv) -- its sizes, first KiB and header must be the row's */
+		unsigned rocrc = 0, rzcrc = 0, rhoff = 0;
+		if (k144v_record (name, (unsigned) so.st_size, hcrc1k, (unsigned) sz.st_size, p, &rocrc, &rzcrc, &rhoff) > 0) {
+			char line [400];
+			snprintf (line, sizeof (line), "%s\t%08x\t%08x\n", key, rocrc, rzcrc);
+			k144v_pend_add (name, sname, line, rhoff + 56u, rzcrc, (unsigned) sz.st_size);   /* (fix round: stamped once the loader's read of its bytes gives rzcrc) */
+			return NULL;
+		}
 	}
 	unsigned hoff = 0, hsize = 0, hcrc = 0, fcrc = 0, flag = 0, ocrc = 0, ozs = 0, zcrc = 0, zs = 0;
 	int layout = 0;
@@ -168,11 +184,13 @@ static const char *k12z_verified_why (const char *name, const char *orig, unsign
 	else if (!k10a_crc_file (p, hoff + 56, 0, &zcrc, &zs) || zcrc != fcrc)
 		why = "damaged (its own CRC-32)";
 	k12z_verify_ms += (unsigned) ((sceKernelGetProcessTimeWide () - t0) / 1000u);
+	if (k144 == 2)
+		k144v_check_row (name, why, ocrc, zcrc);   /* kit 14.4 boot (c) =check: the full check's answer against the build's record */
 	if (why)
 		return why;
 	char line [400];
 	snprintf (line, sizeof (line), "%s\t%08x\t%08x\n", key, ocrc, zcrc);
-	k10a_stamp_add (sname, line);
+	k144v_stamp (sname, line);   /* (kit 14.3: k10a_stamp_add -- k144v_stamp is it when the row is off) */
 	k12z_verified++;
 	return NULL;
 }
@@ -360,6 +378,10 @@ static void k12_walkb_end (void)
 		LOG ("K12 vpkilz: off (%s)", !k12w_on () ? "SHEPHERD_K12_WALKB=0" : !k12w_env_bool ("SHEPHERD_K12_VPKILZ", SHP_K12_VPKILZ_DEFAULT)
 		     ? "kit #11's originals: SHEPHERD_K12_VPKILZ=1 reads a VPK's app0:managed-ilz/" : &mono_shepherd_k10_ilz_images == NULL
 		     ? "the runtime has no compressed-IL support" : "the VPK has no app0:managed-ilz/: a build without SHEPHERD_K12_VPKILZ=1");
+#endif
+#if !defined (SHEPHERD_MAC_CHECK)
+	if (k12z_state > 0)
+		k144v_end ();   /* kit 14.4 boot (c): the build's record, the stamps' one write */
 #endif
 	k12_hdr_end ();
 }

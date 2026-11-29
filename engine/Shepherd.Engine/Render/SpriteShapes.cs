@@ -35,6 +35,7 @@ public static partial class SceneRenderer
                 }
                 if (mi == null) continue;
                 try { mi.Invoke(m.Managed, _none); } catch (TargetInvocationException e) { Log.Exception(e.InnerException ?? e, $"OnWillRenderObject {t.Name}"); }
+                if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                 if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: OnWillRenderObject)
 #endif
@@ -72,6 +73,15 @@ public static partial class SceneRenderer
                 if (fx == ShaderPolicy.Kind.Skip) { FxDraw(mat, fx, fb); continue; }
                 uint blend = fx == ShaderPolicy.Kind.Normal ? ShaderOf(mat?.ShaderName ?? "Sprites/Default").BlendWorld : fb;
                 if (fx != ShaderPolicy.Kind.Normal) FxDraw(mat, fx, fb);
+                if (fx == ShaderPolicy.Kind.Normal && _mtDefer && K142World.ShapeMt && (_litMt != null || !_litFrame) && MtRender.Cur.ShapeOk(tex ?? WhiteTex()))
+                {   // kit 14.2 world (SHEPHERD_K142_SHAPEMT): the segment captured -- built (+ shaded when lit) by the render thread with this loop's code
+                    // (WorldEmitter.EmitShape); the lit decision is the one below (nothing between the build and LitBegin reads or writes what it does)
+                    LitBegin(mat, in lw, false);
+                    MtRender.Cur.Shape((IntPtr)pos, (IntPtr)uvs, (IntPtr)ix, s.V0, s.Vn, s.I0, s.In, in lw, in vp, in pr, gh, tex ?? WhiteTex(), tint, blend, _litOn ? _litMt : null);
+                    if (_litOn && Diag.K7Prof.Sub) Diag.K7Prof.Count(Diag.K7Prof.CLitMt, 1);
+                    LitEnd();
+                    continue;
+                }
                 var e = Emit0;   // (menu-speed: the frame's own emitter's buffers -- the old shared ones; built on the main thread also with SHEPHERD_MT_RENDER=1)
                 int nv = s.Vn; var v = e.Verts(nv); var cv = e.ClipBuf(nv); bool outside = false, premul = blend == BLENDMODE_BLEND_PREMULTIPLIED;
                 float cr = tint.r, cg = tint.g, cb = tint.b, ca = tint.a; if (premul) { cr *= ca; cg *= ca; cb *= ca; }

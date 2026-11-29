@@ -8,7 +8,7 @@ namespace Shepherd.Engine.Runtime;
 
 /// <summary>Unity's script lifecycle + player loop: Awake/OnEnable/Start/Update/LateUpdate/FixedUpdate/OnDisable/OnDestroy,
 /// coroutines, Invoke, deferred Destroy. Exceptions in callbacks are logged and swallowed, like Unity.</summary>
-public static class Lifecycle
+public static partial class Lifecycle   // (kit 14.4 cdispatch: Runtime/Lifecycle.K144.cs holds the phase lists' upkeep and the Update loop's plain-callback pass)
 {
     sealed class Msgs
     {
@@ -16,7 +16,8 @@ public static class Lifecycle
         public int Order;
         public bool K6;   // kit #6 toggles: the Graphics tab (Runtime/VitaToggles.cs adds its rows right after this type's Start)
         public bool K8;   // kit #8 play: a type whose Awake the track follows (Runtime/K8Play.cs: the PC-only links)
-        public int[] K7;  // kit #7 profiler: this type's ids per phase (FixedUpdate, Update, LateUpdate, Start); made on first use with the profiler on
+        public int[] K7;  // kit #7 profiler: this type's ids per phase (FixedUpdate, Update, LateUpdate, Start; kit 14.2 menu: Awake, OnEnable, OnDisable); made on first use with the profiler on
+        public sbyte K144Plain;   // kit 14.4 cdispatch: 1 = not a skeleton-updater type of the spine batch schedule, 2 = one (0: not asked yet)
         public int Empty; // kit #8 speed: the phase messages dropped because their IL is only 'ret' (bits: 1 FixedUpdate, 2 Update, 4 LateUpdate)
     }
     static readonly Dictionary<Type, Msgs> MsgCache = new();
@@ -25,6 +26,7 @@ public static class Lifecycle
     static Msgs For(Type t)
     {
         if (MsgCache.TryGetValue(t, out var m)) return m;
+        long fu = K143FirstUse.Start();   // kit 14.3 ui: the first use's time (measurement only; off: no clock read)
         m = new Msgs();
         foreach (var name in Names)
         {
@@ -42,7 +44,9 @@ public static class Lifecycle
         if (t.FullName != null && Assets.Loader.ScriptOrders.TryGetValue(t.FullName.Replace('+', '.'), out var so)) m.Order = so;   // project setting wins
         m.K6 = VitaToggles.Watches(t);   // (the rows' switch and the FullScreen Mode fix's: Watches is false with both off)
         m.K8 = K8Play.Watches(t);        // kit #8 play (false with SHEPHERD_K8_PLAY=0 / SHEPHERD_PC_LINKS=1)
-        return MsgCache[t] = m;
+        K142Rewired.SeeType(t);          // kit 14.2 logic: a Rewired.Glyphs component alive is named (its glyphs read the keyboard's state)
+        MsgCache[t] = m; K143FirstUse.Done(K143FirstUse.Msgs, fu);
+        return m;
     }
 
     /// <summary>For(m.Managed.GetType()), remembered on the record (a record's managed type never changes; MsgCache entries are never
@@ -76,6 +80,7 @@ public static class Lifecycle
         if (!Shepherd.Engine.Render.HotCfg.On) return Snapshot(ref buf);
         if (_phaseVer[ph] != _activeVer)
         {   // (For(m): computed for every member by its Enable)
+            long k144t0 = K144T0();   // kit 14.4 cdispatch: the rebuild's own time (profiler runs / SHEPHERD_K144_DISPATCH_TIME=1)
             int c = 0;
             if (!K8Speed.SkipEmpty) foreach (var m in Active) { if (PhaseMsg(For(m), ph) != null) c++; }
             else
@@ -88,8 +93,10 @@ public static class Lifecycle
             var a = _phase[ph]; var ad = _phaseD[ph]; int k = 0;
             foreach (var m in Active) { var mi = PhaseMsg(For(m), ph); if (mi != null) { a[k] = m; ad[k++] = PhaseDelegate(m, mi, ph); } }
             Array.Clear(a, k, _phaseN[ph] > k ? _phaseN[ph] - k : 0); Array.Clear(ad, k, _phaseN[ph] > k ? _phaseN[ph] - k : 0);
-            _phaseN[ph] = k; _phaseVer[ph] = _activeVer;
+            _phaseN[ph] = k; _phaseVer[ph] = _activeVer; _k144Unres[ph] = 0; K144RebuildDone(k144t0);
         }
+        else if (_k144Unres[ph] > 0) K144Resolve(ph);   // kit 14.4 cdispatch: the members appended since the last snapshot get their delegates here (where the rebuild made them)
+        if (K144Check) K144CheckLists(ph);
         K8Speed.SkippedCalls += _phaseSkip[ph];
         int n = _phaseN[ph];
         if (buf == null || buf.Length < n) buf = new NMono[Math.Max(256, n + n / 4)];
@@ -127,8 +134,13 @@ public static class Lifecycle
     {
         if (d == null || !ReferenceEquals(d.Target, n.Managed)) { Call(n, m, what); return; }
         if (m == null || n.Destroyed) return;
+        if (K143Spine.Batch) K143Spine.Enter();   // kit 14.3 spine: inside a run of checked skeleton-updater Updates, any engine callback but the checked one joins first
+#if !SHEPHERD_EBOOT
+        if (K144Trace != null) K144TraceCall(n, what);   // kit 14.4 cdispatch: SHEPHERD_K144_CALLTRACE (Mac check: every engine callback, in order)
+#endif
         try { d(); }
         catch (Exception e) { Log.Exception(e, $"{what} {n.Managed?.GetType().FullName} '{n.Name}'"); }
+        if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
         if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (Mac test runs only)
 #endif
@@ -136,7 +148,7 @@ public static class Lifecycle
     /// <summary>Kit #7 (Diag/K7Prof.cs, SHEPHERD_K7_PROF): the profiler's id of m's message in phase ph (3 = Start).</summary>
     static int K7Id(NMono m, int ph)
     {
-        var g = For(m); var a = g.K7 ??= new[] { -1, -1, -1, -1 };
+        var g = For(m); var a = g.K7 ??= new[] { -1, -1, -1, -1, -1, -1, -1 };   // (kit 14.2 menu: + Awake, OnEnable, OnDisable)
         if (a[ph] < 0) a[ph] = Diag.K7Prof.TypeId(m.Managed.GetType(), ph);
         return Diag.K7Prof.Spine(a[ph], m);
     }
@@ -144,6 +156,11 @@ public static class Lifecycle
 
     public static readonly List<NMono> Active = new();       // enabled && activeInHierarchy (Update set)
     static readonly List<NMono> PendingStart = new();
+    /// <summary>Kit 14.3 prep, row (b) (Runtime/K143Starts.cs): the Start pass's queue that parks the behaviours waiting disabled for their first Start
+    /// instead of re-visiting them every frame (the same Starts, frames and order); null with SHEPHERD_K143_STARTS=0 (PendingStart, as before).</summary>
+    static readonly K143Starts StartQ = K143Starts.On ? new K143Starts { KeyOf = m => For(m).Order } : null;
+    /// <summary>A destroy path's removal from the Start queue (the old PendingStart.Remove).</summary>
+    static void StartRemoved(NMono m) { if (StartQ != null) StartQ.Removed(m); else PendingStart.Remove(m); }
     static List<NMono> _startsOrig;
     static void StartsCheck(NMono[] starts, int n) => _startsOrig = starts.Take(n).ToArray().OrderBy(x => For(x.Managed.GetType()).Order).ToList();
     const int StartsSmall = 32; static readonly NMono[] _starts = new NMono[StartsSmall]; static readonly int[] _startKeys = new int[StartsSmall];
@@ -156,12 +173,62 @@ public static class Lifecycle
     static NMono[] _startsBig = Array.Empty<NMono>(); static int[] _startKeysBig = Array.Empty<int>();
     static bool _activeDirty;
 
+    /// <summary>Kit 14.3 prep, row (b): the Start pass over the queue -- the old pass's loop body, for the entries the queue hands out in the old order
+    /// (the ones waiting disabled are parked by the queue, not visited again until they are enabled).</summary>
+    static void StartsQ(bool k7)
+    {
+        var q = StartQ; long v0 = q.Visited;
+        q.Begin();
+        try
+        {
+            while (q.Next(out var m))
+            {
+                var g = For(m.Managed.GetType()); m.Started = true;
+                if (k7) Diag.K7Prof.Push(K7Id(m, 3));
+#if !SHEPHERD_EBOOT
+                if (K143Trace != null) StartTraceLine(m);
+#endif
+                Call(m, g.Start, "Start");
+                if (k7) Diag.K7Prof.Pop();
+                if (g.K6) VitaToggles.AfterStart(m.Managed);
+            }
+        }
+        finally { q.End(); }
+        if (Diag.K7Prof.Sub) Diag.K7Prof.Count(Diag.K7Prof.CStartsVisited, q.Visited - v0);
+    }
+    /// <summary>Kit 14.3 prep (the profiler): per frame, the entries the Start pass visits / keeps parked -- with the row off, every waiting entry is
+    /// visited (the old list's length at the pass).</summary>
+    internal static void K143StartCounts()
+    {
+        if (!Diag.K7Prof.Sub) return;
+        if (StartQ != null) Diag.K7Prof.Count(Diag.K7Prof.CStartsParked, StartQ.Parked);
+        else if (PendingStart.Count > 0) Diag.K7Prof.Count(Diag.K7Prof.CStartsVisited, PendingStart.Count);
+    }
+#if !SHEPHERD_EBOOT
+    /// <summary>Kit 14.3 prep (Mac tests): SHEPHERD_K143_STARTTRACE=&lt;file&gt; -- one line per Start call, in both arms (frame, the pass's position,
+    /// type, instance id), so the row's ON and OFF runs of one route compare their Starts line for line.</summary>
+    static readonly System.IO.StreamWriter K143Trace = Environment.GetEnvironmentVariable("SHEPHERD_K143_STARTTRACE") is { Length: > 0 } tp ? new System.IO.StreamWriter(tp) { AutoFlush = true } : null;
+    static int _traceFrame = -1, _tracePos;
+    static void StartTraceLine(NMono m)
+    {
+        int f = Time.FrameCount; if (f != _traceFrame) { _traceFrame = f; _tracePos = 0; }
+        K143Trace.WriteLine($"{f}\t{_tracePos++}\t{m.Managed?.GetType().FullName}\t{m.InstanceId}");
+    }
+#endif
+    /// <summary>Kit 14.3 prep: the queue's totals for the session's end line (null with the row off).</summary>
+    internal static string K143StartTotals() => StartQ == null ? null : $"{StartQ.Passes} passes visited {StartQ.Visited} entries; {StartQ.ParkedTotal} parkings, {StartQ.Unparked} taken back, {StartQ.Parked} parked at the end, {StartQ.Renumbers} renumberings; in-pass rules: {StartQ.UnparkedIntoPass} taken back into the running pass, {StartQ.PassAddsBetween} adds placed between ticks, {StartQ.PassAddsAfter} after all";
+
     static void Call(NObj n, MethodInfo m, string what)
     {
         if (m == null || n.Destroyed) return;
+        if (K143Spine.Batch) K143Spine.Enter();   // kit 14.3 spine: inside a run of checked skeleton-updater Updates, any engine callback but the checked one joins first
+#if !SHEPHERD_EBOOT
+        if (K144Trace != null) K144TraceCall(n, what);   // kit 14.4 cdispatch: SHEPHERD_K144_CALLTRACE (Mac check: every engine callback, in order)
+#endif
         try
         {
             var r = m.Invoke(n.Managed, null);
+            if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
             if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (Mac test runs only)
 #endif
@@ -170,6 +237,7 @@ public static class Lifecycle
         catch (Exception e)
         {
             Log.Exception(e, $"{what} {n.Managed?.GetType().FullName} '{n.Name}'");
+            if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
             if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: a callback that threw after handing work)
 #endif
@@ -177,7 +245,7 @@ public static class Lifecycle
     }
 
     // ---------- activation ----------
-    public static void Awake(NMono m) { if (m.Awoken) return; m.Awoken = true; if (TraceAwake != null) TraceAwakeLine(m); if (Profile.Vita) { Impl.VitaPad.BeforeAwake(m.Managed); VitaMemory.BeforeAwake(m.Managed); } var g = For(m.Managed.GetType()); Call(m, g.Awake, "Awake"); if (Time.VirtualRealtime) RewiredClock.AfterAwake(m.Managed); if (g.K8) K8Play.AfterAwake(m.Managed); }
+    public static void Awake(NMono m) { if (m.Awoken) return; m.Awoken = true; if (TraceAwake != null) TraceAwakeLine(m); if (Profile.Vita) { Impl.VitaPad.BeforeAwake(m.Managed); VitaMemory.BeforeAwake(m.Managed); } var g = For(m.Managed.GetType()); if (g.Awake != null && Diag.K7Prof.LifeMsgs) { Diag.K7Prof.Push(K7Id(m, 4)); Call(m, g.Awake, "Awake"); Diag.K7Prof.Pop(); } else Call(m, g.Awake, "Awake"); if (Time.VirtualRealtime) RewiredClock.AfterAwake(m.Managed); if (g.K8) K8Play.AfterAwake(m.Managed); }
     /// <summary>kit5 mem (diagnostic, off unless set): SHEPHERD_TRACE_AWAKE=&lt;type short name&gt;[,...] logs each Awake of those types with the
     /// GameObject path, its activeInHierarchy, every UnityEngine.Object field's source file / path id, and the caller.</summary>
 #if !SHEPHERD_EBOOT
@@ -207,27 +275,30 @@ public static class Lifecycle
     public static void Enable(NMono m)
     {
         if (m.IsEnabledCalled || m.Destroyed) return;
-        m.IsEnabledCalled = true; Active.Add(m); _activeDirty = true; _activeVer++;
-        if (!m.Started) { PendingStart.Add(m); m.StartQueued = true; }
-        Call(m, For(m.Managed.GetType()).OnEnable, "OnEnable");
+        m.IsEnabledCalled = true; Active.Add(m); _activeDirty = true; if (K144Lists) K144Added(m); _activeVer++;   // (kit 14.4 cdispatch: the phase lists follow the add)
+        if (!m.Started) { if (StartQ != null) StartQ.Enable(m, For(m).Order); else PendingStart.Add(m); m.StartQueued = true; }   // (kit 14.3 prep: the queue)
+        var oe = For(m.Managed.GetType()).OnEnable;
+        if (oe != null && Diag.K7Prof.LifeMsgs) { Diag.K7Prof.Push(K7Id(m, 5)); Call(m, oe, "OnEnable"); Diag.K7Prof.Pop(); } else Call(m, oe, "OnEnable");   // (kit 14.2 menu: timed with the profiler)
     }
     public static void Disable(NMono m)
     {
         if (!m.IsEnabledCalled) return;
-        m.IsEnabledCalled = false; Active.Remove(m); _activeVer++;
-        Call(m, For(m.Managed.GetType()).OnDisable, "OnDisable");
+        m.IsEnabledCalled = false; bool k144rm = Active.Remove(m); if (K144Lists) K144Removed(m, k144rm); _activeVer++;   // (kit 14.4 cdispatch: the phase lists follow the removal)
+        var od = For(m.Managed.GetType()).OnDisable;
+        if (od != null && Diag.K7Prof.LifeMsgs) { Diag.K7Prof.Push(K7Id(m, 6)); Call(m, od, "OnDisable"); Diag.K7Prof.Pop(); } else Call(m, od, "OnDisable");   // (kit 14.2 menu: timed with the profiler)
     }
 
-    /// <summary>The GameObject (or an ancestor) just became active in hierarchy: Awake + OnEnable everything under it.</summary>
+    /// <summary>The GameObject (or an ancestor) just became active in hierarchy: Awake + OnEnable everything under it, depth first, parent
+    /// before child (kit 14.4's order; kit 15 route: BecameActive in Lifecycle.K15.cs sorts an activation that holds ordered scripts).</summary>
     // (menu-speed: the loops below iterate pooled copies -- Pooled<T>.Copy, what List.ToArray() gave -- instead of a new array each)
-    public static void BecameActive(NGameObject go)
+    static void BecameActiveDepthFirst(NGameObject go)
     {
         if (go.Transform.PhysInterest != 0) Physics.PhysWorld.Activated(go);   // physics stage 0: the activation hook (an empty facade)
         var cs = Pooled<NComponent>.Copy(go.Components, out int n);
         try { for (int i = 0; i < n; i++) if (cs[i] is NMono m && !m.Destroyed) { Awake(m); if (m.Enabled && !m.Destroyed && go.ActiveInHierarchy) Enable(m); } }
         finally { Pooled<NComponent>.Back(cs, n); }
         var ch = Pooled<NTransform>.Copy(go.Transform.Children, out int k);
-        try { for (int i = 0; i < k; i++) if (ch[i].Go.ActiveSelf) BecameActive(ch[i].Go); }
+        try { for (int i = 0; i < k; i++) if (ch[i].Go.ActiveSelf) BecameActiveDepthFirst(ch[i].Go); }
         finally { Pooled<NTransform>.Back(ch, k); }
     }
     public static void BecameInactive(NGameObject go)
@@ -299,8 +370,8 @@ public static class Lifecycle
     {
         var old = go.Transform; var managed = Objects.NewManaged(typeof(RectTransform));
         var rt = Objects.Bind(managed, new NTransform { Go = go, Name = go.Name, IsRect = true, Parent = old.Parent, LocalPosition = old.LocalPosition, LocalRotation = old.LocalRotation, LocalScale = old.LocalScale });
-        rt.Children.AddRange(old.Children); foreach (var c in rt.Children) c.Parent = rt;
-        if (old.Parent != null) { int i = old.Parent.Children.IndexOf(old); old.Parent.Children[i] = rt; }
+        if (old.Children.Count > 0) rt.ChildrenW.AddRange(old.Children); foreach (var c in rt.Children) c.Parent = rt;   // (kit 14.4 mem: ChildrenW, the list made on its first write)
+        if (old.Parent != null) { int i = old.Parent.Children.IndexOf(old); old.Parent.ChildrenW[i] = rt; }
         go.Components[0] = rt;
         if (old.PhysInterest != 0 || old.PhysDesc != 0) Physics.PhysWorld.TransformReplaced(old, rt);   // physics stage 0: the interest moves to the new transform
         Objects.Kill(old);
@@ -356,7 +427,7 @@ public static class Lifecycle
                 break;
             case NTransform t: DestroyNow(t.Go); break;
             case NComponent c:
-                if (c is NMono m) { Disable(m); Coroutines.StopAll(m); if (m.Awoken) Call(m, For(m.Managed.GetType()).OnDestroy, "OnDestroy"); PendingStart.Remove(m); }
+                if (c is NMono m) { Disable(m); Coroutines.StopAll(m); if (m.Awoken) Call(m, For(m.Managed.GetType()).OnDestroy, "OnDestroy"); StartRemoved(m); }
                 c.Go?.Components.Remove(c); Objects.Kill(c);
                 break;
             default:
@@ -384,8 +455,9 @@ public static class Lifecycle
                     // behaviour is destroyed then). It is in PendingStart only if it was ever queued (Enable sets StartQueued when it adds) and
                     // not started -- except one enabled again during the Start pass that then starts it, which the next pass drops unseen
                     // (started); left there, it changes no call.
-                    if (m.StartQueued && !m.Started) PendingStart.Remove(m);
-                    if (m.IsEnabledCalled) Active.Remove(m);
+                    if (m.StartQueued && !m.Started) StartRemoved(m);
+                    bool k144rm = m.IsEnabledCalled && Active.Remove(m);
+                    if (K144Lists) K144Removed(m, k144rm);   // (kit 14.4 cdispatch: the phase lists follow the removal; a behaviour that was not in Active changes none)
                     _activeVer++;
                 }
         }
@@ -410,8 +482,9 @@ public static class Lifecycle
                 if (cs[i] is NMono m && !m.Destroyed)
                 {
                     Coroutines.StopAll(m); Invokes.CancelAll(m); if (m.Awoken) Call(m, For(m.Managed.GetType()).OnDestroy, "OnDestroy");
-                    if (m.StartQueued && !m.Started) PendingStart.Remove(m);   // (DestroyTree's rules, unchanged)
-                    if (m.IsEnabledCalled) Active.Remove(m);
+                    if (m.StartQueued && !m.Started) StartRemoved(m);   // (DestroyTree's rules, unchanged)
+                    bool k144rm = m.IsEnabledCalled && Active.Remove(m);
+                    if (K144Lists) K144Removed(m, k144rm);   // (kit 14.4 cdispatch: the phase lists follow the removal; a behaviour that was not in Active changes none)
                     _activeVer++;
                 }
         }
@@ -450,13 +523,20 @@ public static class Lifecycle
     public static void Frame()
     {
         Time.BeginFrame();
+        if (Assets.K143Atlas.Pending) Assets.K143Atlas.FrameStart();   // kit 14.3 ui: late-binding sprite atlases requested (nothing waiting: one bool test)
+        if (K143FirstUse.Pending) K143FirstUse.FrameStart();   // kit 14.3 ui: the last frame's first-use type tables line (measurement only; one bool test)
 #if !SHEPHERD_NO_K8
         if (K8Preload.On) K8Preload.Tick();   // kit #8 boot track: the read-order map's window / the idle-window preload (data only)
+#endif
+#if !SHEPHERD_NO_K144AHEAD
+        if (K144Ahead.On) K144Ahead.Tick();   // kit 14.4 ahead: the route's next window (data only; off or no route: one bool test)
 #endif
         bool k7 = Diag.K7Prof.Types;   // kit #7: per-behaviour keys of the profiler (off: SHEPHERD_K7_PROF unset)
         Diag.K7Prof.Push(Diag.K7Prof.ZStarts);
         // Start (before first Update)
-        if (PendingStart.Count > 0 && (!Shepherd.Engine.Render.HotCfg.On || (PendingStart.Count > StartsSmall && !K8Speed.Lists)))
+        K143StartCounts();
+        if (StartQ != null) { if (StartQ.Live > 0) StartsQ(k7); }   // kit 14.3 prep, row (b): the queue (the same Starts in the same order)
+        else if (PendingStart.Count > 0 && (!Shepherd.Engine.Render.HotCfg.On || (PendingStart.Count > StartsSmall && !K8Speed.Lists)))
         {
             var starts = PendingStart.ToArray(); PendingStart.Clear();
             foreach (var m in starts.OrderBy(x => For(x.Managed.GetType()).Order))
@@ -464,6 +544,9 @@ public static class Lifecycle
                 if (m.Destroyed || m.Started || !m.IsEnabledCalled) { if (!m.Started && !m.Destroyed) PendingStart.Add(m); continue; }
                 var g = For(m.Managed.GetType()); m.Started = true;
                 if (k7) Diag.K7Prof.Push(K7Id(m, 3));
+#if !SHEPHERD_EBOOT
+                if (K143Trace != null) StartTraceLine(m);
+#endif
                 Call(m, g.Start, "Start");
                 if (k7) Diag.K7Prof.Pop();
                 if (g.K6) VitaToggles.AfterStart(m.Managed);
@@ -499,6 +582,9 @@ public static class Lifecycle
                     if (m.Destroyed || m.Started || !m.IsEnabledCalled) { if (!m.Started && !m.Destroyed) PendingStart.Add(m); continue; }
                     var g = For(m.Managed.GetType()); m.Started = true;
                     if (k7) Diag.K7Prof.Push(K7Id(m, 3));
+#if !SHEPHERD_EBOOT
+                    if (K143Trace != null) StartTraceLine(m);
+#endif
                     Call(m, g.Start, "Start");
                     if (k7) Diag.K7Prof.Pop();
                     if (g.K6) VitaToggles.AfterStart(m.Managed);
@@ -510,7 +596,10 @@ public static class Lifecycle
         {   // kit #8 speed: the profiler's "Active list sort" zone (30) -- only with the track on (review fix: SHEPHERD_K8_SPEED=0 = kit #7's prof.tsv,
             // the sort's time in "Start calls" again); no try/finally, as every kit #7 zone: K7Prof.FrameBegin unwinds a zone an exception skipped
             bool zs = K8Speed.Track; if (zs) Diag.K7Prof.Push(Diag.K7Prof.ZSort);
-            if (K6Cfg.StableOrder) SortActiveStable(); else Active.Sort((a, b) => For(a.Managed.GetType()).Order.CompareTo(For(b.Managed.GetType()).Order)); _activeDirty = false; _activeVer++;
+            bool k144mv = true;
+            if (K6Cfg.StableOrder) k144mv = SortActiveStable(); else Active.Sort((a, b) => For(a.Managed.GetType()).Order.CompareTo(For(b.Managed.GetType()).Order));
+            if (K144Lists) K144Sorted(k144mv);   // (kit 14.4 cdispatch: a sort that moved nothing leaves the phase lists as they are)
+            _activeDirty = false; _activeVer++;
             if (zs) Diag.K7Prof.Pop();
         }
         Diag.K7Prof.Pop();
@@ -547,12 +636,18 @@ public static class Lifecycle
         Diag.K7Prof.Push(Diag.K7Prof.ZUpdate);
         int nu = PhaseSnapshot(PhUpdate, ref _updateBuf, ref _updateD); var ud = Shepherd.Engine.Render.HotCfg.On ? _updateD : null;
         bool pf = Prefetch.On;   // kit #9 engine (SHEPHERD_K9_PREFETCH, off): the next behaviour's record prefetched while this one runs
+        if (K143Spine.Batch && K144Hook && ud != null) UpdateLoopK144(nu, ud, pf, k7); else   // kit 14.4 cdispatch: UpdateLoopChecked's loop; a callback of a type the schedule does not name, right after another such, without the hook's repeat of the join test (Runtime/Lifecycle.K144.cs; SHEPHERD_K144_DISPATCH=0: the loops below)
+#if !SHEPHERD_EBOOT
+        if (Diag.TestSpine.Par || Diag.K143SpineLog.On) UpdateLoopChecked(nu, ud, pf, k7); else   // kit 14.3 spine: the Mac's par join / the pose and event log (Mac test runs only)
+#endif
+        if (K143Spine.Batch) UpdateLoopChecked(nu, ud, pf, k7); else   // kit 14.3 spine: the exact schedule's joins (Runtime/K143Spine.cs; SHEPHERD_K143_SPINE_SCHED=free / SHEPHERD_K143_SPINE=0: the plain loop below)
         for (int i = 0; i < nu; i++) { var m = _updateBuf[i]; if (pf && i + 1 < nu) Prefetch.Line(_updateBuf[i + 1]); if (m.Started && m.IsEnabledCalled) { if (k7) Diag.K7Prof.Push(K7Id(m, PhUpdate)); if (ud != null) CallD(m, For(m).Update, ud[i], "Update"); else Call(m, For(m).Update, "Update"); if (k7) Diag.K7Prof.Pop(); } }
         Array.Clear(_updateBuf, 0, nu); if (ud != null) Array.Clear(ud, 0, nu);
         Diag.K7Prof.Pop();
         Diag.K7Prof.Push(Diag.K7Prof.ZCoNext); Coroutines.Resume(Coroutines.Wait.NextFrame); Diag.K7Prof.Pop();
         Diag.K7Prof.Push(Diag.K7Prof.ZSync);
         try { SyncExec?.Invoke(null, null); } catch (Exception e) { Log.Exception(e, "UnitySynchronizationContext.ExecuteTasks"); }
+        if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
         if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: the synchronization context's tasks)
 #endif
@@ -561,9 +656,11 @@ public static class Lifecycle
         if (!K6Engine.Video) { Diag.K7Prof.Push(Diag.K7Prof.ZVideo); Impl.VideoIcalls.Tick(); Diag.K7Prof.Pop(); }   // kit #5's place (before LateUpdate)
         Diag.K7Prof.Push(Diag.K7Prof.ZAnimator); Anim.AnimatorRuntime.UpdateAll(); Diag.K7Prof.Pop();
         Diag.K7Prof.Push(Diag.K7Prof.ZLate);
+        K143Spine.LateBegin();   // kit 14.3 spine: the skeleton jobs' consumers (bound once, after the game made its helper) + the frame's mark
         int nl = PhaseSnapshot(PhLate, ref _lateBuf, ref _lateD); var lde = Shepherd.Engine.Render.HotCfg.On ? _lateD : null;
         for (int i = 0; i < nl; i++) { var m = _lateBuf[i]; if (pf && i + 1 < nl) Prefetch.Line(_lateBuf[i + 1]); if (m.Started && m.IsEnabledCalled) { if (k7) Diag.K7Prof.Push(K7Id(m, PhLate)); if (lde != null) CallD(m, For(m).LateUpdate, lde[i], "LateUpdate"); else Call(m, For(m).LateUpdate, "LateUpdate"); if (k7) Diag.K7Prof.Pop(); } }
         Array.Clear(_lateBuf, 0, nl); if (lde != null) Array.Clear(lde, 0, nl);
+        K143Spine.LateEnd();     // kit 14.3 spine: the frame's counts
         Diag.K7Prof.Pop();
         if (K6Engine.Video) { Diag.K7Prof.Push(Diag.K7Prof.ZVideo); Impl.VideoIcalls.Tick(); Diag.K7Prof.Pop(); }    // kit #6 (a): Unity's PostLateUpdate.UpdateVideo, after every LateUpdate
         // deferred destroys
@@ -589,7 +686,34 @@ public static class Lifecycle
         Assets.Diet.EndFrame();   // V3 diet: release whole-file buffers nothing read lately
         Registry.EndFrame();      // fid1-fixup D2: every list in use classifies this frame's records; the bind log never outlives a frame
         K9House.EndFrame();       // kit #9 engine: one slice of the engine's 16-frame housekeeping cycle (SHEPHERD_K9_PHASE / _PURGE / _FIND / _SORT)
+#if !SHEPHERD_EBOOT
+        if (K142Rewired.HashOn) K142Rewired.HashFrame(Time.FrameCount);   // kit 14.2 logic: SHEPHERD_K142_REWIRED_HASH (Mac check: every action value this frame)
+        if (Diag.K143SpineLog.On) Diag.K143SpineLog.EndFrame(Time.FrameCount);   // kit 14.3 spine: SHEPHERD_K143_SPINE_LOG (Mac check: the skeletons' poses this frame)
+        if (K144Trace != null) K144TraceFrame(Time.FrameCount);   // kit 14.4 cdispatch: SHEPHERD_K144_CALLTRACE (Mac check: the frame's callbacks, count + order hash)
+#endif
         Diag.K7Prof.Pop();
+    }
+    /// <summary>Kit 14.3 spine: the Update loop as above, with the batch schedule's hooks around each callback (K143Spine.BeforeUpdate / AfterUpdate / EndUpdates;
+    /// SHEPHERD_K143_SPINE_SCHED) and, in Mac test runs, the par join's and the pose log's.</summary>
+    static void UpdateLoopChecked(int nu, Action[] ud, bool pf, bool k7)
+    {
+        for (int i = 0; i < nu; i++)
+        {
+            var m = _updateBuf[i]; if (pf && i + 1 < nu) Prefetch.Line(_updateBuf[i + 1]);
+            if (m.Started && m.IsEnabledCalled)
+            {
+#if !SHEPHERD_EBOOT
+                Diag.K143SpineLog.See(m.Managed); Diag.TestSpine.BeforeUpdate(m.Managed);
+#endif
+                K143Spine.BeforeUpdate(m.Managed, i);   // (kit 14.4: + the loop's slot)
+                if (k7) Diag.K7Prof.Push(K7Id(m, PhUpdate)); if (ud != null) CallD(m, For(m).Update, ud[i], "Update"); else Call(m, For(m).Update, "Update"); if (k7) Diag.K7Prof.Pop();
+                K143Spine.AfterUpdate();
+            }
+        }
+#if !SHEPHERD_EBOOT
+        Diag.TestSpine.EndUpdates();
+#endif
+        K143Spine.EndUpdates();
     }
 
     /// <summary>Kit #8 speed: the deferred destroys due now -- the queue's entries with at &lt;= Time.Now taken out in queue order (the rest keep
@@ -617,6 +741,9 @@ public static class Lifecycle
         for (int i = 0; i < nf; i++) { var m = _fixedBuf[i]; if (pf && i + 1 < nf) Prefetch.Line(_fixedBuf[i + 1]); if (m.Started && m.IsEnabledCalled) { if (k7) Diag.K7Prof.Push(K7Id(m, PhFixed)); if (fd != null) CallD(m, For(m).FixedUpdate, fd[i], "FixedUpdate"); else Call(m, For(m).FixedUpdate, "FixedUpdate"); if (k7) Diag.K7Prof.Pop(); } }
         Array.Clear(_fixedBuf, 0, nf); if (fd != null) Array.Clear(fd, 0, nf);
         Diag.K7Prof.Pop();
+#if !SHEPHERD_EBOOT
+        if (K142Rewired.HashOn) K142Rewired.HashFixed(Time.FrameCount);   // kit 14.2 logic: SHEPHERD_K142_REWIRED_HASH, Rewired's FixedUpdate-loop values this step (Mac check)
+#endif
         Diag.K7Prof.Push(Diag.K7Prof.ZTriggers);
         if (PhysSlots) Physics.PhysWorld.FixedStep();   // physics stage 0, loop slot B (plan section 3): calls Triggers2D.Step() exactly as below (level 0); the core's step from level 1 (inside kit #7's triggers zone)
         else Triggers2D.Step();   // fidelity round 1: the physics step's trigger callbacks (no simulation yet), after the step's FixedUpdate loop
@@ -639,7 +766,7 @@ public static class Lifecycle
     // anyway for the Devolver splash, and an order that depends on unrelated objects' history is an engine artifact either way; the
     // Unity editor check E1 (kit #7) is where the tie order gets verified.)
     static NMono[] _ordA; static int[] _ordK;
-    static void SortActiveStable()
+    static bool SortActiveStable()   // (kit 14.4 cdispatch: says whether any member moved)
     {
         int n = Active.Count;
         if (_ordA == null || _ordA.Length < n) { _ordA = new NMono[Math.Max(256, n + n / 4)]; _ordK = new int[_ordA.Length]; }
@@ -658,6 +785,7 @@ public static class Lifecycle
         }
         if (moved) for (int i = 0; i < n; i++) Active[i] = a[i];
         Array.Clear(a, 0, n);
+        return moved;
     }
     static void MergeSortStable(NMono[] a, int[] k, int n)
     {   // bottom-up; equal keys keep their order (the left run's first)
@@ -740,11 +868,13 @@ public static class Coroutines
             catch (Exception e)
             {
                 Log.Exception(e, $"coroutine {s.Owner?.Managed?.GetType().Name}.{s.Method}"); s.Done = true; s.Kind = Wait.Done;
+                if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                 if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: a step that threw)
 #endif
                 return;
             }
+            if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
             if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (Mac test runs only)
 #endif
@@ -1066,6 +1196,7 @@ public static class Invokes
     {
         var mi = FindMethod(i.Owner.Managed.GetType(), i.Method);
         try { mi?.Invoke(i.Owner.Managed, null); } catch (Exception e) { Log.Exception(e, $"Invoke {i.Method}"); }
+        if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
         if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: Invoke / InvokeRepeating targets)
 #endif
@@ -1281,6 +1412,7 @@ public static class AsyncOps
         o.Done = true; o.Progress = 1f;
         try { o.OnComplete?.Invoke(); } catch (Exception e) { Log.Exception(e, "async onComplete"); }
         try { InvokeCompletionEvent(o.Managed); } catch (Exception e) { Log.Exception(e, "AsyncOperation.completed"); }
+        if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
         if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: AsyncOperation.completed handlers)
 #endif
@@ -1317,6 +1449,7 @@ public static class AsyncOps
                 o.Done = true; o.Progress = 1f; done++;
                 try { o.OnComplete?.Invoke(); } catch (Exception e) { Log.Exception(e, "async onComplete"); }
                 try { InvokeCompletionEvent(o.Managed); } catch (Exception e) { Log.Exception(e, "AsyncOperation.completed"); }
+                if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                 if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: AsyncOperation.completed handlers)
 #endif
@@ -1344,6 +1477,7 @@ public static class AsyncOps
                 o.Done = true; o.Progress = 1f; done++;
                 try { o.OnComplete?.Invoke(); } catch (Exception e) { Log.Exception(e, "async onComplete"); }
                 try { InvokeCompletionEvent(o.Managed); } catch (Exception e) { Log.Exception(e, "AsyncOperation.completed"); }
+                if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                 if (Diag.TestSpine.On) Diag.TestSpine.After();
 #endif

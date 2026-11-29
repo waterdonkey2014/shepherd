@@ -1,0 +1,533 @@
+SHEPHERD-VITA kit 14.3, track ilmem (vita/notes/kit14-3-ilmem.md): AN UNPACKED IL BODY IS LET GO ONCE ITS READER IS DONE. A body unpacked from a
+compressed block (kit #10's ILZ form; its blocks on the card since kit 14.1 row C) was kept for the life of the process. With the row on its readers
+take a lease (mono_method_get_header_internal -> the transient header, inflate_generic_header's copy, mono_method_get_header_summary,
+mono_method_metadata_has_header, reflection's second look at a body), the lease ends with mono_metadata_free_mh, and a body without a lease is freed after a short wait on an idle list;
+a later reader gets it again through the same checked path (the small caches, else the card). Row off (the runtime's default): kit 14.2's code path.
+Counters in both modes (nothing a reader gets changes): each block unpack's time through the host's clock (mono_shepherd_k143_il_clock_us; the
+host's per-checkpoint "window" line). TEST ONLY: mono_shepherd_k143_il_negctl (the poison arm's negative control: a header that keeps the body
+past its lease, planted on purpose). Applied LAST in SHEPHERD_K10_PATCHES (after k141-interp.patch, before every JIT patch). metadata/image.c, loader.c, metadata.c, reflection.c only (no header, no
+interp.c / transform.c: the JIT stencils do not regenerate).
+
+diff -ruN a/src/mono/mono/metadata/image.c b/src/mono/mono/metadata/image.c
+--- a/src/mono/mono/metadata/image.c
++++ b/src/mono/mono/metadata/image.c
+@@ -285,6 +285,272 @@
+ static K141Z *k141_z;
+ static guint32 k141_nz, k141_z_cap, k141_z_bytes, k141_z_tick;
+ 
++/*
++ * SHEPHERD-VITA kit 14.3, track ilmem (vita/patches/k143-ilbody.patch, vita/notes/kit14-3-ilmem.md): AN UNPACKED BODY IS LET GO ONCE ITS READER
++ * IS DONE. Kit #10 gave every body unpacked from a compressed block memory of its own for the life of the process (a method header points into
++ * it). Every reader of a body is in fact short-lived: mono_method_get_header_internal parses a TRANSIENT header that its caller frees
++ * (mono_metadata_free_mh) -- the interpreter's transform and its inliner, the baseline JIT, reflection's MethodBody, the exception paths --,
++ * inflate_generic_header copies the code pointer into a second transient header, and mono_method_get_header_summary /
++ * mono_method_metadata_has_header read a few bytes and return. With the row on (mono_shepherd_k143_il_on, the host's, set before the first
++ * image opens) those readers take a LEASE on the body instead (mono_shepherd_k143_il_lease), a header's lease ends when the header is freed
++ * (mono_shepherd_k143_il_release, by its code pointer), and a body without a lease waits on an idle list of at most
++ * mono_shepherd_k143_il_keep_kib KiB (least recently released first out) before its memory is given back. A later reader -- a re-transform
++ * after tiering, an inlining caller, the JIT, reflection, a stack trace -- finds the body gone and gets it again through the very path that
++ * made it the first time: the block from the small caches or the card (kit 14.1 row C), its recorded size and CRC-32 checked, the same bytes.
++ * Any OTHER caller of mono_image_rva_map on a compressed body (none in the runtime's own code besides reflection's second look at a header it
++ * already holds) keeps today's rule: that body is kept for the process (pinned).
++ * Exact: a reader sees the bytes k10_ilz.py verified, as before; what changes is only how long they wait in memory. Row off (the default of a
++ * runtime the host does not configure): kit 14.2's code path, a plain copy per body for the process.
++ * Counters (the host's CP / END lines): mono_shepherd_k143_il_*. Test only: mono_shepherd_k143_il_trace (a stderr line per lease / release /
++ * free: the keep study), mono_shepherd_k143_il_poison (a freed body's bytes are overwritten first: a reader that kept a pointer fails loudly).
++ */
++typedef struct _K143Body K143Body;
++struct _K143Body {
++	K143Body *prev, *next;    /* the idle list (no lease): least recently released first */
++	K10Ilz *st;
++	guint32 addr, size, block;
++	gint32 refs;              /* leases held; K143_PINNED = kept for the process */
++	guint32 idle;             /* on the idle list */
++	guint8 data [MONO_ZERO_LEN_ARRAY];   /* (at offset 32 on a 32-bit target: malloc's alignment holds for the body, as before) */
++};
++#define K143_PINNED (-1)
++int mono_shepherd_k143_il_on;              /* the host's: 1 = bodies are leased and let go (read once, at the first compressed body) */
++guint32 mono_shepherd_k143_il_keep_kib;    /* the idle list's budget (the host's; 0 = a body goes as its last lease ends) */
++int mono_shepherd_k143_il_trace, mono_shepherd_k143_il_poison;   /* test only */
++volatile int mono_shepherd_k143_il_mode = -1;   /* -1 = not decided yet, 0 = off (kit 14.2), 1 = on */
++volatile int mono_shepherd_k143_il_leases, mono_shepherd_k143_il_idle_hits, mono_shepherd_k143_il_live_hits, mono_shepherd_k143_il_freed,
++	mono_shepherd_k143_il_freed_bytes, mono_shepherd_k143_il_live, mono_shepherd_k143_il_live_bytes, mono_shepherd_k143_il_peak_bytes,
++	mono_shepherd_k143_il_idle_bytes, mono_shepherd_k143_il_pinned, mono_shepherd_k143_il_pinned_bytes, mono_shepherd_k143_il_errors,
++	mono_shepherd_k143_il_held;   /* _held: leases outstanding now */
++static GHashTable *k143_by_code;           /* a leased / idle body's code pointer (what a header holds) -> its K143Body */
++static volatile int k143_ncode;            /* entries in k143_by_code (read without the mutex: 0 = no header can hold a lease) */
++static K143Body *k143_idle_head, *k143_idle_tail;
++/* What the bodies cost to make, in both row modes (counters only: nothing here changes what a reader gets). The host gives its clock
++ * (process time in us; NULL = not timed); every block unpack (k10_ilz_unpack: inflate + CRC-32) adds its time, and the slowest one since the
++ * host last looked (the host reads and zeroes _win_max_us at each checkpoint: its "window" line beside the card reads of the same window). */
++unsigned long long (*mono_shepherd_k143_il_clock_us) (void);
++volatile int mono_shepherd_k143_il_unpack_us, mono_shepherd_k143_il_unpack_win_max_us;
++/* TEST ONLY (the poison arm's negative control): 1 = mono_method_get_header_internal ends its lease right after parsing the header, while
++ * the header still points at the body -- a reader that keeps a pointer past its lease, planted on purpose. With SHEPHERD_K143_IL_KEEP_KIB=0
++ * + SHEPHERD_K143_IL_POISON=1 the body is freed and overwritten before its reader reads it: the run must fail loudly; with a budget the
++ * header's own release is then a release without a lease (the error counter). Never set by a kit's defaults. */
++int mono_shepherd_k143_il_negctl;
++
++/* under k10_ilz_mutex: one block unpack's time into the counters (t0 = the clock before it; nothing when the host gave no clock) */
++static inline void
++k143_unpack_timed (unsigned long long t0)
++{
++	if (!mono_shepherd_k143_il_clock_us)
++		return;
++	gint32 dt = (gint32) (mono_shepherd_k143_il_clock_us () - t0);
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k143_il_unpack_us, dt);
++	if (dt > mono_shepherd_k143_il_unpack_win_max_us)
++		mono_shepherd_k143_il_unpack_win_max_us = dt;
++}
++
++/* test only (mono_shepherd_k143_il_trace): the trace's lines, gathered and written in large pieces (a write per line is far too slow under an
++ * emulator); under k10_ilz_mutex. mono_shepherd_k143_il_mark: the host's phase marks and the last flush. */
++static char *k143_tr_buf;
++static guint32 k143_tr_len;
++#define K143_TR_CAP 65536u
++static void
++k143_tr_flush (void)
++{
++	if (k143_tr_len)
++		fwrite (k143_tr_buf, 1, k143_tr_len, stderr);
++	k143_tr_len = 0;
++}
++static void
++k143_tr (const char *kind, const void *st, guint32 a, guint32 b, guint32 c, const char *tail)
++{
++	if (!k143_tr_buf)
++		k143_tr_buf = (char *) g_malloc (K143_TR_CAP);
++	if (k143_tr_len + 160 > K143_TR_CAP)
++		k143_tr_flush ();
++	k143_tr_len += (guint32) g_snprintf (k143_tr_buf + k143_tr_len, 160, "%s %p %u %u %u %s\n", kind, st, a, b, c, tail);
++}
++void
++mono_shepherd_k143_il_mark (const char *tag)
++{
++	if (!mono_shepherd_k143_il_trace)
++		return;
++	pthread_mutex_lock (&k10_ilz_mutex);
++	k143_tr ("K143M", NULL, 0, 0, 0, tag);
++	k143_tr_flush ();
++	pthread_mutex_unlock (&k10_ilz_mutex);
++}
++
++/* what mono_metadata_parse_mh_full makes of a body's first byte: the code starts 1 byte in (tiny) or 12 (fat) */
++static inline const guint8 *
++k143_code_of (const guint8 *body)
++{
++	return body + ((body [0] & 3) == 2 ? 1 : 12);
++}
++
++static void
++k143_idle_unlink (K143Body *b)
++{
++	if (b->prev) b->prev->next = b->next; else k143_idle_head = b->next;
++	if (b->next) b->next->prev = b->prev; else k143_idle_tail = b->prev;
++	b->prev = b->next = NULL;
++	b->idle = 0;
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k143_il_idle_bytes, -(gint32) b->size);
++}
++
++/* under k10_ilz_mutex: the idle list down to its budget, the least recently released first */
++static void
++k143_trim (void)
++{
++	guint32 budget = mono_shepherd_k143_il_keep_kib * 1024u;
++	while (k143_idle_head && (guint32) mono_shepherd_k143_il_idle_bytes > budget) {
++		K143Body *b = k143_idle_head;
++		k143_idle_unlink (b);
++		g_hash_table_remove (b->st->bodies, GUINT_TO_POINTER (b->addr));
++		g_hash_table_remove (k143_by_code, k143_code_of (b->data));
++		k143_ncode--;
++		mono_atomic_inc_i32 (&mono_shepherd_k143_il_freed);
++		mono_atomic_fetch_add_i32 (&mono_shepherd_k143_il_freed_bytes, (gint32) b->size);
++		mono_atomic_dec_i32 (&mono_shepherd_k143_il_live);
++		mono_atomic_fetch_add_i32 (&mono_shepherd_k143_il_live_bytes, -(gint32) b->size);
++		if (G_UNLIKELY (mono_shepherd_k143_il_trace))
++			k143_tr ("K143F", b->st, b->addr, 0, 0, "-");
++		if (G_UNLIKELY (mono_shepherd_k143_il_poison))
++			memset (b, 0xfe, sizeof (K143Body) + b->size);
++		g_free (b);
++	}
++}
++
++/* under k10_ilz_mutex: the bodies table's value v for an address, as the caller wants it (lease: one more lease unless it is pinned;
++ * else pinned from here on) */
++static char *
++k143_take (gpointer v, int lease, int *leased)
++{
++	if (mono_shepherd_k143_il_mode != 1)
++		return (char *) v;
++	K143Body *b = (K143Body *) v;
++	if (b->refs == K143_PINNED)
++		return (char *) b->data;
++	if (b->idle) {
++		k143_idle_unlink (b);
++		mono_atomic_inc_i32 (&mono_shepherd_k143_il_idle_hits);
++	} else
++		mono_atomic_inc_i32 (&mono_shepherd_k143_il_live_hits);
++	if (lease) {
++		b->refs++;
++		*leased = 1;
++		mono_atomic_inc_i32 (&mono_shepherd_k143_il_leases);
++		mono_atomic_inc_i32 (&mono_shepherd_k143_il_held);
++		if (G_UNLIKELY (mono_shepherd_k143_il_trace))
++			k143_tr ("K143L", b->st, b->block, b->addr, b->size, "h");
++	} else {
++		/* a reader this patch does not know: the body stays for the process; headers that still hold a lease find no entry and leave it */
++		g_hash_table_remove (k143_by_code, k143_code_of (b->data));
++		k143_ncode--;
++		mono_atomic_fetch_add_i32 (&mono_shepherd_k143_il_held, -b->refs);
++		b->refs = K143_PINNED;
++		mono_atomic_inc_i32 (&mono_shepherd_k143_il_pinned);
++		mono_atomic_fetch_add_i32 (&mono_shepherd_k143_il_pinned_bytes, (gint32) b->size);
++		if (G_UNLIKELY (mono_shepherd_k143_il_trace))
++			k143_tr ("K143P", b->st, b->block, b->addr, b->size, "h");
++	}
++	return (char *) b->data;
++}
++
++/* under k10_ilz_mutex: a new copy of the body src (n bytes) of st at addr (its block: block), entered in the bodies table */
++static char *
++k143_make (K10Ilz *st, guint32 addr, guint32 block, const guint8 *src, guint32 n, int lease, int *leased)
++{
++	if (mono_shepherd_k143_il_mode != 1) {
++		char *res = (char *) g_malloc (n);   /* (malloc alignment: a fat header's 4-alignment holds, as in .text) */
++		memcpy (res, src, n);
++		g_hash_table_insert (st->bodies, GUINT_TO_POINTER (addr), res);
++		return res;
++	}
++	K143Body *b = (K143Body *) g_malloc (sizeof (K143Body) + n);
++	memset (b, 0, sizeof (K143Body));
++	b->st = st; b->addr = addr; b->size = n; b->block = block;
++	memcpy (b->data, src, n);
++	g_hash_table_insert (st->bodies, GUINT_TO_POINTER (addr), b);
++	mono_atomic_inc_i32 (&mono_shepherd_k143_il_live);
++	gint32 lb = mono_atomic_fetch_add_i32 (&mono_shepherd_k143_il_live_bytes, (gint32) n) + (gint32) n;
++	if (lb > mono_shepherd_k143_il_peak_bytes)
++		mono_shepherd_k143_il_peak_bytes = lb;
++	if (lease) {
++		if (!k143_by_code)
++			k143_by_code = g_hash_table_new (NULL, NULL);
++		g_hash_table_insert (k143_by_code, (gpointer) k143_code_of (b->data), b);
++		k143_ncode++;
++		b->refs = 1;
++		*leased = 1;
++		mono_atomic_inc_i32 (&mono_shepherd_k143_il_leases);
++		mono_atomic_inc_i32 (&mono_shepherd_k143_il_held);
++	} else {
++		b->refs = K143_PINNED;
++		mono_atomic_inc_i32 (&mono_shepherd_k143_il_pinned);
++		mono_atomic_fetch_add_i32 (&mono_shepherd_k143_il_pinned_bytes, (gint32) n);
++	}
++	if (G_UNLIKELY (mono_shepherd_k143_il_trace))
++		k143_tr (lease ? "K143L" : "K143P", st, block, addr, n, "n");
++	return (char *) b->data;
++}
++
++/* a header's lease ends (mono_metadata_free_mh of a transient header; code = its code pointer). A code pointer that is no leased body's --
++ * a body in an image's own bytes, a pinned one -- is left alone. */
++void
++mono_shepherd_k143_il_release (const unsigned char *code)
++{
++	if (!code || !k143_ncode)
++		return;
++	pthread_mutex_lock (&k10_ilz_mutex);
++	K143Body *b = k143_by_code ? (K143Body *) g_hash_table_lookup (k143_by_code, code) : NULL;
++	if (b) {
++		if (b->refs <= 0 || b->idle) {
++			mono_atomic_inc_i32 (&mono_shepherd_k143_il_errors);   /* (a release without a lease: counted, the body is kept) */
++		} else {
++			mono_atomic_dec_i32 (&mono_shepherd_k143_il_held);
++			if (--b->refs == 0) {
++				b->idle = 1;
++				b->prev = k143_idle_tail; b->next = NULL;
++				if (k143_idle_tail) k143_idle_tail->next = b; else k143_idle_head = b;
++				k143_idle_tail = b;
++				mono_atomic_fetch_add_i32 (&mono_shepherd_k143_il_idle_bytes, (gint32) b->size);
++				if (G_UNLIKELY (mono_shepherd_k143_il_trace))
++					k143_tr ("K143R", b->st, b->addr, 0, 0, "-");
++				k143_trim ();
++			}
++		}
++	}
++	pthread_mutex_unlock (&k10_ilz_mutex);
++}
++
++/* a second header takes the code pointer of a first (inflate_generic_header): one more lease on that body, if it is a leased one */
++void
++mono_shepherd_k143_il_addref (const unsigned char *code)
++{
++	if (!code || !k143_ncode)
++		return;
++	pthread_mutex_lock (&k10_ilz_mutex);
++	K143Body *b = k143_by_code ? (K143Body *) g_hash_table_lookup (k143_by_code, code) : NULL;
++	if (b) {
++		if (b->refs <= 0 || b->idle)
++			mono_atomic_inc_i32 (&mono_shepherd_k143_il_errors);   /* (the first header holds no lease: counted) */
++		else {
++			b->refs++;
++			mono_atomic_inc_i32 (&mono_shepherd_k143_il_leases);
++			mono_atomic_inc_i32 (&mono_shepherd_k143_il_held);
++		}
++	}
++	pthread_mutex_unlock (&k10_ilz_mutex);
++}
++
++/* a lease that never became a header's (the reader looked and is done, or the header did not parse): body = what the lease returned */
++void
++mono_shepherd_k143_il_unlease (const char *body)
++{
++	if (body)
++		mono_shepherd_k143_il_release (k143_code_of ((const guint8 *) body));
++}
++
+ /* the host, before mono_image_open_from_data* of a head: the image opened from data (kept bytes) is the head of the ILZ form at base in path,
+  * full bytes long. 1 = registered; 0 = the table is full (the host then opens the whole file, as kit #10). A second registration of the same
+  * buffer replaces the first. */
+@@ -752,7 +1018,10 @@
+ 		k10_ilz_cache [c].cap = rs;
+ 	}
+ 	k10_ilz_cache [c].st = NULL;
+-	if (k10_inflate (k10_ilz_cache [c].data, rs, z, cs) != 0 || k10_crc32 (k10_ilz_cache [c].data, rs) != k10_rd32 (e + 16))
++	unsigned long long k143_t0 = mono_shepherd_k143_il_clock_us ? mono_shepherd_k143_il_clock_us () : 0;   /* (kit 14.3 ilmem: the unpack's time, a counter) */
++	int k143_bad = k10_inflate (k10_ilz_cache [c].data, rs, z, cs) != 0 || k10_crc32 (k10_ilz_cache [c].data, rs) != k10_rd32 (e + 16);
++	k143_unpack_timed (k143_t0);
++	if (k143_bad)
+ 		return NULL;   /* (a damaged block: the method fails, it never runs different IL) */
+ 	k10_ilz_cache [c].st = st;
+ 	k10_ilz_cache [c].block = i;
+@@ -774,17 +1043,21 @@
+ }
+ 
+ static char *
+-k10_ilz_fetch (MonoImage *image, MonoSectionTable *sect, guint32 addr)
++k10_ilz_fetch (MonoImage *image, MonoSectionTable *sect, guint32 addr, int lease, int *leased)
+ {
+ 	char *res = NULL;
+ 	guint8 *zbuf = NULL;
+ 	pthread_mutex_lock (&k10_ilz_mutex);
++	if (G_UNLIKELY (mono_shepherd_k143_il_mode < 0))
++		mono_shepherd_k143_il_mode = mono_shepherd_k143_il_on ? 1 : 0;   /* (kit 14.3 ilmem: decided once, before any body exists) */
+ 	K10Ilz *st = k10_ilz_state (image, sect);
+ 	if (st->bad)
+ 		goto fail;
+ 	res = (char *) g_hash_table_lookup (st->bodies, GUINT_TO_POINTER (addr));
+-	if (res)
++	if (res) {
++		res = k143_take (res, lease, leased);
+ 		goto done;
++	}
+ 	guint32 v = addr - st->vbase, lo = 0, hi = st->nblocks;
+ 	while (lo < hi) {   /* the last block whose voff <= v */
+ 		guint32 mid = (lo + hi) / 2;
+@@ -816,6 +1089,7 @@
+ 				res = (char *) g_hash_table_lookup (st->bodies, GUINT_TO_POINTER (addr));
+ 				if (res) {   /* (another thread made this body meanwhile) */
+ 					mono_atomic_inc_i32 (&mono_shepherd_k141_ilz_dup_reads);
++					res = k143_take (res, lease, leased);
+ 					goto done;
+ 				}
+ 				data = k10_ilz_cached (st, b);   /* (or unpacked its block: zbuf is not kept -- its bytes were not checked) */
+@@ -851,9 +1125,7 @@
+ 	guint32 off = v - voff, n = k10_body_len (data + off, rs - off);
+ 	if (!n)
+ 		goto fail;
+-	res = (char *) g_malloc (n);   /* (malloc alignment: a fat header's 4-alignment holds, as in .text) */
+-	memcpy (res, data + off, n);
+-	g_hash_table_insert (st->bodies, GUINT_TO_POINTER (addr), res);
++	res = k143_make (st, addr, b, data + off, n, lease, leased);   /* (kit 14.3 ilmem: row off = a plain copy for the process, as kit #10) */
+ 	mono_atomic_inc_i32 (&mono_shepherd_k10_ilz_bodies);
+ 	mono_atomic_fetch_add_i32 (&mono_shepherd_k10_ilz_body_bytes, (gint32) n);
+ 	goto done;
+@@ -866,6 +1138,29 @@
+ 	return res;
+ }
+ 
++/* SHEPHERD-VITA kit 14.3 ilmem: mono_image_rva_map for a reader of a METHOD BODY that says when it is done. *leased = 1: the body is a
++ * leased copy -- the caller ends the lease (mono_shepherd_k143_il_unlease), or hands it to the transient header parsed from it
++ * (mono_metadata_free_mh ends it). *leased = 0: the pointer is good for the process, as mono_image_rva_map's (an image's own bytes, a pinned
++ * body, the row off). */
++char *
++mono_shepherd_k143_il_lease (MonoImage *image, guint32 addr, int *leased)
++{
++	*leased = 0;
++	MonoCLIImageInfo *iinfo = image->image_info;
++	if (mono_shepherd_k143_il_on && iinfo) {
++		const int top = iinfo->cli_section_count;
++		MonoSectionTable *tables = iinfo->cli_section_tables;
++		for (int i = 0; i < top; i++, tables++) {
++			if ((addr >= tables->st_virtual_address) && (addr < tables->st_virtual_address + tables->st_raw_data_size))
++				break;   /* (raw data: mapped as ever, below) */
++			if (G_UNLIKELY (tables->st_raw_data_size == 0) && addr >= tables->st_virtual_address &&
++			    addr - tables->st_virtual_address < tables->st_virtual_size && !memcmp (tables->st_name, ".ilz\0\0\0", 8))
++				return k10_ilz_fetch (image, tables, addr, 1, leased);
++		}
++	}
++	return mono_image_rva_map (image, addr);
++}
++
+ /**
+  * mono_image_rva_map:
+  * \param image a \c MonoImage
+@@ -907,7 +1202,7 @@
+ 		/* SHEPHERD-VITA kit #10 aot: a ".ilz" section (no raw data) = IL bodies kept compressed (see k10_ilz_fetch above) */
+ 		if (G_UNLIKELY (tables->st_raw_data_size == 0) && addr >= tables->st_virtual_address &&
+ 		    addr - tables->st_virtual_address < tables->st_virtual_size && !memcmp (tables->st_name, ".ilz\0\0\0", 8))
+-			return k10_ilz_fetch (image, tables, addr);
++			return k10_ilz_fetch (image, tables, addr, 0, NULL);
+ 		tables++;
+ 	}
+ 	return NULL;
+diff -ruN a/src/mono/mono/metadata/loader.c b/src/mono/mono/metadata/loader.c
+--- a/src/mono/mono/metadata/loader.c
++++ b/src/mono/mono/metadata/loader.c
+@@ -670,6 +670,13 @@
+ 	return cached;
+ }
+ 
++/* SHEPHERD-VITA kit 14.3 ilmem (vita/patches/k143-ilbody.patch; metadata/image.c): a method body read under a lease */
++char *mono_shepherd_k143_il_lease (MonoImage *image, guint32 addr, int *leased);
++void mono_shepherd_k143_il_unlease (const char *body);
++void mono_shepherd_k143_il_addref (const unsigned char *code);
++void mono_shepherd_k143_il_release (const unsigned char *code);
++extern int mono_shepherd_k143_il_negctl;   /* test only (metadata/image.c): the poison arm's negative control */
++
+ static MonoMethodHeader*
+ inflate_generic_header (MonoMethodHeader *header, MonoGenericContext *context, MonoError *error)
+ {
+@@ -704,6 +711,7 @@
+ 			goto_if_nok (error, fail);
+ 		}
+ 	}
++	mono_shepherd_k143_il_addref (res->code);   /* (kit 14.3 ilmem: this header holds the body too, until mono_metadata_free_mh) */
+ 	return res;
+ fail:
+ 	g_free (res);
+@@ -2007,6 +2015,7 @@
+ 	MonoImage* img;
+ 	gpointer loc = NULL;
+ 	MonoGenericContainer *container;
++	int k143_leased = 0;
+ 
+ 	error_init (error);
+ 	img = m_class_get_image (method->klass);
+@@ -2057,7 +2066,7 @@
+ 	if (!loc) {
+ 		rva = mono_metadata_decode_row_col (&img->tables [MONO_TABLE_METHOD], idx - 1, MONO_METHOD_RVA);
+ 
+-		loc = mono_image_rva_map (img, rva);
++		loc = mono_shepherd_k143_il_lease (img, rva, &k143_leased);   /* (kit 14.3 ilmem: the header parsed below holds the lease) */
+ 	}
+ 
+ 	if (!loc) {
+@@ -2072,7 +2081,10 @@
+ 	container = mono_method_get_generic_container (method);
+ 	if (!container)
+ 		container = mono_class_try_get_generic_container (method->klass);
+-	return mono_metadata_parse_mh_full (img, container, (const char *)loc, error);
++	MonoMethodHeader *k143_mh = mono_metadata_parse_mh_full (img, container, (const char *)loc, error);
++	if (G_UNLIKELY (k143_leased && (!k143_mh || mono_shepherd_k143_il_negctl)))
++		mono_shepherd_k143_il_unlease ((const char *)loc);   /* (no header took the lease; TEST ONLY negctl: the lease ends while the header still points at the body) */
++	return k143_mh;
+ }
+ 
+ gboolean
+@@ -2106,8 +2118,11 @@
+ 		loc = mono_metadata_update_get_updated_method_rva (img, idx);
+ 
+ 	if (!loc) {
++		int k143_leased = 0;
+ 		rva = mono_metadata_decode_row_col (&img->tables [MONO_TABLE_METHOD], idx - 1, MONO_METHOD_RVA);
+-		loc = mono_image_rva_map (img, rva);
++		loc = mono_shepherd_k143_il_lease (img, rva, &k143_leased);   /* (kit 14.3 ilmem: looked at, not kept) */
++		if (k143_leased)
++			mono_shepherd_k143_il_unlease ((const char *)loc);
+ 	}
+ 
+ 	return loc != NULL;
+diff -ruN a/src/mono/mono/metadata/metadata.c b/src/mono/mono/metadata/metadata.c
+--- a/src/mono/mono/metadata/metadata.c
++++ b/src/mono/mono/metadata/metadata.c
+@@ -4250,6 +4250,12 @@
+ 	}
+ }
+ 
++/* SHEPHERD-VITA kit 14.3 ilmem (vita/patches/k143-ilbody.patch; metadata/image.c): a method body read under a lease */
++char *mono_shepherd_k143_il_lease (MonoImage *image, guint32 addr, int *leased);
++void mono_shepherd_k143_il_unlease (const char *body);
++void mono_shepherd_k143_il_addref (const unsigned char *code);
++void mono_shepherd_k143_il_release (const unsigned char *code);
++
+ /*
+  * mono_method_get_header_summary:
+  * @method: The method to get the header.
+@@ -4299,7 +4305,10 @@
+ 	img = m_class_get_image (method->klass);
+ 	rva = mono_metadata_decode_row_col (&img->tables [MONO_TABLE_METHOD], idx - 1, MONO_METHOD_RVA);
+ 
+-	ptr = mono_image_rva_map (img, rva);
++	/* SHEPHERD-VITA kit 14.3 ilmem: a compressed body is read under a lease that ends here -- the summary then carries no code pointer
++	 * (code = NULL; its readers in the runtime use the sizes and flags only) */
++	int k143_leased = 0;
++	const char *k143_body = ptr = mono_shepherd_k143_il_lease (img, rva, &k143_leased);
+ 	if (!ptr)
+ 		return FALSE;
+ 
+@@ -4327,8 +4336,14 @@
+ 		summary->code = (unsigned char *) ptr;
+ 		break;
+ 	default:
++		if (k143_leased)
++			mono_shepherd_k143_il_unlease (k143_body);
+ 		return FALSE;
+ 	}
++	if (k143_leased) {
++		summary->code = NULL;
++		mono_shepherd_k143_il_unlease (k143_body);
++	}
+ 	return TRUE;
+ }
+ 
+@@ -4495,6 +4510,7 @@
+ 	 * dictated by the method's own lifetime
+ 	 */
+ 	if (mh && mh->is_transient) {
++		mono_shepherd_k143_il_release (mh->code);   /* (kit 14.3 ilmem: this header's lease on a compressed body ends) */
+ 		for (i = 0; i < mh->num_locals; ++i)
+ 			mono_metadata_free_type (mh->locals [i]);
+ 		g_free (mh);
+diff -ruN a/src/mono/mono/metadata/reflection.c b/src/mono/mono/metadata/reflection.c
+--- a/src/mono/mono/metadata/reflection.c
++++ b/src/mono/mono/metadata/reflection.c
+@@ -1260,6 +1260,10 @@
+ }
+ 
+ /* WARNING: This method can return NULL on success */
++/* SHEPHERD-VITA kit 14.3 ilmem (metadata/image.c): a method body read under a lease */
++char *mono_shepherd_k143_il_lease (MonoImage *image, guint32 addr, int *leased);
++void mono_shepherd_k143_il_unlease (const char *body);
++
+ static MonoReflectionMethodBodyHandle
+ method_body_object_construct (MonoClass *unused_class, MonoMethod *method, gpointer user_data, MonoError *error)
+ {
+@@ -1295,7 +1299,10 @@
+ 	if (!image_is_dynamic (image)) {
+ 		/* Obtain local vars signature token */
+ 		method_rva = mono_metadata_decode_row_col (&image->tables [MONO_TABLE_METHOD], mono_metadata_token_index (method->token) - 1, MONO_METHOD_RVA);
+-		ptr = mono_image_rva_map (image, method_rva);
++		/* SHEPHERD-VITA kit 14.3 ilmem (vita/patches/k143-ilbody.patch): a second look at the body the header above already holds --
++		 * under a lease of its own that ends right here, so the body is not kept for the process */
++		int k143_leased = 0;
++		const char *k143_body = ptr = mono_shepherd_k143_il_lease (image, method_rva, &k143_leased);
+ 		flags = *(const unsigned char *) ptr;
+ 		format = flags & METHOD_HEADER_FORMAT_MASK;
+ 		switch (format){
+@@ -1311,6 +1318,8 @@
+ 		default:
+ 			g_assert_not_reached ();
+ 		}
++		if (k143_leased)
++			mono_shepherd_k143_il_unlease (k143_body);
+ 	} else
+ 		local_var_sig_token = 0; //FIXME
+ 

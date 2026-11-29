@@ -29,6 +29,9 @@ public sealed class AnimatorRuntime
     public sealed class Target
     {
         public Action<float> Set; public Func<float> Get; public Action<UObject> SetObj; public float Default, Last = float.NaN; public UObject DefaultObj; public NObj Owner; public Action Commit;
+        /// <summary>Kit 14.4 fixes (Runtime/K144Fixes.cs AnimWrite): would Set(v) change the property as it is NOW (another writer may have
+        /// changed it since this animator's last write)? Null for the kinds whose read-back is not exact (transform channels).</summary>
+        public Func<float, bool> Differs;
     }
 
     static readonly Dictionary<NObj, AnimatorRuntime> All = new();
@@ -38,6 +41,9 @@ public sealed class AnimatorRuntime
     /// found again: Objects.Get answers null for it).</summary>
     internal static int K13Purge() { List<NObj> dead = null; foreach (var k in All.Keys) if (k.Destroyed) (dead ??= new()).Add(k); if (dead != null) foreach (var k in dead) All.Remove(k); return dead?.Count ?? 0; }
 #endif
+    /// <summary>Kit 15 memdive (Runtime/K15Dead.cs): Objects.Kill -- a destroyed animator's runtime leaves the map at once (kit 13's purge waited for a
+    /// covered collection). Exact for the reason above: a destroyed record is never looked up again.</summary>
+    internal static void K15Killed(NObj n) { if (All.Count != 0 && All.Remove(n)) Runtime.K15Dead.Animators++; }
     public static AnimatorRuntime For(object animator) { var n = Objects.Get<NBehaviour>(animator); if (n == null) return null; if (!All.TryGetValue(n, out var r)) All[n] = r = new AnimatorRuntime(n); return r; }
     AnimatorRuntime(NBehaviour owner) { Owner = owner; }
 
@@ -132,7 +138,7 @@ public sealed class AnimatorRuntime
         {
             case 1:   // GameObject
                 if (b.Attribute != Crc.Of("m_IsActive")) return null;
-                return new Target { Owner = go, Get = () => go.ActiveSelf ? 1 : 0, Set = v => Lifecycle.SetActive(go, v > 0.5f) };
+                return new Target { Owner = go, Get = () => go.ActiveSelf ? 1 : 0, Set = v => Lifecycle.SetActive(go, v > 0.5f), Differs = !K144Fixes.AnimCheck ? null : v => go.ActiveSelf != (v > 0.5f) };
             case 4: case 224 when b.Attribute >= 1 && b.Attribute <= 4:
                 return TransformTarget(tr, (int)b.Attribute, sub);
             case 224:
@@ -254,21 +260,22 @@ public sealed class AnimatorRuntime
     static Target MbTarget(NMono mb, string path, bool pptr)
     {
         var obj = mb.Managed;
-        if (path == "m_Enabled") return new Target { Owner = mb, Get = () => mb.Enabled ? 1 : 0, Set = v => Lifecycle.SetEnabled(mb, v > 0.5f) };
+        if (path == "m_Enabled") return new Target { Owner = mb, Get = () => mb.Enabled ? 1 : 0, Set = v => Lifecycle.SetEnabled(mb, v > 0.5f), Differs = !K144Fixes.AnimCheck ? null : v => mb.Enabled != (v > 0.5f) };
         var parts = path.Split('.'); var f = FieldOf(obj.GetType(), parts[0]); if (f == null) return null;
         var commit = CommitOf(obj.GetType());
         Action doCommit = commit == null ? null : () =>
         {
             try { commit.Invoke(obj, null); } catch (Exception e) { Log.Exception(e, "OnDidApplyAnimationProperties"); }
+            if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
             if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: OnDidApplyAnimationProperties)
 #endif
         };
         if (pptr) return new Target { Owner = mb, SetObj = o => f.SetValue(obj, o != null && f.FieldType.IsInstanceOfType(o) ? o : null), DefaultObj = f.GetValue(obj) as UObject, Commit = doCommit };
         if (parts.Length == 1)
-            return new Target { Owner = mb, Get = () => ToF(f.GetValue(obj)), Set = v => f.SetValue(obj, FromF(v, f.FieldType)), Commit = doCommit };
+            return new Target { Owner = mb, Get = () => ToF(f.GetValue(obj)), Set = v => f.SetValue(obj, FromF(v, f.FieldType)), Commit = doCommit, Differs = !K144Fixes.AnimCheck ? null : v => !Equals(f.GetValue(obj), FromF(v, f.FieldType)) };
         var sub = parts[1];
-        return new Target { Owner = mb, Get = () => SubGet(f.GetValue(obj), sub), Set = v => f.SetValue(obj, SubSet(f.GetValue(obj), sub, v)), Commit = doCommit };
+        return new Target { Owner = mb, Get = () => SubGet(f.GetValue(obj), sub), Set = v => f.SetValue(obj, SubSet(f.GetValue(obj), sub, v)), Commit = doCommit, Differs = !K144Fixes.AnimCheck ? null : v => SubDiffers(f.GetValue(obj), sub, v) };
     }
     /// <summary>Physics stage 0 (plan v2 1.4, the "animated collider fields" hook): an animation curve on a physics component's field still
     /// writes the property bag as before, then tells the world (an empty facade in stage 0; Stage 1 rebuilds the shape from it).</summary>
@@ -282,7 +289,7 @@ public sealed class AnimatorRuntime
     static Target PropTarget(NComponent c, string name, bool pptr)
     {
         var parts = name.Split('.'); var key = parts[0] switch { "m_Enabled" => "enabled", var k => k.StartsWith("m_") ? char.ToLowerInvariant(k[2]) + k[3..] : k };
-        if (key == "enabled" && c is NBehaviour nb) return new Target { Owner = c, Get = () => nb.Enabled ? 1 : 0, Set = v => Lifecycle.SetEnabled(nb, v > 0.5f) };
+        if (key == "enabled" && c is NBehaviour nb) return new Target { Owner = c, Get = () => nb.Enabled ? 1 : 0, Set = v => Lifecycle.SetEnabled(nb, v > 0.5f), Differs = !K144Fixes.AnimCheck ? null : v => nb.Enabled != (v > 0.5f) };
         if (pptr) return new Target { Owner = c, SetObj = o => c.Set(key, o), DefaultObj = Conv.To(c.Get(key), typeof(UObject)) as UObject };
         if (parts.Length == 1)
         {
@@ -295,10 +302,15 @@ public sealed class AnimatorRuntime
                 if (Equals(old, nv)) return;
                 c.Set(key, nv);
                 if (notify) NativeMessages.Broadcast(c.Go, "OnCanvasGroupChanged");
+            }, Differs = !K144Fixes.AnimCheck ? null : v =>
+            {   // (kit 14.4 fixes: Set's own test -- it writes exactly when this is true)
+                var old = c.Get(key);
+                object nv = old switch { bool => v > 0.5f, int => (int)MathF.Round(v), _ => notify ? v > 0.5f : v };
+                return !Equals(old, nv);
             } };
         }
         var sub = parts[1];
-        return new Target { Owner = c, Get = () => SubGet(c.Get(key), sub), Set = v => c.Set(key, SubSet(c.Get(key) ?? DefaultFor(sub), sub, v)) };
+        return new Target { Owner = c, Get = () => SubGet(c.Get(key), sub), Set = v => c.Set(key, SubSet(c.Get(key) ?? DefaultFor(sub), sub, v)), Differs = !K144Fixes.AnimCheck ? null : v => c.Get(key) is not { } cur || SubDiffers(cur, sub, v) };
     }
     static object DefaultFor(string sub) => sub is "r" or "g" or "b" or "a" ? Color.white : Vector4.zero;
     static float ToF(object o) => o switch { null => 0, bool b => b ? 1 : 0, Enum e => Convert.ToSingle(Convert.ToInt64(e)), IConvertible c => Convert.ToSingle(c), _ => 0 };
@@ -322,6 +334,14 @@ public sealed class AnimatorRuntime
             case Rect r: if (s == "x") r.x = v; else if (s == "y") r.y = v; else if (s == "width") r.width = v; else r.height = v; return r;
             default: return o;
         }
+    }
+
+    /// <summary>Kit 14.4 fixes: would SubSet(o, s, v) store a different value? (o's component s compared with v as a float: NaN equals NaN, as a
+    /// boxed float's Equals; an o SubSet does not change -- not a known struct -- never differs.)</summary>
+    static bool SubDiffers(object o, string s, float v)
+    {
+        if (o is not (Color or Vector2 or Vector3 or Vector4 or Quaternion or Rect)) return false;
+        float c = SubGet(o, s); return !(c == v || (float.IsNaN(c) && float.IsNaN(v)));
     }
 
     // ---------------- state machine ----------------
@@ -421,7 +441,7 @@ public sealed class AnimatorRuntime
             if (tg.SetObj != null) { var o = objs.TryGetValue(tg, out var oo) ? oo : writeDefaults ? tg.DefaultObj : null; if (objs.ContainsKey(tg) || writeDefaults) { tg.SetObj(o); if (tg.Commit != null) commits.Add(tg.Commit); } continue; }
             if (!tg.Default.Equals(tg.Default) || !_defaultsTaken) { }
             float v; if (values.TryGetValue(tg, out var vv)) v = vv; else if (writeDefaults) v = tg.Default; else continue;
-            if (tg.Last == v) continue;
+            if (tg.Last == v && !(K144Fixes.AnimCheck && tg.Differs != null && K144Fixes.AnimRewrite(tg, v, this))) continue;   // (kit 14.4 fixes: unless another writer changed it)
             tg.Last = v; try { tg.Set(v); } catch (Exception e) { Log.Exception(e, "animator set"); }
             if (tg.Commit != null) commits.Add(tg.Commit);
         }
@@ -453,6 +473,7 @@ public sealed class AnimatorRuntime
                     args = new object[] { pt == typeof(string) ? e.s : pt == typeof(float) ? e.f : pt == typeof(int) ? e.i : pt == typeof(AnimationEvent) ? new AnimationEvent { functionName = e.fn, stringParameter = e.s, floatParameter = e.f, intParameter = e.i, objectReferenceParameter = e.o } : (object)e.o };
                 }
                 try { mi.Invoke(m.Managed, args); } catch (Exception ex) { Log.Exception(ex, $"AnimationEvent {e.fn}"); }
+                if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                 if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: AnimationEvents)
 #endif

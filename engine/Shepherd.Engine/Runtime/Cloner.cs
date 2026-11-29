@@ -17,6 +17,16 @@ public static class Cloner
     public static string[] TraceNames = (Environment.GetEnvironmentVariable("SHEPHERD_TRACE_INST") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries);
     public static UObject Clone(UObject original, Transform parent, bool worldStays, Vector3? pos, Quaternion? rot)
     {
+        if (Diag.K7Prof.LifeMsgs) return CloneK7(original, parent, worldStays, pos, rot);   // (kit 14.2 menu: the profiler's Instantiate zone; off: one bool test)
+        return CloneLp(original, parent, worldStays, pos, rot);
+    }
+    static UObject CloneK7(UObject original, Transform parent, bool worldStays, Vector3? pos, Quaternion? rot)
+    {
+        Diag.K7Prof.Push(Diag.K7Prof.ZClone);
+        try { return CloneLp(original, parent, worldStays, pos, rot); } finally { Diag.K7Prof.Pop(); }
+    }
+    static UObject CloneLp(UObject original, Transform parent, bool worldStays, Vector3? pos, Quaternion? rot)
+    {
         if (!Assets.LoadProf.On) return CloneCore(original, parent, worldStays, pos, rot);
         Assets.LoadProf.Enter(Assets.LoadProf.Clone); try { return CloneCore(original, parent, worldStays, pos, rot); } finally { Assets.LoadProf.Exit(Assets.LoadProf.Clone); }
     }
@@ -47,7 +57,7 @@ public static class Cloner
         // Scene, which is 0 for a prefab asset's children, so without the recursive set an unparented prefab instance had only its
         // root in the scene (polish round 1: its children were skipped by every scene-filtered pass -- rect-change messages,
         // animators, world draws).
-        if (p != null) { t.Parent = p; p.Children.Add(t); Scenes.SetSceneRecursive(newRoot, p.Go.Scene); } else { Scenes.AddRoot(newRoot); Scenes.SetSceneRecursive(newRoot, newRoot.Scene); }
+        if (p != null) { t.Parent = p; p.ChildrenW.Add(t); Scenes.SetSceneRecursive(newRoot, p.Go.Scene); } else { Scenes.AddRoot(newRoot); Scenes.SetSceneRecursive(newRoot, newRoot.Scene); }
         if (pos.HasValue) t.SetPosition(pos.Value);
         if (rot.HasValue) t.SetRotation(rot.Value);
         if (p != null && worldStays && !pos.HasValue)
@@ -81,7 +91,7 @@ public static class Cloner
             {
                 nt.IsRect = st.IsRect; nt.LocalPosition = st.LocalPosition; nt.LocalRotation = st.LocalRotation; nt.LocalScale = st.LocalScale;
                 nt.AnchorMin = st.AnchorMin; nt.AnchorMax = st.AnchorMax; nt.AnchoredPosition = st.AnchoredPosition; nt.SizeDelta = st.SizeDelta; nt.Pivot = st.Pivot;
-                nt.Parent = newParent; newParent?.Children.Add(nt);
+                nt.Parent = newParent; newParent?.ChildrenW.Add(nt);
             }
             if (rec is NBehaviour b && c is NBehaviour sb) b.Enabled = sb.Enabled;
             if (rec is NMono)
@@ -105,6 +115,10 @@ public static class Cloner
         {
             if (Assets.LoadProf.On) { Assets.LoadProf.Enter(Assets.LoadProf.CloneProps); try { CopyProps(src, dst, map); } finally { Assets.LoadProf.Exit(Assets.LoadProf.CloneProps); } }
             else CopyProps(src, dst, map);
+            // kit 14.4 fixes, verify round (Runtime/K144Fixes.cs InstOwn): the source renderer's own material copies stay its own -- the clone keeps
+            // them as its shared materials (the bag's "sharedMaterials", copied above) and makes its own copies at its first Renderer.material, as
+            // Unity's owner rule does; kit 14.3 copied the "__instMats" mark too (the clone then answered the source's copies)
+            if (K144Fixes.InstOwn && dst is NComponent && dst.Get("__instMats") != null) { dst.RemoveProp("__instMats"); K144Fixes.InstDropped(); }
         }
         if (src is Physics.NRigidbody2D or Physics.NCollider2D or Physics.NCollider3D) Physics.PhysRecords.Copy(src, dst);   // physics stage 0 (plan 1.4): the typed state
         if (src is NMono)
@@ -153,11 +167,13 @@ public static class Cloner
     static Plan PlanOf(Type t)
     {
         if (Plans.TryGetValue(t, out var p)) return p;
+        long fu = K143FirstUse.Start();   // kit 14.3 ui: the first use's time (measurement only)
         var fs = SerRules.Fields(t); var deep = new bool[fs.Length]; bool pure = true;
         for (int i = 0; i < fs.Length; i++) { deep[i] = !SerRules.IsBuiltinValue(fs[i].FieldType); pure &= !deep[i]; }
         p = new Plan { Fields = fs, Deep = deep, Pure = pure };
         if (FieldCopy.On && !t.IsValueType) FastPlan(p);
-        return Plans[t] = p;
+        Plans[t] = p; K143FirstUse.Done(K143FirstUse.Plan, fu);
+        return p;
     }
     /// <summary>kit #5 menus (Runtime/FieldCopy.cs): how each field is copied by offset: 1 = its bytes (a built-in value), 2 = the
     /// reference as it is (a string), 3 = the reference through DeepCopy, 0 = GetValue / SetValue (a value-type field that needs DeepCopy,
@@ -230,6 +246,7 @@ public static class Cloner
     static DK DeepKindOf(Type t)
     {
         if (DeepKinds.TryGetValue(t, out var ki)) return (DK)ki;
+        long fu = K143FirstUse.Start();   // kit 14.3 ui: the first use's time (measurement only; a nested PlanOf counts in both)
         DK k;
         if (SerRules.IsBuiltinValue(t)) k = DK.Builtin;
         else if (t.IsArray) k = SerRules.IsBuiltinValue(t.GetElementType()) ? DK.ArrayBuiltin : DK.Array;
@@ -237,7 +254,7 @@ public static class Cloner
         else if (t == typeof(AnimationCurve) || t == typeof(Gradient) || !t.IsSerializable) k = DK.Shared;
         else k = t.IsValueType && PlanOf(t).Pure ? DK.Builtin : DK.Plan;
         _deepKinds++;
-        DeepKinds[t] = (int)k; return k;
+        DeepKinds[t] = (int)k; K143FirstUse.Done(K143FirstUse.Deep, fu); return k;
     }
     public static object DeepCopy(object v, Type declared, Dictionary<NObj, NObj> map, int depth)
     {
@@ -312,7 +329,17 @@ public static class Cloner
     static UObject CloneLoose(NObj n)
     {
         var t = n.Managed.GetType(); var managed = Objects.NewManaged(t);
-        var rec = Objects.Bind(managed, new NObj { Name = n.Name + "(Clone)" }); rec.CopySource(n);
+        NObj rec;
+        if (n is NMaterial src && K144Fixes.MatClone)
+        {   // kit 14.4 fixes (Runtime/K144Fixes.cs): a material's copy is a material record -- shader, every property value (immutable boxes and
+            // object references: the dictionary copy is the deep copy), keywords, render queue -- as RenderIcalls' CreateWithMaterial makes it
+            var m = new NMaterial { Shader = src.Shader, Name = n.Name + "(Clone)", RenderQueue = src.RenderQueue };
+            foreach (var kv in src.P) m.P[kv.Key] = kv.Value;
+            foreach (var k in src.Keywords) m.Keywords.Add(k);
+            rec = Objects.Bind(managed, m); K144Fixes.MatCloned();
+        }
+        else rec = Objects.Bind(managed, new NObj { Name = n.Name + "(Clone)" });
+        rec.CopySource(n);
         if (n.Props != null) rec.ReplaceProps(PropBag.Copy(n.Props));
         if (managed is ScriptableObject)
         {

@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- kit 14.4 mem, verify round (vita/notes/kit14-4-mem.md): the compact id table (engine Native/IdMap.cs) against .NET's Dictionary<int, NObj>,
+       with negative controls. Mac only, references the Debug engine; never in a VPK. -->
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>disable</Nullable>
+    <NoWarn>$(NoWarn);MSB3277;CS1701;CS1702</NoWarn></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../engine/Shepherd.Engine/Shepherd.Engine.csproj" />
+    <Reference Include="$(MSBuildThisFileDirectory)../../../runtime/Managed/UnityEngine.*.dll"><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>

@@ -22,7 +22,7 @@ namespace Shepherd.Engine.Diag;
 /// slow down when cold; compute-bound ones do not) -- the "thread only compute-bound work" measurement.</para>
 /// Exclusive attribution: a zone or message started inside another pauses its parent's self time (inclusive = self + children).</summary>
 [ProfileOnly]
-public static unsafe class K7Prof
+public static unsafe partial class K7Prof
 {
     static readonly string Spec = K7.Master ? Environment.GetEnvironmentVariable("SHEPHERD_K7_PROF") : null;
     static bool Has(string w) { if (Spec == null) return false; foreach (var p in Spec.Split(',')) if (p.Trim() == w) return true; return false; }
@@ -35,6 +35,17 @@ public static unsafe class K7Prof
     public static readonly bool On = Timed || Sampled || Allocs || TraceSpec() != null || StallSpec() > 0;
     /// <summary>Per-behaviour keys (messages, Start, coroutine steps); not with "zones".</summary>
     public static readonly bool Types = On && !Has("zones");
+    /// <summary>Kit 14.1 render: the world pass's sub-zones (ZRWRt .. ZRWDraw), their count rows and the GL backend's static-mesh counts
+    /// (GpuMeshStats): on with the profiler; <c>SHEPHERD_K141_ZONES=0</c> = none of them (the profiler's zones exactly as kit 14 had them: the
+    /// arm that measures their own cost). Independent of SHEPHERD_K141_RENDER (the rows' OFF arm keeps the sub-zones, to compare the zones).</summary>
+    public static readonly bool Sub = On && (Environment.GetEnvironmentVariable("SHEPHERD_K141_ZONES") is not { } sz || sz.Trim() != "0");
+    /// <summary>Kit 14.2 menu: the behaviours' Awake / OnEnable / OnDisable messages timed as their own rows ("&lt;type&gt;.Awake" ...), nested where
+    /// they run (an Instantiate, a SetActive inside a button handler: a menu's open), with the per-behaviour keys; <c>SHEPHERD_K142_PROFMSG=0</c> =
+    /// not timed (the profile's rows as kit 14.1 had them: they are then inside their caller's self time).</summary>
+    public static readonly bool LifeMsgsOn = Types && (Environment.GetEnvironmentVariable("SHEPHERD_K142_PROFMSG") is not { } pm || pm.Trim() != "0");
+    /// <summary>LifeMsgsOn on the main thread (the profiler's stack is the main thread's; from its first frame on).</summary>
+    public static bool LifeMsgs => LifeMsgsOn && Environment.CurrentManagedThreadId == _mainTid;
+    static int _mainTid;
 
     // ---------------------------------------------------------------- ids
     public const int ZFrame = 1, ZInput = 2, ZStarts = 3, ZFixed = 4, ZFixedUpd = 5, ZTriggers = 6, ZCoFixed = 7, ZUpdate = 8, ZCoNext = 9, ZSync = 10,
@@ -42,14 +53,26 @@ public static unsafe class K7Prof
         ZRUi = 21, ZREnd = 22, ZCoEnd = 23, ZEngEnd = 24, ZDiag = 25, ZPresent = 26, ZThrottle = 27, ZOverlay = 28, ZRWaitRt = 29, ZSort = 30, ZGc = 31,
         ZRtJob = 40,
         // kit #13 speed: the layout zone split (nested in ZRLayout: its self time is then only what none of the three covers)
-        ZRLRoots = 32, ZRLRects = 33, ZRLWill = 34;
+        ZRLRoots = 32, ZRLRects = 33, ZRLWill = 34,
+        // kit 14.1 render: the world pass split (nested in ZRWorld; each is one zone per camera pass, or per RUN of lit draws / of owner-local looks
+        // draws: a few dozen timestamps a frame, never one per renderer). The walk's per-renderer parts (mask, cull) are counted, not timed: see Count.
+        // (40 is ZRtJob, the render thread's: the draw loop is 45.) SHEPHERD_K141_ZONES=0: none of them, nor their counts (see Sub)
+        ZRWRt = 35, ZRWSetup = 36, ZRWGroups = 37, ZRWWalk = 38, ZRWSort = 39, ZRWLit = 41, ZRWLooks = 42, ZRWShape = 43, ZRWEnd = 44, ZRWDraw = 45,
+        // kit 14.2 menu: an Instantiate (the engine's clone; the clones' Awake / OnEnable rows nested in it with LifeMsgs)
+        ZClone = 46,
+        // kit 14.2 menu: a pack texture's upload at its first draw (or row A's re-upload): the card read + the GPU copy, wherever it happens (a menu's open)
+        ZUpload = 47, ZUploadPx = 48,
+        // kit 14.3 prep: a render prep chunk's fork-join (nested in ZRWWalk: the main thread's own range of the chunk + its wait for the workers)
+        ZRWPrep = 49,
+        // kit 14.4 render: the post zone split (nested in ZRPost; the owner-local post effects push them around their parts; profiler only)
+        ZRPSettings = 50, ZRPMask = 51, ZRPGrade = 52, ZRPStylizer = 53, ZRPMaskDecal = 54, ZRPMaskSphere = 55;
     const int FirstType = 64, MaxIds = 64 + 4096, Depth = 64;
     // (everything below is made by Init, at the first zone with the profiler on: off, this class holds only its switches)
     static string[] Names;
     static int _nIds = FirstType;
     static Dictionary<string, int> Ids;
     static bool[] SpineType;
-    static readonly string[] PhaseNames = { "FixedUpdate", "Update", "LateUpdate", "Start" };
+    static readonly string[] PhaseNames = { "FixedUpdate", "Update", "LateUpdate", "Start", "Awake", "OnEnable", "OnDisable" };
 
     static void InitNames()
     {
@@ -62,6 +85,20 @@ public static unsafe class K7Prof
         for (int i = 0; i < z.Length; i++) Names[i] = z[i];
         Names[ZRtJob] = "render thread: frame job";
         Names[ZRLRoots] = "render: layout: root canvases placed"; Names[ZRLRects] = "render: layout: rect size messages"; Names[ZRLWill] = "render: layout: willRenderCanvases (uGUI + game)";
+        Names[ZRWRt] = "render: world: a target camera's pass (incl.)"; Names[ZRWSetup] = "render: world: camera pass setup"; Names[ZRWGroups] = "render: world: sorting groups stamped";
+        Names[ZRWWalk] = "render: world: renderer walk + mask + cull + items"; Names[ZRWSort] = "render: world: sort"; Names[ZRWDraw] = "render: world: draw loop (emit / capture for MT)";
+        Names[ZRWLit] = "render: world: lit draws (build + CPU shading)"; Names[ZRWLooks] = "render: world: owner-local looks draws (build + flush)"; Names[ZRWShape] = "render: world: sprite shapes";
+        Names[ZRWEnd] = "render: world: pass end";
+        Names[ZClone] = "engine: Instantiate (the clone; its Awake / OnEnable nested)";
+        Names[ZUpload] = "engine: pack texture upload (card read + GPU copy)";
+        Names[ZUploadPx] = "engine: CPU-pixel texture upload (decode / the game's pixels + GPU copy)";
+        Names[ZRWPrep] = "render: world: prep chunks (kit 14.3: the main thread's range + its wait for the prep workers; inside the walk)";
+        Names[ZRPSettings] = "render: post: the grading effect's settings looked up (kit 14.4: owner-local; inside 'render: post + Stylizer')";
+        Names[ZRPMask] = "render: post: the light mask built (kit 14.4: owner-local; its target, clear and draws)";
+        Names[ZRPGrade] = "render: post: the grading pass handed over (kit 14.4: owner-local, from EndWorldPass)";
+        Names[ZRPStylizer] = "render: post: the Stylizer's settings + pass (kit 14.4: owner-local, from EndWorldPass)";
+        Names[ZRPMaskDecal] = "render: post: light mask: decal draws (kit 14.4: inside 'the light mask built')";
+        Names[ZRPMaskSphere] = "render: post: light mask: sphere draws (kit 14.4: inside 'the light mask built')";
         for (int i = 0; i < FirstType; i++) Names[i] ??= "zone " + i;
     }
 
@@ -161,6 +198,79 @@ public static unsafe class K7Prof
         if (_slot != null) _slot[2] = sp > 0 ? _stk[sp - 1] : 0;
     }
 
+    // ---------------------------------------------------------------- counters (kit 14.1 render): per-scene sums, "count" rows in prof.tsv
+    /// <summary>The world pass's counts (summed over the scene's frames; a row's calls column = the sum, divide by frames): renderers walked in
+    /// all camera passes, those in the camera's mask, culled, draw items, lit draws, sprites the owner-local looks took, camera passes, target
+    /// cameras' passes. Main thread only; nothing is counted with the profiler off.</summary>
+    public const int CWalked = 0, CInMask = 1, CCulled = 2, CItems = 3, CLit = 4, CLooks = 5, CPasses = 6, CRtPasses = 7, CShapes = 8, CNoScene = 9, CInactive = 10, CSwSkipped = 11, CSwUsed = 12, CLitVerts = 13,
+        CSubZones = 14, CLitMt = 15, CRtUs = 16 /* kit 14.2 world */,
+        CUploads = 17, CUploadKiB = 18, CUploadsPx = 19, CUploadPxKiB = 20 /* kit 14.2 menu */,
+        CSyncs = 21, CSyncWaitUs = 22, CSyncRunUs = 23 /* kit 14.2 world (verify round): the MT pipeline's sync points */,   // (kit 14.2 integration: world 15-16 + 21-23, menu 17-20)
+        CLitBeginUs = 24, CLitCapUs = 25, CLitGpu = 26 /* kit 14.3 lit: the lit zone's split (SHEPHERD_K143_LITSPLIT=1), the lit draws the GPU shaded */,
+        CStartsVisited = 27, CStartsParked = 28 /* kit 14.3 prep (b) */,
+        CPrepRecords = 29, CPrepFromSlot = 30, CPrepMain = 31, CPrepRefused = 32, CPrepChunks = 33, CPrepWaitUs = 34 /* kit 14.3 prep (a) */,
+        CSpineJobs = 35, CSpineBusyUs = 36, CSpineExcl = 37, CSpineLateFrames = 38, CSpineTailUs = 39 /* kit 14.3 spine (Runtime/K143Spine.cs) */,
+        CPrepBlocksW = 40 /* kit 14.3 prep (a) */,
+        CSpineJoins = 41, CSpineJoinUs = 42, CSpineMainJobs = 43 /* kit 14.3 spine: the batch schedule */,
+        CLitKept = 44, CLitDecided = 45 /* kit 14.4 render: the lit model's answers kept per material / decided (SHEPHERD_K144_LITMEMO) */,
+        /* kit 14.4 integration: 46-47 the render track's spare placeholders */
+        CCwRecords = 48, CCwHandled = 49, CCwCalls = 50, CCwUs = 51, CCwSortUs = 52, CCwSortCmps = 53 /* kit 14.4 cprep: the native drawing prep */,
+        CDispRebuilds = 54, CDispRebuildUs = 55, CDispUpkeepUs = 56 /* kit 14.4 cdispatch: the phase lists (Runtime/Lifecycle.K144.cs) */, NCount = 57;   // (kit 14.3 integration: lit 24-26, prep 27-34 + 40, spine 35-39 + 41-43; kit 14.4 integration: render 44-45, cprep 48-53, cdispatch 54-56; prof.tsv names the rows)
+    static readonly string[] CountNames = { "world: renderers walked (all camera passes)", "world: renderers in the camera's mask", "world: culled",
+        "world: draw items", "world: lit draws", "world: sprites the owner-local looks drew", "world: camera passes", "world: target cameras' passes", "world: sprite shapes drawn",
+        "world: walked, in no scene", "world: walked, inactive in the hierarchy",
+        "world: skipped by the walk lists (kit 14.1)", "world: passes that walked a walk list (kit 14.1)", "world: lit vertices shaded (main thread)",
+        "world: sub-zones opened (kit 14.1; their cost = 2 timestamps each, SHEPHERD_K141_ZONES=0 = none)",
+        "world: lit draws captured for the render thread (kit 14.2: built + shaded there; SHEPHERD_K142_LITMT=0 = none)",
+        "render thread: frame jobs' busy time (us; kit 14.2: SHEPHERD_MT_RENDER=1, counted when the next frame joins it)",
+        "engine: pack textures uploaded (kit 14.2: first draws + re-uploads)", "engine: pack texture KiB uploaded (kit 14.2)",
+        "engine: CPU-pixel textures uploaded (kit 14.2)", "engine: CPU-pixel texture KiB uploaded (RGBA8, kit 14.2)",
+        "render: sync points (kit 14.2: texture creations / re-uploads / read-backs / full lists -- each waits for the render thread)",
+        "render: main thread's wait at sync points for the render thread's frame job (us; kit 14.2: inside whatever zone was open, not in 'wait for the render thread')",
+        "render thread: the commands recorded before a sync point, run while the main thread waits (us; kit 14.2: not in the frame jobs' busy time)",
+        "world: lit zone: the lit model's per-draw decision (us; kit 14.3: SHEPHERD_K143_LITSPLIT=1, inside 'render: world: lit draws')",
+        "world: lit zone: the captures for the render thread -- texture handle, command, the model's floats, mesh copies (us; kit 14.3: SHEPHERD_K143_LITSPLIT=1, inside 'render: world: lit draws'; the zone's rest = the per-item work between lit draws + 3 timestamps a draw)",
+        "render thread: lit draws shaded by the GPU (kit 14.3: SHEPHERD_K143_LITGPU=1; off = none; counted when the next frame joins the job)",
+        "Start calls: entries the pass visited (kit 14.3 prep: with SHEPHERD_K143_STARTS=0 every behaviour waiting for its first Start, every frame)",
+        "Start calls: behaviours parked, waiting disabled for their first Start (kit 14.3 prep: summed over frames; not visited)",
+        "world: records walked through the render prep's chunks (kit 14.3 prep: SHEPHERD_K143_PREP=0 = none)",
+        "world: records answered by their prep slot (kit 14.3 prep: read on the prep workers + the main thread, re-checked, applied in order)",
+        "world: records the walk read itself (kit 14.3 prep: no answer without a write -- a memo, a lookup, a load, a mesh, a sprite shape)",
+        "world: prep slots refused at the re-check (kit 14.3 prep: an input changed by the walk since the read)",
+        "world: render prep chunks (kit 14.3 prep: one fork-join each)",
+        "world: the main thread's wait for prep blocks still being read (us; kit 14.3 prep: after it has claimed the last block of a chunk)",
+        "spine: skeleton jobs run by the engine's threads (kit 14.3: SHEPHERD_K143_SPINE=0 = the game's own thread, none counted)",
+        "spine: the skeleton jobs' busy time on the engine's threads (us; kit 14.3)",
+        "spine: skeleton jobs run alone (kit 14.3: a skin read on first use, a mesh callback, an unknown kind)",
+        "spine: frames whose LateUpdate phase began with a skeleton job unfinished (kit 14.3)",
+        "spine: how far into those LateUpdate phases the last job ran (us; kit 14.3: an upper bound of the main thread's wait for the skeletons)",
+        "world: prep blocks read by the prep workers (kit 14.3 prep: the rest by the main thread; a block = SHEPHERD_K143_PREP_BLOCK records)",
+        "spine: joins (kit 14.3 batch schedule: the skeleton jobs finished before other game code runs)",
+        "spine: the main thread's time in those joins (us; kit 14.3 batch: running queued jobs itself + waiting for the threads' last ones)",
+        "spine: skeleton jobs the main thread ran while it joined (kit 14.3 batch)",
+        "world: lit decisions kept per material -- the lit model's answer given again (kit 14.4 render: SHEPHERD_K144_LITMEMO=0 = none)",
+        "world: lit decisions made in full while the row is on (kit 14.4 render: no kept answer, or one of its inputs changed)",
+        "(kit 14.4 render: reserved)", "(kit 14.4 render: reserved)",
+        "world: walk-list records through the native prep's calls (kit 14.4 cprep: SHEPHERD_K144_CPREP=0 = none)",
+        "world: records the native prep read and applied in C (kit 14.4 cprep; the rest: read by the managed walk -- a cache, a memo, a mesh, a sprite shape)",
+        "world: native prep calls (kit 14.4 cprep: one per run of records the C code can take)",
+        "world: time in the native prep's calls and their reference fix-ups (us; kit 14.4 cprep; inside the walk zone)",
+        "world: time in the native sort (us; kit 14.4 cprep; inside the sort zone)",
+        "world: the native sort's comparisons (kit 14.4 cprep)",
+        "dispatch: phase lists rebuilt from the whole active list (kit 14.4 cdispatch: SHEPHERD_K144_DISPATCH=0 = at every phase snapshot after a change of the active list; on = only after a sort that moved a member)",
+        "dispatch: those rebuilds' time (us; kit 14.4 cdispatch: inside the FixedUpdate / Update / LateUpdate loops' self time; 2 timestamps each)",
+        "dispatch: the phase lists' upkeep (us; kit 14.4 cdispatch: each enable / removal of an active behaviour + the delegates made at a snapshot, wherever they run; 2 timestamps each; none with SHEPHERD_K144_DISPATCH=0)" };
+    static long[] _cnt;
+    public static void Count(int c, long v) { if (!Sub) return; if (!_init) Init(); _cnt[c] += v; }
+    /// <summary>Kit 14.1 render: a world-pass sub-zone (SHEPHERD_K141_ZONES): opened and counted when <see cref="Sub"/>; SubPop closes it.</summary>
+    public static void SubPush(int id) { if (!Sub) return; Push(id); _cnt[CSubZones]++; }
+    public static void SubPop() { if (Sub) Pop(); }
+
+    /// <summary>Kit 14.1 render: the zone stack's depth, and the zones an exception went past closed back to it (a caught exception inside nested
+    /// sub-zones: the parent zone's Pop then closes the parent, not a child). Only sub-zones are ever open there: nothing with them off.</summary>
+    public static int StackDepth => _sp;
+    public static void UnwindTo(int depth) { if (!Sub || !_init) return; while (_sp > depth) Pop(); }
+
     // ---------------------------------------------------------------- the render thread (Render/MtRender.cs: one zone per frame job)
     public static void RtBegin() { if (!On || !_init) return; if (_slot != null) _slot[3] = ZRtJob; if (_trOn) TrRt(Stopwatch.GetTimestamp(), true); }
     public static void RtEnd() { if (!On || !_init) return; if (_slot != null) _slot[3] = 0; if (_trOn) TrRt(Stopwatch.GetTimestamp(), false); }
@@ -176,13 +286,14 @@ public static unsafe class K7Prof
     static void Init()
     {
         _init = true;
-        InitNames(); Out = new StringBuilder();
+        InitNames(); Out = K15 ? new StringBuilder(K15Chunk) : new StringBuilder();
         _stk = new int[Depth]; _t0 = new long[Depth]; _child = new long[Depth];
-        _incl = new long[MaxIds]; _self = new long[MaxIds]; _max = new long[MaxIds]; _calls = new int[MaxIds];
+        _incl = new long[MaxIds]; _self = new long[MaxIds]; _max = new long[MaxIds]; _calls = new int[MaxIds]; _cnt = new long[NCount];
         if (Allocs) { _a0 = new long[Depth]; _achild = new long[Depth]; _aself = new long[MaxIds]; }
         foreach (var p in (Spec ?? "").Split(','))
         {
             var q = p.Trim(); if (!q.StartsWith("win=")) continue;
+            if (K142Wins.Parse(q.Substring(4))) continue;   // kit 14.2 menu: an anchored window (scene: / log: / @Screen) or a second, third ... window
             var ab = q.Substring(4).Split(':');
             if (ab.Length == 2 && MenuClock.Parse(ab[0], out var a) && MenuClock.Parse(ab[1], out var b)) { WinFromSet = a; WinToSet = b; WinSet = true; }
         }
@@ -200,7 +311,7 @@ public static unsafe class K7Prof
         else if (VitaHost.On) _slot = (int*)K7.HostPtr(1);   // (the GC ring for the trace)
         InitTrace(); InitStall();
         Log.Info("[k7] hot-path profiler ON: " + (Timed ? "timed" : "") + (Timed && Sampled ? " + " : "") + (Sampled ? "sampled" : "") + (!Timed && !Sampled ? "calls counted" : "") + (Types ? ", per behaviour" : ", zones only") +
-                 (WinSet ? ", window " + WinFromSet + ".." + WinToSet : "") + (TraceSpec() != null ? ", Chrome trace " + TraceSpec() : "") + (_stall != null ? ", stall share (" + _stall.Length / 1024 + " KiB eviction)" : "") +
+                 (WinSet ? ", window " + WinFromSet + ".." + WinToSet : "") + K142Wins.Describe() + (TraceSpec() != null ? ", Chrome trace " + TraceSpec() : "") + (_stall != null ? ", stall share (" + _stall.Length / 1024 + " KiB eviction)" : "") +
                  " (SHEPHERD_K7_PROF=" + Spec + "; rows -> prof.tsv)");
     }
     static MenuClock.At WinFromSet, WinToSet; static bool WinSet;
@@ -221,6 +332,7 @@ public static unsafe class K7Prof
     public static void FrameBegin(int frame, long now)
     {
         if (!_init) Init();
+        _mainTid = Environment.CurrentManagedThreadId; _curFrame = frame;   // (kit 14.2 menu: LifeMsgs times the main thread's messages only; the anchored windows' frame)
         if (_sp > 1) { _unbalanced++; while (_sp > 1) Pop(); }   // (an exception went past a zone: unwound here)
         if (_sp == 1) Pop();                                      // the previous frame
         if (_frameT != 0) { long d = now - _frameT; _sceneWall += d; _sceneFrames++; _sceneGc += SimStats.LastGcMs; if (d > _maxFrame) { _maxFrame = d; _maxFrameN = frame - 1; } }
@@ -237,13 +349,15 @@ public static unsafe class K7Prof
     static string SceneKey(int frame)
     {
         var n = Scenes.All.TryGetValue(Scenes.ActiveHandle, out var s) ? s.Name : "?";
-        if (WinSet && frame >= WinFromSet.Frame && frame <= WinToSet.Frame) return "[window " + WinFromSet + ".." + WinToSet + "] " + n;
-        return n;
+        string old = WinSet && frame >= WinFromSet.Frame && frame <= WinToSet.Frame ? "[window " + WinFromSet + ".." + WinToSet + "] " + n : null;
+        if (K142Wins.Any) return K142Wins.Key(frame, n, old) ?? n;   // kit 14.2 menu: the anchored / extra windows see every frame's scene; the first listed window wins (none: one bool test)
+        return old ?? n;
     }
 
     static void Snapshot()
     {
         Array.Clear(_incl); Array.Clear(_self); Array.Clear(_max); Array.Clear(_calls); if (_aself != null) Array.Clear(_aself);
+        Array.Clear(_cnt); GpuMeshStats.Mark();
         if (_stall != null) for (int i = 0; i < Cand.Length; i++) { _coldL[i].Clear(); _warmL[i].Clear(); }
         _sceneWall = 0; _sceneFrames = 0; _sceneGc = 0; _maxFrame = 0; _alloc0 = GC.GetAllocatedBytesForCurrentThread();
         if (_sample0 != null && _slot != null) { for (int i = 0; i < MaxIds + 64; i++) _sample0[i] = _slot[16 + i]; _sample0[MaxIds + 64] = _slot[5]; _sample0[MaxIds + 65] = _slot[6]; }
@@ -254,10 +368,77 @@ public static unsafe class K7Prof
     /// <summary>The scene's rows into prof.tsv (rewritten whole: a crash keeps every scene that ended before it).</summary>
     static void Flush(int lastFrame)
     {
-        if (Out.Length == 0)
+        try { FlushCore(lastFrame); }
+        catch (OutOfMemoryException) { if (!SimStats.K15) throw; K15Fail(null); K15Close(); SimStats.EndRefused("the profiler's rows of scene '" + _scene + "' (prof.tsv)"); }
+    }
+    // ---- kit 15 memdive ("End-of-run reports never run out of memory"; SHEPHERD_K15_REPORTS=1|0, default ON, 0 = kit 14.4): prof.tsv is APPENDED
+    // scene by scene through one small scratch builder instead of being kept whole in a builder for the session and rewritten at every scene's
+    // end. Kit 14.4 kept the whole file in memory (2 bytes a character, in 16,000-byte chunks = large objects), and the chunk the last
+    // scene's rows needed was an allocation that ended a device session with an unhandled OutOfMemoryException. The file's bytes are the
+    // same (the header once, then each scene's rows in order; a crash keeps every scene that ended before it, as before). The scratch never
+    // grows past its first chunk: it is drained to the file whenever it holds 1,024 characters (one row is a few hundred at most). ----
+#if SHEPHERD_EBOOT
+    internal const bool K15 = true;   // (the eboots carry the appending path only: the same bytes -- the Mac's SHEPHERD_K15_REPORTS=check arm compares; code room)
+#else
+    internal static readonly bool K15 = Environment.GetEnvironmentVariable("SHEPHERD_K15_REPORTS") != "0";
+#endif
+    const int K15Chunk = 3900, K15Slice = 1300;   // (3,900 chars = 7.8 KB and 3,903 bytes: small objects)
+#if !SHEPHERD_EBOOT
+    static readonly StringBuilder _k15old = SimStats.K15Check ? new StringBuilder() : null;
+#endif
+    static FileStream _k15fs; static bool _k15hdr; static char[] _k15cb; static byte[] _k15bb; static UTF8Encoding _k15enc;
+    // (kit 15 memdive, verify round: a card that refuses the open or a write is the scene's "[k7] prof.tsv not written" warning, as kit 14.4's
+    // try { WriteOut } catch (Exception) { Log.Warn } made it -- never an exception into the frame loop, never a stream left open. The scene's
+    // rows written so far are cut off again (the file ends on a whole row) and a header not yet on the card is written with the next scene.
+    // Plain catch clauses, as kit 14.4's: an exception FILTER (catch ... when) takes the whole method out of LLVM into Mono's own backend,
+    // ~2-3x the code -- K15Open, K15Drain and FlushCore cost 3.8 KB more that way in the first build of this round.)
+    static long _k15at; static string _k15err;
+    static void K15Open()
+    {
+        _k15enc ??= new UTF8Encoding(false, true); _k15cb ??= new char[K15Slice]; _k15bb ??= new byte[_k15enc.GetMaxByteCount(K15Slice)];
+        _k15err = null;
+        try { _k15fs = new FileStream(Path.Combine(Program.LogDir, "prof.tsv"), _k15hdr ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.Read, 4096); _k15at = _k15fs.Position; }
+        catch (Exception e) { K15Fail(e); }
+    }
+    /// <summary>The scene's write failed (an I/O error, or no room: null): what it wrote is cut off, the stream closed; later drains only empty the scratch.</summary>
+    static void K15Fail(Exception e)
+    {
+        if (e != null) _k15err ??= e.GetBaseException().Message;
+        var fs = _k15fs; _k15fs = null;
+        if (fs != null) { try { fs.SetLength(_k15at); } catch (Exception) { } try { fs.Dispose(); } catch (Exception) { } }
+    }
+    static void K15Close() { try { _k15fs?.Dispose(); } catch (Exception) { } _k15fs = null; Out.Length = 0; }
+    /// <summary>The scratch's characters to the file (as WriteOut slices them: a surrogate pair is never split), the scratch emptied.</summary>
+    static void K15Drain()
+    {
+        if (_k15fs != null)
+            try
+            {
+                for (int i = 0; i < Out.Length; )
+                {
+                    int n = Math.Min(_k15cb.Length, Out.Length - i);
+                    Out.CopyTo(i, _k15cb, 0, n);
+                    if (n > 1 && i + n < Out.Length && char.IsHighSurrogate(_k15cb[n - 1])) n--;
+                    _k15fs.Write(_k15bb, 0, _k15enc.GetBytes(_k15cb, 0, n, _k15bb, 0));
+                    i += n;
+                }
+            }
+            catch (Exception e) { K15Fail(e); }
+#if !SHEPHERD_EBOOT
+        _k15old?.Append(Out);   // (SHEPHERD_K15_REPORTS=check: what kit 14.4's whole-file builder would hold)
+#endif
+        Out.Length = 0;
+    }
+    /// <summary>After a row: drained once the scratch holds 1,024 characters (kit 14.4's path: nothing).</summary>
+    static void D() { if (K15 && Out.Length >= 1024) K15Drain(); }
+    static void FlushCore(int lastFrame)
+    {
+        if (K15) K15Open();
+        if (K15 ? !_k15hdr : Out.Length == 0)
             Out.Append("# Shepherd hot-path profile (kit #7, Diag/K7Prof.cs): SHEPHERD_K7_PROF=").Append(Spec).Append("; ").Append(VitaHost.On ? "Vita host" : "no Vita host").Append(", ")
                .Append(Time.Wall ? "play clock" : "frame clock").Append("; times in ms (exclusive: self = incl - nested zones / messages); samples ~1/ms\n")
                .Append("scene\tframes\tkind\tname\tcalls\tincl_ms\tself_ms\tmax_ms\tsamples\n");
+        D();
         string sc = _scene.Replace('\t', ' ');
         int nS = 0, gcS = 0, totS = 0;
         if (_sample0 != null && _slot != null) { totS = _slot[5] - _sample0[MaxIds + 64]; gcS = _slot[6] - _sample0[MaxIds + 65]; }
@@ -265,12 +446,14 @@ public static unsafe class K7Prof
            .Append(_sceneGc.ToString("F3")).Append('\t').Append(Ms(_maxFrame)).Append('\t').Append(totS).Append('\n');
         Out.Append(sc).Append('\t').Append(_sceneFrames).Append("\tcount\tmain-thread allocation (KiB)\t0\t").Append((GC.GetAllocatedBytesForCurrentThread() - _alloc0) >> 10).Append("\t0\t0\t0\n");
         Out.Append(sc).Append('\t').Append(_sceneFrames).Append("\tcount\tlongest frame f").Append(_maxFrameN).Append("\t0\t").Append(Ms(_maxFrame)).Append("\t0\t0\t0\n");
-        Census(sc);
+        D(); Census(sc); D();
+        for (int c = 0; c < NCount; c++) if (_cnt[c] != 0) { Out.Append(sc).Append('\t').Append(_sceneFrames).Append("\tcount\t").Append(CountNames[c]).Append('\t').Append(_cnt[c]).Append("\t0\t0\t0\t0\n"); D(); }
+        GpuMeshStats.Rows(Out, sc, _sceneFrames); D();
         for (int id = 1; id < _nIds; id++)
         {
             int smp = _sample0 != null && _slot != null ? _slot[16 + id] - _sample0[id] : 0;
             if (_calls[id] == 0 && smp == 0) continue;
-            nS += smp;
+            nS += smp; D();
             Out.Append(sc).Append('\t').Append(_sceneFrames).Append('\t').Append(id < FirstType ? "zone" : Names[id].EndsWith(" [coroutine]") ? "coro" : "type").Append('\t')
                .Append(Names[id]).Append('\t').Append(_calls[id]).Append('\t').Append(Ms(_incl[id])).Append('\t').Append(Ms(_self[id])).Append('\t').Append(Ms(_max[id])).Append('\t').Append(smp).Append('\n');
             if (_aself != null && _aself[id] != 0)   // kit #8 alloc mode: the id's own allocation (KiB in the self column)
@@ -288,9 +471,44 @@ public static unsafe class K7Prof
             Out.Append(sc).Append('\t').Append(_sceneFrames).Append("\tsample\trender thread: frame job (of all its samples)\t").Append(rtAll).Append("\t0\t0\t0\t").Append(rt).Append('\n');
         }
         if (_overflow + _unbalanced > 0) Out.Append(sc).Append('\t').Append(_sceneFrames).Append("\tcount\tzone stack overflow / unbalanced (unwound)\t").Append(_overflow).Append("\t0\t0\t0\t").Append(_unbalanced).Append('\n');
-        try { File.WriteAllText(Path.Combine(Program.LogDir, "prof.tsv"), Out.ToString()); } catch (Exception e) { Log.Warn("[k7] prof.tsv not written: " + e.GetBaseException().Message); }
+        if (K15)
+        {
+            K15Drain();
+            if (_k15fs != null) try { _k15fs.Flush(); } catch (Exception e) { K15Fail(e); }   // (the last bytes: a refusal here is this scene's too)
+            if (_k15err == null) _k15hdr = true; else Log.Warn("[k7] prof.tsv not written: " + _k15err);   // (the header is on the card once a scene was written whole)
+            K15Close();
+            // (check: kit 14.4 wrote the whole builder with UTF8Encoding(false, true); the appended file must hold exactly those bytes)
+#if !SHEPHERD_EBOOT
+            if (_k15old != null && _k15err == null) SimStats.CheckLine("prof.tsv after scene '" + _scene + "'", _k15old.ToString(), File.ReadAllText(Path.Combine(Program.LogDir, "prof.tsv"), new UTF8Encoding(false, true)));
+#endif
+        }
+#if !SHEPHERD_EBOOT
+        else
+        try { WriteOut(Path.Combine(Program.LogDir, "prof.tsv")); } catch (Exception e) { Log.Warn("[k7] prof.tsv not written: " + e.GetBaseException().Message); }
+#endif
         Log.Info("[k7] profile: scene '" + _scene + "' f" + _sceneFrom + "-f" + lastFrame + " (" + _sceneFrames + " frames, " + Ms(_sceneWall) + " ms) -> prof.tsv");
     }
+
+#if !SHEPHERD_EBOOT
+    /// <summary>Kit 14.2 integration: prof.tsv written from the builder in slices of 2,048 chars (UTF-8 without a BOM, refusing a lone surrogate as it did: the bytes File.WriteAllText wrote
+    /// from Out.ToString()), never as one string. The whole file as one string is a large object (2 bytes a char: ~0.5-0.7 MiB for a walk's profile),
+    /// and at the walk's end the shared pool could not give the new 1 MiB large-object section it asked for (VLX, the profiled walk + fight at the
+    /// device partitions: an OutOfMemoryException at the last frame, the memory guard's red END, prof.tsv not written). Each slice and its byte buffer
+    /// are small objects; a surrogate pair is never split between two slices, so the bytes are the whole string's.</summary>
+    static void WriteOut(string path)
+    {
+        var enc = new UTF8Encoding(false, true); var cb = new char[2048]; var bb = new byte[enc.GetMaxByteCount(cb.Length)];
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read, 4096);
+        for (int i = 0; i < Out.Length; )
+        {
+            int n = Math.Min(cb.Length, Out.Length - i);
+            Out.CopyTo(i, cb, 0, n);
+            if (n > 1 && i + n < Out.Length && char.IsHighSurrogate(cb[n - 1])) n--;   // the pair's low half starts the next slice with it
+            fs.Write(bb, 0, enc.GetBytes(cb, 0, n, bb, 0));
+            i += n;
+        }
+    }
+#endif
 
     /// <summary>The named suspects' populations at the scene's end: the active behaviours of the types that matter, the coroutines.</summary>
     static void Census(string sc)
@@ -313,6 +531,7 @@ public static unsafe class K7Prof
         if (!_init) return;
         while (_sp > 0) Pop();
         if (_scene != null) Flush(Time.FrameCount);
+        if (K142Wins.Any) K142Wins.EndLines();   // kit 14.2 menu: each window's anchor, or "never came"
         if (_trCap > 0 && !_trWritten && _tn > 0) WriteTrace("the run ended inside the window");
     }
 
@@ -422,4 +641,24 @@ public static unsafe class K7Prof
     }
     static long Median(List<long> l) { var a = l.ToArray(); Array.Sort(a); return a[a.Length / 2]; }
     static void Evict() { var b = _stall; int s = 0; for (int i = 0; i < b.Length; i += 32) { s += b[i]; b[i] = (byte)s; } _sink += s; }
+}
+
+/// <summary>Kit 14.1 render: the GL backend's static-mesh path (IGpuMesh) counted -- draws, buffer lookups and the entries each walked, the table's
+/// largest size, buffers made / freed and the bytes uploaded, the lookups' time. Written by the thread that runs the backend (the render thread
+/// under SHEPHERD_MT_RENDER=1), read by the profiler at a scene's rows (a stale read is a few draws off); nothing is counted with the profiler off.</summary>
+[ProfileOnly]
+public static class GpuMeshStats
+{
+    public static readonly bool On = K7Prof.Sub, Timed = K7Prof.Sub && K7Prof.Timed;   // (SHEPHERD_K141_ZONES=0: not counted)
+    public static long Draws, Lookups, Scanned, Made, Freed, Bytes, Ticks, Updated; public static int Max, Live;
+    static long _d, _l, _s, _m, _f, _b, _t, _u;
+    internal static void Mark() { _d = Draws; _l = Lookups; _s = Scanned; _m = Made; _f = Freed; _b = Bytes; _t = Ticks; _u = Updated; Max = Live; }
+    internal static void Rows(StringBuilder o, string sc, int frames)
+    {
+        if (Draws == _d && Made == _m && Freed == _f && Lookups == _l) return;
+        void C(string what, long v, string ms = "0") => o.Append(sc).Append('\t').Append(frames).Append("\tcount\t").Append(what).Append('\t').Append(v).Append('\t').Append(ms).Append("\t0\t0\t0\n");
+        C("gl: static mesh draws", Draws - _d); C("gl: static mesh lookups (incl_ms = their time)", Lookups - _l, (( Ticks - _t) * 1000.0 / Stopwatch.Frequency).ToString("F3"));
+        C("gl: static mesh table entries walked", Scanned - _s); C("gl: static mesh table, largest", Max); C("gl: static mesh table, now", Live);
+        C("gl: static buffers made", Made - _m); C("gl: static buffers freed", Freed - _f); C("gl: static buffers re-filled in place", Updated - _u); C("gl: static buffer KiB uploaded", (Bytes - _b) >> 10);
+    }
 }

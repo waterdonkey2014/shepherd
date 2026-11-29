@@ -58,13 +58,17 @@ internal static class MtCheck
     /// <summary>The single-threaded build of a captured world draw, on the main thread, from the original inputs, into the list's reference.
     /// (SceneRenderer.Emit0: the frame's own emitter; between two world draws nothing is pending in its buffers. Its clip counters are
     /// left as they were.)</summary>
-    public static void Reference(MtRender.CmdList L, IntPtr tex, Action<WorldEmitter> build)
+    /// Kit 14.2 world: <paramref name="lit"/> != 0 = a lit capture (Cap.Lit; <paramref name="litPass"/> = its pass's floats): the reference shades it
+    /// here with its own scratch (not the render thread's) from the captured floats and records the DrawAdd the main thread's lit path recorded.
+    public static void Reference(MtRender.CmdList L, IntPtr tex, Action<WorldEmitter> build, int lit = 0, float[] litPass = null)
     {
         var e = SceneRenderer.Emit0; int ct = e.ClipTris, dt = e.DropTris;
         _cap.L = L; _cap.CapTex = tex; e.Rx = _cap; _builds++;
+        if (lit != 0) { _cap.LitOn = true; _cap.LitM = MtRender.Cur.LitModel; _cap.LitPass = litPass; _cap.LitAt = lit - 1; _cap.Em = e; _cap.B = MtRender.Cur; _litRefs++; }
         try { build(e); }
-        finally { e.Rx = null; e.ClipTris = ct; e.DropTris = dt; _cap.L = null; }
+        finally { e.Rx = null; e.ClipTris = ct; e.DropTris = dt; _cap.L = null; _cap.LitOn = false; _cap.LitPass = null; }
     }
+    static long _litRefs;
 
     static long _handles, _handleBad;
     /// <summary>SceneRenderer.TryHandle said the texture's handle was ready without side effects: Handle itself must give the same handle (a
@@ -95,7 +99,7 @@ internal static class MtCheck
                     : x.Bytes != y.Bytes ? "uploaded bytes"
                     : x.Kind is Draw or DrawAdd && !MemoryMarshal.AsBytes(x.V.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(y.V.AsSpan())) ? $"vertices ({x.V.Length} vs {y.V.Length})"
                     : x.Kind is Draw or DrawAdd && !x.I.AsSpan().SequenceEqual(y.I) ? $"indices ({x.I.Length} vs {y.I.Length})"
-                    : x.Kind == DrawAdd && !MemoryMarshal.AsBytes(x.Add.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(y.Add.AsSpan())) ? $"added colours ({x.Add.Length} vs {y.Add.Length})"
+                    : x.Kind == DrawAdd && !MemoryMarshal.AsBytes(x.Add.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(y.Add.AsSpan())) ? AddDiff(x, y)
                     : x.Kind == GpuMesh && !MemoryMarshal.AsBytes(x.Add.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(y.Add.AsSpan())) ? $"uniforms ({x.Add.Length} vs {y.Add.Length})"
                     : x.Kind == GpuMesh && (x.More != y.More || x.Tex1 != y.Tex1 || x.Tex2 != y.Tex2 || x.Wrap != y.Wrap) ? "DrawGpuMeshTex's extra textures / wrap bits"
                     : x.Kind == Stylize && !StyEq(x.Sty, y.Sty) ? "Stylizer arguments"
@@ -108,6 +112,15 @@ internal static class MtCheck
         finally { a.Clear(); b.Clear(); }
     }
     static uint Bits(float f) => (uint)BitConverter.SingleToInt32Bits(f);
+    /// <summary>Kit 14.3 lit (verify round): where two DrawAdd streams first differ -- an element past the vertex count is the draw's tail (the
+    /// GPU form's uniforms, K143Lit), so a negative control shows which part of the stream the comparison caught.</summary>
+    static string AddDiff(in Ev x, in Ev y)
+    {
+        int n = Math.Min(x.Add.Length, y.Add.Length), k = 0;
+        while (k < n && Bits(x.Add[k].r) == Bits(y.Add[k].r) && Bits(x.Add[k].g) == Bits(y.Add[k].g) && Bits(x.Add[k].b) == Bits(y.Add[k].b) && Bits(x.Add[k].a) == Bits(y.Add[k].a)) k++;
+        int nv = x.V?.Length ?? 0;
+        return $"added colours ({x.Add.Length} vs {y.Add.Length}; first difference at element {k}{(k >= nv ? $", past the {nv} vertices': the draw's tail" : ", a vertex's")})";
+    }
     static bool StyEq(in GlBackend.StylizeArgs x, in GlBackend.StylizeArgs y) =>
         x.Lut1 == y.Lut1 && x.Lut1W == y.Lut1W && x.Lut1H == y.Lut1H && x.Lut2 == y.Lut2 && x.Lut2W == y.Lut2W && x.Lut2H == y.Lut2H && Bits(x.PaletteLerp) == Bits(y.PaletteLerp)
         && x.Layers == y.Layers && x.LayersW == y.LayersW && x.LayersH == y.LayersH && x.Block == y.Block && Bits(x.Intensity) == Bits(y.Intensity);
@@ -122,5 +135,5 @@ internal static class MtCheck
 
     public static string Summary() => !MtRender.CheckOn ? null :
         $"[mtcheck] {_lists} command lists: the calls the backend received vs the single-threaded sequence: {_events} calls ({_draws} draws, {_verts} vertices; {_adds} lit draws (DrawAdd), {_luts} grading passes; " +
-        $"{_builds} world draws built on the render thread and compared with the main thread's build from the original inputs; {_handles} texture handles taken early, {_handleBad} differ from Handle's); {_bad} mismatches";
+        $"{_builds} world draws built on the render thread and compared with the main thread's build from the original inputs (kit 14.2: {_litRefs} of them lit, shaded there); {_handles} texture handles taken early, {_handleBad} differ from Handle's); {_bad} mismatches";
 }

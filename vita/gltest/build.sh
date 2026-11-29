@@ -17,7 +17,7 @@ cd "$HERE"
 REPO="${HERE:h:h}"
 export VITASDK="${VITASDK:-$HOME/vitasdk}" PATH="$HOME/vitasdk/bin:$PATH"
 [[ -d ${SHEPHERD_WORK:-$HOME/shepherd-work} ]] || { echo "attach the build volume first: hdiutil attach \"$HOME/shepherd-build.sparsebundle\""; exit 1; }
-export TMPDIR=${SHEPHERD_WORK:-$HOME/shepherd-work}/tmp
+export TMPDIR=${GLTEST_TMPDIR:-${SHEPHERD_WORK:-$HOME/shepherd-work}/tmp}   # (kit 14.2: GLTEST_TMPDIR = a work dir's tmp)
 mkdir -p "$TMPDIR" out/gen sce_sys
 W=${GLTEST_WORK:-${SHEPHERD_WORK:-$HOME/shepherd-work}/gltest}
 BUILD="$W/build-vita"
@@ -25,6 +25,10 @@ mkdir -p "$W" "$BUILD"
 STAMP="$(date -u +%Y%m%d-%H%M%S)-$(cd "$REPO" && git rev-parse --short HEAD)"
 OWNER=${GLTEST_OWNER_LOCAL:-0}; OWNER_ARG=(); VPKNAME=shepherd_gltest.vpk; OWNER_CMAKE=OFF
 [[ $OWNER == 1 ]] && { OWNER_ARG=(--owner); VPKNAME=shepherd_gltest-OWNER-ONLY.vpk; OWNER_CMAKE=ON; echo "GLTEST_OWNER_LOCAL=1: building the OWNER-ONLY gltest (derived code inside, SHPD00092: never share it)"; }
+# kit 14.2 gpu: GLTEST_BLENDPROBE=1 builds the blend probe (SHPP00007, out/shepherd_blend_probe.vpk; its own build dir; the Mac self-check
+# runs the probe and writes gpu-blend.txt)
+PROBE=${GLTEST_BLENDPROBE:-0}; PROBE_CMAKE=OFF; PROBE_CC=()
+[[ $PROBE == 1 ]] && { [[ $OWNER == 1 ]] && { echo "GLTEST_BLENDPROBE=1 is built without GLTEST_OWNER_LOCAL"; exit 1; }; PROBE_CMAKE=ON; VPKNAME=shepherd_blend_probe.vpk; PROBE_CC=(-DGLTEST_BLENDPROBE); BUILD="$W/build-vita-blendprobe"; mkdir -p "$BUILD"; echo "GLTEST_BLENDPROBE=1: building the blend probe (SHPP00007)"; }
 
 # 1) shaders + ABI table
 python3 tools/gen_shaders.py "$REPO" out/gen/shaders_gen.h $OWNER_ARG
@@ -53,7 +57,7 @@ open('sce_sys/icon0.png', 'wb').write(png)
 EOF
 
 # 3) Vita build
-cmake -S "$HERE" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGLTEST_BUILD="$STAMP" -DGEN_DIR="$BUILD/gen" -DGLTEST_OWNER_LOCAL=$OWNER_CMAKE >/dev/null
+cmake -S "$HERE" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGLTEST_BUILD="$STAMP" -DGEN_DIR="$BUILD/gen" -DGLTEST_OWNER_LOCAL=$OWNER_CMAKE -DGLTEST_BLENDPROBE=$PROBE_CMAKE >/dev/null
 cmake --build "$BUILD"
 cp "$BUILD/$VPKNAME" out/$VPKNAME
 cp "$BUILD/libshepgl.a" out/libshepgl.a
@@ -64,12 +68,14 @@ ls -la out/$VPKNAME
 
 # 4) Mac self-check: the same gltest.c + ref.c on desktop GL (CGL legacy context, headless, no audio)
 if [[ "${1:-}" != "--no-mac" ]]; then
-  mkdir -p "$W/mac"
+  MACD="$W/mac"; [[ $PROBE == 1 ]] && MACD="$W/mac-blendprobe"
+  mkdir -p "$MACD"
   OWNER_REF=(); [[ $OWNER == 1 ]] && grep -q "GLTEST_HAVE_STYLIZER 1" out/gen/shaders_gen.h && OWNER_REF=("$REPO/engine/Derived/vita-gltest/stylizer_ref.c")
-  clang -std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Ishepgl -Isrc -Iout/gen -DGLTEST_BUILD="\"mac-$STAMP\"" \
-    src/gltest.c src/ref.c $OWNER_REF src/plat_mac.c shepgl/shepgl_mac.c -framework OpenGL -o "$W/mac/gltest_mac"
-  GLTEST_OUT="$W/mac" "$W/mac/gltest_mac" > "$W/mac/stdout.txt" 2>&1 && rc=0 || rc=$?
-  grep -E "^(SUMMARY|DONE)" "$W/mac/gltest.txt" | cut -c1-220
-  [[ $rc -eq 0 ]] || { echo "Mac self-check FAILED (rc $rc): $W/mac/gltest.txt"; exit 1; }
+  clang -std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Ishepgl -Isrc -Iout/gen $PROBE_CC -DGLTEST_BUILD="\"mac-$STAMP\"" \
+    src/gltest.c src/ref.c $OWNER_REF src/plat_mac.c shepgl/shepgl_mac.c -framework OpenGL -o "$MACD/gltest_mac"
+  GLTEST_OUT="$MACD" "$MACD/gltest_mac" > "$MACD/stdout.txt" 2>&1 && rc=0 || rc=$?
+  if [[ $PROBE == 1 ]]; then grep -E "^(RESULT answer|PASS|FAIL)" "$MACD/gpu-blend.txt" | cut -c1-220; tail -1 "$MACD/gpu-blend.txt" | grep -qx PASS || rc=1
+  else grep -E "^(SUMMARY|DONE)" "$MACD/gltest.txt" | cut -c1-220; fi
+  [[ $rc -eq 0 ]] || { echo "Mac self-check FAILED (rc $rc): $MACD"; exit 1; }
 fi
 echo "built $STAMP: out/$VPKNAME"

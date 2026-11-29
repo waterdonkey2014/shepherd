@@ -507,6 +507,8 @@ public static partial class PhysWorld
     /// last heartbeat (<see cref="Note"/>). SHEPHERD_PHYS_NOTE=0: no timing, no heartbeat part (kit #8). Timing only: no result depends on it.</summary>
     internal static readonly bool NoteOn = Environment.GetEnvironmentVariable("SHEPHERD_PHYS_NOTE") != "0";
     static readonly long[] _phaseTicks = new long[4], _notePhase = new long[4];
+    /// <summary>Kit 14.2 logic: the dispatch phase's ticks since boot (PhysDispatch's k142 line splits them: handlers / engine).</summary>
+    internal static long DispatchTicks => _phaseTicks[3];
     static long _noteSteps;
     static void FixedStep1()
     {

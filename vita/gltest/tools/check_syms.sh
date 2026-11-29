@@ -28,9 +28,13 @@ echo() { out+=("$*"); }   # collect lines; printed (and saved) at the end, in th
   echo "1. libvitaGL.a defines $((want-missing))/$want of Gl.cs's entry points; <= 16 bytes (check for stubs): ${small[*]:-none}"
   # 2. libshepgl's own undefined symbols
   und=(${(f)"$($NM -u "$LIBSHEPGL" | awk '$1=="U" {print $2}' | sort -u)"})
-  have="$( { $NM -g --defined-only "$L/libvitaGL.a" "$L/libvitashark.a" "$L/libc.a" "$L/libSceLibKernel_stub.a" "$L/libSceKernelThreadMgr_stub.a" 2>/dev/null; } | awk 'NF>=3 {print $3}' | sort -u)"
+  # (kit 14.2: + the stubs the gltest links for libshepgl's later additions -- SceGxm (the kit #7 transfer probe, the gxp cache), SceSysmem
+  #  (memblocks), SceKernelDmacMgr (kit #10's DMA copies) -- and libgcc's helpers; check 3 below is the link's own proof)
+  GCCLIB="$(arm-vita-eabi-gcc -print-libgcc-file-name 2>/dev/null || true)"
+  have="$( { $NM -g --defined-only "$L/libvitaGL.a" "$L/libvitashark.a" "$L/libc.a" "$L/libSceLibKernel_stub.a" "$L/libSceKernelThreadMgr_stub.a" \
+    "$L/libSceGxm_stub.a" "$L/libSceSysmem_stub.a" "$L/libSceKernelDmacMgr_stub.a" ${GCCLIB:+"$GCCLIB"} 2>/dev/null; } | awk 'NF>=3 {print $3}' | sort -u)"
   unres=()
-  for s in $und; do print -r -- "$have" | grep -qx -- "$s" || unres+=("$s"); done
+  for s in $und; do grep -qx -- "$s" <<< "$have" || unres+=("$s"); done   # (kit 14.2: a here-string -- with pipefail, grep -q's early exit SIGPIPEd print and counted a found name as missing)
   echo "2. libshepgl.a needs ${#und} symbols; unresolved by vitaGL/vitaShaRK/newlib/SceLibKernel/SceKernelThreadMgr: ${unres[*]:-none}"
   (( ${#unres} == 0 )) || fail=1
   echo "   libshepgl.a exports: $($NM -g --defined-only "$LIBSHEPGL" | awk '$2=="T"{print $3}' | sort | tr '\n' ' ')"

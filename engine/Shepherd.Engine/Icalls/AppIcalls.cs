@@ -6,19 +6,32 @@ namespace Shepherd.Engine.Impl;
 
 static class AppIcalls
 {
+#if SHEPHERD_EBOOT
     public static int ScreenW = Profile.Vita ? Profile.VitaWidth : 1280, ScreenH = Profile.Vita ? Profile.VitaHeight : 720;   // vita profile: the Vita panel, 960x544
+#else
+    // (kit 14.1 looks, Mac only: SHEPHERD_K141_SCREEN=<w>x<h> -- a test size for the Vita profile, e.g. a PC capture's 1920x1080 for the picture checks)
+    public static int ScreenW = Profile.Vita ? Render.K141Looks.TestScreen.w ?? Profile.VitaWidth : 1280, ScreenH = Profile.Vita ? Render.K141Looks.TestScreen.h ?? Profile.VitaHeight : 720;   // vita profile: the Vita panel, 960x544
+#endif
     public static string Persistent => Profile.PersistentOverride ?? Path.Combine(Program.Root, "runtime", "persistent");   // NEVER the user's real CotL save dir
     static System.Random _rng = new(1234); static int _seed = 1234;
 
     // ---- Debug / logging ----
     [Icall("UnityEngine.DebugLogHandler::Internal_Log")] static object LogI(object[] a)
     {
+        if (K143Spine.OnWorker) { lock (K143Spine.LogGate) return LogBody(a); }   // kit 14.3 spine: the skeleton jobs' threads log one at a time (as the game's one thread did)
+        return LogBody(a);
+    }
+    static object LogBody(object[] a)
+    {
         var type = Convert.ToInt32(a[0]); var msg = (string)a[2]; var ctx = Objects.Get(a[3]);
         var tag = type switch { 0 => "UER", 1 => "UAS", 2 => "UWR", 4 => "UEX", _ => "ULG" };   // Error, Assert, Warning, Log, Exception
         if (type == 0 || type == 4) Log.Errors++;
         Log.Write(tag, ctx != null ? $"{msg}  [ctx:{ctx.Name}]" : msg, !LogDiet.RingOnly(type));   // kit #8: SHEPHERD_K8_LOG_DIET=ring keeps Log / Warning out of engine.log
         SceneStop.OnGameLog(msg);   // kit #4: the New Game scope ends at the intro's announcement (Runtime/SceneStop.cs)
+        if (AreaExits.On) AreaExits.OnGameLog(msg);   // a one-way exit the port's table names = an area handoff for the JIT's eviction (Runtime/AreaExits.cs: main thread only; no table: one bool test)
         Diag.MenuClock.OnGameLog(msg);   // kit #13 bootc: the screens the game announces, for the pad scripts' @Screen waits (nothing unless a script has one)
+        if (Diag.K7Prof.On) Diag.K7Prof.OnGameLog(msg);   // kit 14.2 menu: the profiler's log: / @Screen windows, after MenuClock saw the line (profiler off: one bool test)
+        if (K143Spine.On) K143Spine.OnGameLog(msg);   // kit 14.3 spine: the game's skeleton-job helper exists once it logged its creation line
 #if !SHEPHERD_EBOOT
         if (Diag.TestSpine.On) Diag.TestSpine.OnGameLog(msg);   // kit #7 tests review fix: SHEPHERD_TEST_SPINE binds only after the game created its DispatchThread
 #endif
@@ -95,8 +108,9 @@ static class AppIcalls
     [Icall("UnityEngine.Application::get_unityVersionMin")] static object UVerMin(object[] a) => 3;
     [Icall("UnityEngine.Application::get_unityVersionVer")] static object UVerVer(object[] a) => 62;
     [Icall("UnityEngine.Application::get_version")] static object Ver(object[] a) => "1.5.25";
-    [Icall("UnityEngine.Application::get_productName")] static object Product(object[] a) => "Cult Of The Lamb";
-    [Icall("UnityEngine.Application::get_companyName")] static object Company(object[] a) => "Massive Monster";
+    // Engine release 2026-11-28: the game's own names, from its data (Runtime/AppInfo.cs), not hard-wired
+    [Icall("UnityEngine.Application::get_productName")] static object Product(object[] a) => AppInfo.Product;
+    [Icall("UnityEngine.Application::get_companyName")] static object Company(object[] a) => AppInfo.Company;
     [Icall("UnityEngine.Application::get_identifier")] static object Ident(object[] a) => "com.massivemonster.cultofthelamb";
     [Icall("UnityEngine.Application::get_buildGUID")] static object Guid_(object[] a) => "00000000000000000000000000000000";
     [Icall("UnityEngine.Application::get_cloudProjectId")] static object Cloud(object[] a) => "";
@@ -137,7 +151,7 @@ static class AppIcalls
     // k4-display: the native display cap (Runtime/NativeDisplay.cs; Vita profile): one full-screen 960x544 @ 60 Hz mode, requests logged and kept
     [Icall("UnityEngine.Screen::get_fullScreen")] static object FS(object[] a) => Runtime.K9Memo.Bool(NativeDisplay.Capped);
     [Icall("UnityEngine.Screen::set_fullScreen")] static object SetFS(object[] a) { if (NativeDisplay.Capped) NativeDisplay.SetFullScreen((bool)a[0]); return null; }
-    [Icall("UnityEngine.Screen::get_fullScreenMode")] static object FSM(object[] a) => NativeDisplay.Capped ? NativeDisplay.Mode : FullScreenMode.Windowed;
+    [Icall("UnityEngine.Screen::get_fullScreenMode")] static object FSM(object[] a) => K15Engine.Churn ? K15Engine.Box(NativeDisplay.Capped ? NativeDisplay.Mode : FullScreenMode.Windowed) : NativeDisplay.Capped ? NativeDisplay.Mode : FullScreenMode.Windowed;   // (kit 15 churn: one box per value)
     [Icall("UnityEngine.Screen::set_fullScreenMode")] static object SetFSM(object[] a) { if (NativeDisplay.Capped) NativeDisplay.SetMode((FullScreenMode)a[0]); return null; }
     [Icall("UnityEngine.Screen::SetResolution_Injected")] static object SetRes(object[] a)
     {

@@ -1,0 +1,313 @@
+diff -ruN a/src/mono/mono/metadata/image.c b/src/mono/mono/metadata/image.c
+--- a/src/mono/mono/metadata/image.c	2026-11-11 05:46:46
++++ b/src/mono/mono/metadata/image.c	2026-11-11 09:42:08
+@@ -220,14 +220,54 @@
+  */
+ #include <pthread.h>
+ 
++/*
++ * SHEPHERD-VITA kit 14.1, track rtmem, row C (vita/patches/k141-ilzcard.patch, vita/notes/kit14-1-rtmem.md): THE COMPRESSED BLOCKS STAY ON
++ * THE CARD. An ILZ file's compressed blocks are its tail (k10_ilz.py: [the kept image][the SHPILZ1 header][the block table][the blocks]). The
++ * host may hand the runtime only the head -- every byte up to the end of the block table -- and say where the whole file lies
++ * (mono_shepherd_k141_ilz_card: the buffer, its length, the file's full length, the file and the offset of its first byte in it: a loose ILZ
++ * file at 0, or an entry of the IL bundle). A block is then read from the card the first time a body in it is asked for (the host's reader,
++ * mono_shepherd_k141_ilz_read: one positional read of the block's compressed bytes), checked and unpacked exactly as before (its CRC-32, its
++ * recorded size): the same bytes reach the method header. The index (header + table) stays in RAM; the blocks cost nothing until used.
++ * Threads: the card read runs with k10_ilz_mutex released (another thread's fetch never waits on the card; the mutex is only held for work
++ * that cannot block); two threads that want the same block both read it, the second finds the first's result when it takes the mutex again.
++ * A read that fails (the host retries and logs its FAIL line) fails that method as a damaged block does ("Method has zero rva"), never
++ * different IL. An optional cache of compressed blocks (mono_shepherd_k141_ilz_zcache_kib, the host's; 0 = none) keeps recently read blocks so
++ * the small cache of unpacked blocks can miss without a second card read.
++ * Bytes that read WITHOUT an error are checked before anything keeps them: the block is unpacked (its recorded size, its CRC-32) first and only
++ * then put in the cache of compressed blocks. Bytes that do not check (a card or adapter that returns wrong bytes) are never cached: the host is
++ * asked for them again (mono_shepherd_k141_ilz_reread: the card again, then another copy), and with no good copy left the host ends the session
++ * itself (its FAIL line); the method never runs different IL and never stays without a body behind a successful read.
++ * An image the host did not register reads its blocks from RAM, as kit #10.
++ */
+ typedef struct {
++	const void *data;         /* the head the image was opened from (NULL: given back -- the open failed) */
++	guint32 kept, full;       /* its length; the whole file's */
++	char *path;               /* the file holding the whole ILZ form (the host's reader opens it) */
++	guint64 base;             /* the offset of the ILZ form's first byte in that file */
++} K141Card;
++
++typedef struct {
+ 	MonoImage *image;
+ 	const guint8 *hdr;        /* the SHPILZ1 header inside image->raw_data */
+ 	guint32 vbase, vsize, nblocks, bad;
+ 	const guint8 *table;      /* nblocks x { voff, coff, csize, rsize, crc32 } (little-endian, 4-aligned) */
+ 	GHashTable *bodies;       /* rva -> the body's own copy */
++	const K141Card *card;     /* kit 14.1 row C: the blocks on the card (NULL: in raw_data, as kit #10) */
++	guint32 hoff;             /* the header's offset in the file */
+ } K10Ilz;
+ 
++volatile int mono_shepherd_k141_ilz_card_images, mono_shepherd_k141_ilz_card_kib, mono_shepherd_k141_ilz_reads, mono_shepherd_k141_ilz_read_bytes,
++	mono_shepherd_k141_ilz_read_errors, mono_shepherd_k141_ilz_zhits, mono_shepherd_k141_ilz_dup_reads;
++int (*mono_shepherd_k141_ilz_read) (const char *path, guint64 off, void *dst, guint32 n);   /* the host's card reader: 0 = all n bytes read */
++guint32 mono_shepherd_k141_ilz_zcache_kib;   /* the compressed-block cache's budget (the host's; 0 = none) */
++int mono_shepherd_k141_ilz_trace;            /* test only: a stderr line per compressed block needed (the cache study) */
++/* the host's answer to bytes that read without an error but did not check (above): attempt 1, 2, ... = read the block again into dst (0 = done,
++ * the runtime checks it again); with nothing left to try the host writes its FAIL line and ends the session (it does not return). NULL / -1:
++ * the method fails, as a damaged block in RAM does. */
++int (*mono_shepherd_k141_ilz_reread) (const char *path, guint64 off, void *dst, guint32 n, int attempt);
++volatile int mono_shepherd_k141_ilz_bad_reads;   /* reads whose bytes did not check (each one asked again) */
++#define K141_REREADS 3
++
+ volatile int mono_shepherd_k10_ilz_images, mono_shepherd_k10_ilz_bodies, mono_shepherd_k10_ilz_body_bytes, mono_shepherd_k10_ilz_inflates,
+ 	mono_shepherd_k10_ilz_inflate_bytes, mono_shepherd_k10_ilz_errors;
+ static pthread_mutex_t k10_ilz_mutex = PTHREAD_MUTEX_INITIALIZER;
+@@ -236,7 +276,101 @@
+ #define K10_ILZ_ENT 20   /* bytes per block table entry */
+ static struct { K10Ilz *st; guint32 block; guint8 *data; guint32 cap; } k10_ilz_cache [K10_ILZ_CACHE];
+ static int k10_ilz_cache_next;
++/* kit 14.1 row C: the registered heads (under k10_ilz_mutex; a fixed array, so a K10Ilz's pointer into it stays valid), the compressed-block
++ * cache (under k10_ilz_mutex) */
++#define K141_CARDS 512   /* (the IL bundle holds at most 256 DLLs; the VPK's ILZ forms ~90) */
++static K141Card *k141_cards;
++static guint32 k141_ncards;
++typedef struct { K10Ilz *st; guint32 block, size; guint8 *data; guint32 tick; } K141Z;
++static K141Z *k141_z;
++static guint32 k141_nz, k141_z_cap, k141_z_bytes, k141_z_tick;
+ 
++/* the host, before mono_image_open_from_data* of a head: the image opened from data (kept bytes) is the head of the ILZ form at base in path,
++ * full bytes long. 1 = registered; 0 = the table is full (the host then opens the whole file, as kit #10). A second registration of the same
++ * buffer replaces the first. */
++int
++mono_shepherd_k141_ilz_card (const void *data, guint32 kept, guint32 full, const char *path, guint64 base)
++{
++	int ok = 1;
++	pthread_mutex_lock (&k10_ilz_mutex);
++	if (!k141_cards)
++		k141_cards = g_new0 (K141Card, K141_CARDS);
++	K141Card *c = NULL;
++	for (guint32 i = 0; i < k141_ncards; i++)
++		if (k141_cards [i].data == data) { c = &k141_cards [i]; break; }
++	if (!c && k141_ncards < K141_CARDS)
++		c = &k141_cards [k141_ncards++];
++	if (c) {
++		c->path = g_strdup (path);   /* (an earlier path is never freed: a fetch on another thread may be reading through it) */
++		c->data = data;
++		c->kept = kept;
++		c->full = full;
++		c->base = base;
++	} else
++		ok = 0;
++	pthread_mutex_unlock (&k10_ilz_mutex);
++	return ok;
++}
++
++/* the host, when the open of a registered head failed (the buffer is freed next): no image may find that registration */
++void
++mono_shepherd_k141_ilz_uncard (const void *data)
++{
++	pthread_mutex_lock (&k10_ilz_mutex);
++	for (guint32 i = 0; i < k141_ncards; i++)
++		if (k141_cards [i].data == data)
++			k141_cards [i].data = NULL;
++	pthread_mutex_unlock (&k10_ilz_mutex);
++}
++
++static const K141Card *
++k141_card_of (const void *raw, guint32 len)
++{
++	for (guint32 i = 0; i < k141_ncards; i++)
++		if (k141_cards [i].data == raw && k141_cards [i].kept == len)
++			return &k141_cards [i];
++	return NULL;
++}
++
++/* the compressed bytes of block i, from the cache (NULL: not there) */
++static const guint8 *
++k141_z_find (K10Ilz *st, guint32 i)
++{
++	for (guint32 k = 0; k < k141_nz; k++)
++		if (k141_z [k].st == st && k141_z [k].block == i) {
++			k141_z [k].tick = ++k141_z_tick;
++			mono_atomic_inc_i32 (&mono_shepherd_k141_ilz_zhits);
++			return k141_z [k].data;
++		}
++	return NULL;
++}
++
++/* keep data (cs bytes, malloc'd) in the cache: 1 = the cache owns it now; 0 = no budget (the caller frees it) */
++static int
++k141_z_put (K10Ilz *st, guint32 i, guint8 *data, guint32 cs)
++{
++	guint32 budget = mono_shepherd_k141_ilz_zcache_kib * 1024u;
++	if (!budget || cs > budget)
++		return 0;
++	while (k141_nz && k141_z_bytes + cs > budget) {   /* the least recently used out */
++		guint32 lru = 0;
++		for (guint32 k = 1; k < k141_nz; k++)
++			if (k141_z [k].tick < k141_z [lru].tick)
++				lru = k;
++		k141_z_bytes -= k141_z [lru].size;
++		g_free (k141_z [lru].data);
++		k141_z [lru] = k141_z [--k141_nz];
++	}
++	if (k141_nz == k141_z_cap) {
++		k141_z_cap = k141_z_cap ? k141_z_cap * 2 : 64;
++		k141_z = (K141Z *) g_realloc (k141_z, sizeof (K141Z) * k141_z_cap);
++	}
++	K141Z *z = &k141_z [k141_nz++];
++	z->st = st; z->block = i; z->size = cs; z->data = data; z->tick = ++k141_z_tick;
++	k141_z_bytes += cs;
++	return 1;
++}
++
+ /* ---- raw deflate (RFC 1951), table-driven: a 10-bit first-level lookup, the canonical bit-by-bit walk for longer codes ---- */
+ typedef struct {
+ 	const guint8 *in; guint32 inlen, inpos;
+@@ -571,29 +705,45 @@
+ 		st->bad = 1;
+ 		return st;
+ 	}
++	/* kit 14.1 row C: a registered head -- the blocks lie in the file, up to its full length (the header and the table are in raw_data: checked above) */
++	guint32 len = image->raw_data_len;
++	st->card = k141_card_of (raw, image->raw_data_len);
++	if (st->card)
++		len = st->card->full;
++	st->hoff = p;
+ 	for (guint32 i = 0; i < st->nblocks; i++) {
+ 		const guint8 *e = st->table + K10_ILZ_ENT * i;
+ 		guint32 voff = k10_rd32 (e), coff = k10_rd32 (e + 4), cs = k10_rd32 (e + 8), rs = k10_rd32 (e + 12);
+-		if ((guint64) coff + cs > image->raw_data_len - p || (guint64) voff + rs > st->vsize || (i && voff < k10_rd32 (e - K10_ILZ_ENT) + k10_rd32 (e - K10_ILZ_ENT + 12))) {
++		if ((guint64) coff + cs > (guint64) len - p || (guint64) voff + rs > st->vsize || (i && voff < k10_rd32 (e - K10_ILZ_ENT) + k10_rd32 (e - K10_ILZ_ENT + 12))) {
+ 			st->bad = 1;
+ 			return st;
+ 		}
+ 	}
+ 	st->bodies = g_hash_table_new (NULL, NULL);
+ 	mono_atomic_inc_i32 (&mono_shepherd_k10_ilz_images);
++	if (st->card) {
++		mono_atomic_inc_i32 (&mono_shepherd_k141_ilz_card_images);
++		mono_atomic_fetch_add_i32 (&mono_shepherd_k141_ilz_card_kib, (gint32) ((st->card->full - st->card->kept) / 1024u));
++	}
+ 	return st;
+ }
+ 
+-/* the unpacked block i of st (from the small cache or unpacked into it); NULL = it does not unpack to its recorded size */
++/* the unpacked block i of st if the small cache holds it (NULL: not there) */
+ static guint8 *
+-k10_ilz_block (K10Ilz *st, guint32 i, guint32 *rsize)
++k10_ilz_cached (K10Ilz *st, guint32 i)
+ {
+-	const guint8 *e = st->table + K10_ILZ_ENT * i;
+-	guint32 coff = k10_rd32 (e + 4), cs = k10_rd32 (e + 8), rs = k10_rd32 (e + 12);
+-	*rsize = rs;
+ 	for (int c = 0; c < K10_ILZ_CACHE; c++)
+ 		if (k10_ilz_cache [c].st == st && k10_ilz_cache [c].block == i && k10_ilz_cache [c].data)
+ 			return k10_ilz_cache [c].data;
++	return NULL;
++}
++
++/* block i of st unpacked from its compressed bytes z into the small cache; NULL = it does not unpack to its recorded size or CRC-32 */
++static guint8 *
++k10_ilz_unpack (K10Ilz *st, guint32 i, const guint8 *z)
++{
++	const guint8 *e = st->table + K10_ILZ_ENT * i;
++	guint32 cs = k10_rd32 (e + 8), rs = k10_rd32 (e + 12);
+ 	int c = k10_ilz_cache_next;
+ 	k10_ilz_cache_next = (c + 1) % K10_ILZ_CACHE;
+ 	if (k10_ilz_cache [c].cap < rs) {
+@@ -602,7 +752,7 @@
+ 		k10_ilz_cache [c].cap = rs;
+ 	}
+ 	k10_ilz_cache [c].st = NULL;
+-	if (k10_inflate (k10_ilz_cache [c].data, rs, st->hdr + coff, cs) != 0 || k10_crc32 (k10_ilz_cache [c].data, rs) != k10_rd32 (e + 16))
++	if (k10_inflate (k10_ilz_cache [c].data, rs, z, cs) != 0 || k10_crc32 (k10_ilz_cache [c].data, rs) != k10_rd32 (e + 16))
+ 		return NULL;   /* (a damaged block: the method fails, it never runs different IL) */
+ 	k10_ilz_cache [c].st = st;
+ 	k10_ilz_cache [c].block = i;
+@@ -611,10 +761,23 @@
+ 	return k10_ilz_cache [c].data;
+ }
+ 
++/* where block i's compressed bytes are now: in raw_data (kit #10, or a registered head whose file the host kept whole), in the cache of
++ * compressed blocks, or NULL = on the card */
++static const guint8 *
++k10_ilz_zsrc (K10Ilz *st, guint32 i)
++{
++	const guint8 *e = st->table + K10_ILZ_ENT * i;
++	guint32 coff = k10_rd32 (e + 4), cs = k10_rd32 (e + 8);
++	if (!st->card || (guint64) st->hoff + coff + cs <= st->image->raw_data_len)
++		return st->hdr + coff;
++	return k141_z_find (st, i);
++}
++
+ static char *
+ k10_ilz_fetch (MonoImage *image, MonoSectionTable *sect, guint32 addr)
+ {
+ 	char *res = NULL;
++	guint8 *zbuf = NULL;
+ 	pthread_mutex_lock (&k10_ilz_mutex);
+ 	K10Ilz *st = k10_ilz_state (image, sect);
+ 	if (st->bad)
+@@ -632,8 +795,57 @@
+ 	}
+ 	if (!lo)
+ 		goto fail;
+-	guint32 b = lo - 1, voff = k10_rd32 (st->table + K10_ILZ_ENT * b), rs;
+-	guint8 *data = k10_ilz_block (st, b, &rs);
++	guint32 b = lo - 1, voff = k10_rd32 (st->table + K10_ILZ_ENT * b), rs = k10_rd32 (st->table + K10_ILZ_ENT * b + 12);
++	guint8 *data = k10_ilz_cached (st, b);
++	if (!data) {
++		const guint8 *z = k10_ilz_zsrc (st, b);
++		guint32 cs = k10_rd32 (st->table + K10_ILZ_ENT * b + 8);
++		if (G_UNLIKELY (mono_shepherd_k141_ilz_trace))
++			g_printerr ("K141Z %p %u %u %u %s\n", (void *) st, b, cs, st->nblocks, z ? (st->card && z != st->hdr + k10_rd32 (st->table + K10_ILZ_ENT * b + 4) ? "z" : "ram") : "card");
++		if (!z) {
++			/* kit 14.1 row C: the block from the card, the mutex released for the read */
++			const char *path = st->card->path;
++			guint64 off = st->card->base + st->hoff + k10_rd32 (st->table + K10_ILZ_ENT * b + 4);
++			pthread_mutex_unlock (&k10_ilz_mutex);
++			zbuf = (guint8 *) g_malloc (cs);
++			int r = mono_shepherd_k141_ilz_read ? mono_shepherd_k141_ilz_read (path, off, zbuf, cs) : -1;
++			pthread_mutex_lock (&k10_ilz_mutex);
++			mono_atomic_inc_i32 (&mono_shepherd_k141_ilz_reads);
++			mono_atomic_fetch_add_i32 (&mono_shepherd_k141_ilz_read_bytes, (gint32) cs);
++			for (int attempt = 1;; attempt++) {
++				res = (char *) g_hash_table_lookup (st->bodies, GUINT_TO_POINTER (addr));
++				if (res) {   /* (another thread made this body meanwhile) */
++					mono_atomic_inc_i32 (&mono_shepherd_k141_ilz_dup_reads);
++					goto done;
++				}
++				data = k10_ilz_cached (st, b);   /* (or unpacked its block: zbuf is not kept -- its bytes were not checked) */
++				if (data) {
++					mono_atomic_inc_i32 (&mono_shepherd_k141_ilz_dup_reads);
++					break;
++				}
++				if (r != 0) {
++					mono_atomic_inc_i32 (&mono_shepherd_k141_ilz_read_errors);
++					goto fail;
++				}
++				/* the bytes are checked BEFORE anything keeps them: unpacked first (the recorded size, the CRC-32), cached only then */
++				data = k10_ilz_unpack (st, b, zbuf);
++				if (data) {
++					if (k141_z_put (st, b, zbuf, cs))
++						zbuf = NULL;   /* (the cache owns the checked bytes) */
++					break;
++				}
++				/* read without an error, but the bytes do not check: never cached; the host reads them again (the card again, then
++				 * another copy) or, with no good copy left, ends the session itself (its FAIL line) */
++				mono_atomic_inc_i32 (&mono_shepherd_k141_ilz_bad_reads);
++				if (!mono_shepherd_k141_ilz_reread || attempt > K141_REREADS)
++					goto fail;
++				pthread_mutex_unlock (&k10_ilz_mutex);
++				r = mono_shepherd_k141_ilz_reread (path, off, zbuf, cs, attempt);
++				pthread_mutex_lock (&k10_ilz_mutex);
++			}
++		} else
++			data = k10_ilz_unpack (st, b, z);
++	}
+ 	if (!data || v - voff >= rs)
+ 		goto fail;
+ 	guint32 off = v - voff, n = k10_body_len (data + off, rs - off);
+@@ -650,6 +862,7 @@
+ 	res = NULL;
+ done:
+ 	pthread_mutex_unlock (&k10_ilz_mutex);
++	g_free (zbuf);
+ 	return res;
+ }
+ 

@@ -69,7 +69,11 @@ public static class RenderKit
     /// it takes one, so a queued draw is never refused at its flush.</summary>
     public static bool GpuMeshOk => SceneRenderer.GpuMeshOk;
     /// <summary>Kit #6 gpulight (Api 4): the array will not be drawn again (its GPU copy is freed).</summary>
-    public static void ReleaseGpuMesh(float[] data) { if (SceneRenderer.G is IGpuMesh gm && data != null) gm.ReleaseGpuMesh(data); }
+    public static void ReleaseGpuMesh(float[] data)
+    {
+        if (SceneRenderer.G is IGpuMesh gm && data != null) gm.ReleaseGpuMesh(data);
+        if (data != null && RenderCheck.HashFile != null && K141Rows.Master) RenderCheck.Rec.Forget(data);   // kit 14.1 render: the stream hash notes the release (a refill gets a new id; SHEPHERD_K141_RENDER=0: kit 14's ids)
+    }
 
     // ---- textures and shader globals ----
     /// <summary>The texture record of a Texture (loaded on first touch).</summary>

@@ -73,6 +73,20 @@
  * picture is shown. The RGB clip stays where it was, so a launcher without this code is unchanged. SHEPHERD_K13_LUMARED=0 = the RGB clip, as kit #13 shipped;
  * no file = the same. (SHEPHERD_K12_CLIP2_FILE still wins; a flagged clip is honoured whatever its name.) */
 #define CLIP2_LUMA DIR_ "/data/video/MassiveMonster-luma.shv"
+/* device kit 14.1, track boot (vita/notes/kit14-1-boot.md):
+ *  THE LOGO CLIP FIRST: the game itself shows its studio logo before the publisher's splash, so with the sequence on the logo clip (CLIP2: the luma one
+ *   when the card has it) is now the first clip and the splash clip (CLIP_DEFAULT) the second. The first clip's decoder work area is put on a 1 MiB
+ *   boundary whatever the clip's size (k13avc_open: kit #13's rule -- the 5 MiB splash clip's block gave that by luck, the 1.5 MiB logo clip's block
+ *   does not), and the second clip re-creates the decoder on that same area (kit #13's reopen). A missing logo clip, or one that does not start, = kit
+ *   14's order (one line says why). SHEPHERD_K141_MMFIRST=0 (or SHEPHERD_K141_BOOT=0) = kit 14's order (the splash clip first).
+ *  THE LUMA-RED CLEAR AT FULL SPEED: kit 13.1 cleared G and B straight in the frame buffer -- uncached CDRAM -- with code that compiles to ONE unaligned
+ *   halfword store a pixel (bytes 1-2): DEVICE kit 13.1 up to 52 ms a picture for the 624 x 256 rectangle (~326 ns a store); the clip showed at about
+ *   half its rate, its sound right. Now each pixel is ONE word read and ONE word write, eight pixels at a time (AND 0xFF0000FF: R and A kept, G = B = 0)
+ *   -- the same bytes in the frame buffer, no sub-word store. DERIVED from kit #7's device probe of this memory type (a read-modify-write in place is
+ *   its "copy" case, 67 MiB/s: ~9 ms for the rectangle's 624 KiB; its read and write rates alone give ~6-7 ms): ~6-10 ms a picture. And the clear is
+ *   done as soon as the picture comes out of the decoder, before the wait for its due time, so its time hides in the wait (kit 13.1 cleared after the
+ *   wait). SHEPHERD_K141_LUMA=0 (or SHEPHERD_K141_BOOT=0) = kit 14's stores after the wait. TEST ONLY: SHEPHERD_K141_LUMA_NEGCTL=1 reads each pixel's
+ *   right-hand neighbour (a deliberately wrong clear: vlx's VLX_AVC_FILL=pattern + VLX_DISP_HASH=full must see it). */
 #define FB_W 960
 #define FB_H 544
 #define FB_BYTES (2u * 1024u * 1024u)   /* 960 x 544 x 4 = 2,088,960, in a 2 MiB CDRAM block (256 KiB granules) */
@@ -165,6 +179,7 @@ static K8Avc g_avc;
 static SceUID g_vthread = -1, g_athread = -1, g_vdone = -1, g_astart = -1;
 static volatile int g_audio_go, g_audio_stop;
 static int g_audio_port = -1;
+static unsigned g_aclip;   /* kit 15 boot: the clip the next sound thread plays (0 = the first, 1 = the second): its pacing counters' slot (K8Launch k15_audio_*) */
 static int g_released;
 /* kit #12: the boot sequence (the second clip) and Cross's skip */
 static int g_k12_seq, g_k12_xskip;
@@ -173,6 +188,7 @@ static int g_k12_seq, g_k12_xskip;
  * SHEPHERD_K13_BOOTC=0) = kit #12's second clip exactly (the first clip's decoder, library and module closed, a fresh one opened). */
 static int g_k13_avc;
 static char g_clip2_path [160];
+static int g_k141_mmfirst, g_k141_luma = 1, g_k141_luma_neg;   /* kit 14.1 boot (above): the logo clip first; the luma clear as words; (TEST ONLY) its negative control */
 static int g_xheld;                    /* Cross was down at the last poll (a skip needs a new press: one held through the tap never skips) */
 static int k12_cross_edge (void)
 {
@@ -201,12 +217,22 @@ static void show (void *fb, SceDisplaySetBufSync sync)
 	sceDisplaySetFrameBuf (fb ? &f : 0, sync);
 }
 
+static volatile int g_abandon;   /* (declared again with g_in_drain below, where its story is: the sound thread reads it at its end) */
 static int audio_main (SceSize args, void *argp)
 {
 	(void) args; (void) argp;
 	const K8ShvHeader *h = (const K8ShvHeader *) g_clip;
 	const int16_t *pcm = (const int16_t *) ((const char *) g_clip + h->audio_off);
 	const unsigned grain = 1024;
+	/* kit 15 boot (the review's finding 3): the sound's pacing against its own clock, measurement only. The port takes grains at the hardware's pace,
+	 * so once its queue is full the k-th output returns at a fixed offset from k grains' time: off = (return time) - k * grain. A gap (the port ran
+	 * dry: the thread came back late -- woken late inside the blocking call or delayed between calls) moves that offset up for good. The block gets
+	 * the grains given / in the clip, the steps of over half a grain (gaps) and how far the sound fell behind its own clock in all (the offset's rise
+	 * over its lowest value); written at the thread's end. */
+	const unsigned ci = g_aclip < 2u ? g_aclip : 1u, grains = (h->audio_frames + grain - 1u) / grain;
+	const unsigned long long grain_us = h->audio_rate ? (unsigned long long) (grain * 1000000u / h->audio_rate) : 0ull;   /* (1024 frames at 48 kHz: 21,333 us) */
+	long long off_prev = 0, off_min = 0, behind = 0;
+	unsigned out = 0, late = 0;
 	sceKernelWaitSema (g_astart, 1, 0);   /* the first picture is on the screen */
 	for (unsigned f = 0; !g_audio_stop && f < h->audio_frames; f += grain) {   /* (the stop flag first: on a failed start the clip may be going away) */
 		static int16_t last [1024 * 2];
@@ -217,6 +243,16 @@ static int audio_main (SceSize args, void *argp)
 			p = last;
 		}
 		if (sceAudioOutOutput (g_audio_port, p) < 0) break;
+		long long off = (long long) now_us () - (long long) out * (long long) grain_us;   /* (signed: the queue's first grains return at once) */
+		if (out && off > off_prev + (long long) (grain_us / 2u)) late++;
+		if (!out || off < off_min) off_min = off;
+		if (off - off_min > behind) behind = off - off_min;
+		off_prev = off;
+		out++;
+	}
+	if (!g_abandon) {   /* (release () gave up: nothing more is written to the block) */
+		g_l.k15_audio_out [ci] = out; g_l.k15_audio_grains [ci] = grains; g_l.k15_audio_late [ci] = late;
+		g_l.k15_audio_behind_us [ci] = behind > 0xFFFFFFFFll ? 0xFFFFFFFFu : (unsigned) behind;
 	}
 	sceAudioOutOutput (g_audio_port, 0);   /* drain */
 	sceKernelExitThread (0);
@@ -259,18 +295,48 @@ static void k9_more_fbs (unsigned want)
 
 static void audio_end (void);   /* (kit #12: the second clip ends the first one's sound first) */
 /* one clip from the decoder to the display (kit #8-#10's loop; kit #12: returns the picture Cross skipped at + 1, 0 = not skipped) */
-/* only byte stores: CDRAM is uncached for the CPU and nothing here reads it (G and B of an RGBA8888 picture) */
+/* (kit 13.1: stores only -- CDRAM is uncached for the CPU -- into G and B of an RGBA8888 picture; kit 14.1: a word read + a word write a pixel, below) */
 static unsigned g_k13_red_us, g_k13_dmax_at, g_k13_flush_us;
+static unsigned g_k141_red_n, g_k141_red_sum;   /* kit 14.1: pictures cleared, their total time (the mean in the luma line) */
 static void k13_luma_red (void *pic, const K8ShvHeader *h)
 {
 	unsigned long long t = now_us ();
 	unsigned char *row = (unsigned char *) pic + ((size_t) h->content_y * FB_W + h->content_x) * 4u;
-	for (unsigned y = 0; y < h->content_h; y++, row += FB_W * 4u) {
-		unsigned char *p = row;
-		for (unsigned x = 0; x < h->content_w; x++, p += 4) { p [1] = 0; p [2] = 0; }
-	}
+	if (g_k141_luma_neg)   /* TEST ONLY (SHEPHERD_K141_LUMA_NEGCTL=1): a deliberately wrong clear -- each pixel from its right-hand neighbour, the right count of
+	                        * words in the right rectangle; a uniform picture hides it, a varied one (vlx VLX_AVC_FILL=pattern) must not */
+		for (unsigned y = 0; y < h->content_h; y++, row += FB_W * 4u) {
+			uint32_t *p = (uint32_t *) row;
+			for (unsigned i = 0; i < h->content_w; i++) p [i] = p [i + 1] & 0xFF0000FFu;
+		}
+	else if (g_k141_luma) {   /* kit 14.1: per pixel ONE word read and ONE word write, eight at a time (A8B8G8R8: byte 0 R, 1 G, 2 B, 3 A -- the word AND 0xFF0000FF
+	                      * keeps R and A); no sub-word store into the uncached buffer, no library copy */
+		const uint32_t m = 0xFF0000FFu;
+		for (unsigned y = 0; y < h->content_h; y++, row += FB_W * 4u) {
+			uint32_t *p = (uint32_t *) row;
+			unsigned i = 0, n = h->content_w;
+			for (; i + 8u <= n; i += 8u) {
+				uint32_t a0 = p [i], a1 = p [i + 1], a2 = p [i + 2], a3 = p [i + 3], a4 = p [i + 4], a5 = p [i + 5], a6 = p [i + 6], a7 = p [i + 7];
+				p [i] = a0 & m; p [i + 1] = a1 & m; p [i + 2] = a2 & m; p [i + 3] = a3 & m; p [i + 4] = a4 & m; p [i + 5] = a5 & m; p [i + 6] = a6 & m; p [i + 7] = a7 & m;
+			}
+			for (; i < n; i++) p [i] &= m;
+		}
+	} else   /* kit 13.1 / 14: G and B zeroed straight in the uncached frame buffer (gcc makes it ONE unaligned halfword store a pixel, bytes 1-2) */
+		for (unsigned y = 0; y < h->content_h; y++, row += FB_W * 4u) {
+			unsigned char *p = row;
+			for (unsigned x = 0; x < h->content_w; x++, p += 4) { p [1] = 0; p [2] = 0; }
+		}
 	unsigned us = (unsigned) (now_us () - t);
 	if (us > g_k13_red_us) g_k13_red_us = us;
+	g_k141_red_n++; g_k141_red_sum += us;
+}
+static void k141_luma_line (const K8ShvHeader *h, int clip)
+{
+	llog ("launcher: K13 clip %d: luma-red (%u x %u at %u,%u: G and B cleared before each picture, at most %u us, mean %u us over %u pictures; %s; SHEPHERD_K13_LUMARED=0 = the RGB clip)",
+	      clip, h->content_w, h->content_h, h->content_x, h->content_y, g_k13_red_us, g_k141_red_n ? g_k141_red_sum / g_k141_red_n : 0u, g_k141_red_n,
+	      g_k141_luma_neg ? "TEST ONLY SHEPHERD_K141_LUMA_NEGCTL=1: each pixel from its right-hand neighbour, a deliberately wrong clear"
+	      : g_k141_luma ? "kit 14.1: a word read + a word write a pixel, cleared as the picture comes out of the decoder (SHEPHERD_K141_LUMA=0 = kit 14's halfword stores after the wait)"
+	                  : "kit 14's halfword stores after the wait (SHEPHERD_K141_LUMA=0)");
+	g_k13_red_us = 0; g_k141_red_n = 0; g_k141_red_sum = 0;
 }
 
 static unsigned clip_loop (void)
@@ -381,13 +447,14 @@ static unsigned clip_loop (void)
 		if (dus > g_l.decode_us_max) { g_l.decode_us_max = dus; g_k13_dmax_at = i; }
 		if (drain && dus > g_k13_flush_us) g_k13_flush_us = dus;   /* (kit #13 fixlooks: the clip's end -- is the drain the hitch?) */
 		for (int k = 0; k < got && i < h->frames; k++) {
+			if ((h->flags & K8SHV_F_LUMA_RED) && g_k141_luma) k13_luma_red (outs [k], h);   /* kit 14.1: as the picture comes out (outs [k] is not on the screen) */
 			/* frame i is due at t0 + i / rate (t0 = the first frame's vblank); it reaches the screen at the vblank after the set */
 			if (i) {
 				unsigned long long due = t0 + (unsigned long long) i * h->rate_den * 1000000ull / h->rate_num, n = now_us ();
 				if (due > n + 17000) sceKernelDelayThread ((SceUInt) (due - n - 17000));
 				else if (n > due + 17000) g_l.frames_late++;
 			}
-			if (h->flags & K8SHV_F_LUMA_RED) k13_luma_red (outs [k], h);   /* (kit #13 fixlooks; the RGB clips: this one test) */
+			if ((h->flags & K8SHV_F_LUMA_RED) && !g_k141_luma) k13_luma_red (outs [k], h);   /* (kit #13 fixlooks; the RGB clips: this one test) */
 			show (outs [k], SCE_DISPLAY_SETBUF_NEXTFRAME);
 			sceDisplayWaitVblankStart ();   /* the new buffer is scanned from here: the other one may be decoded into */
 			on = outs [k];
@@ -423,7 +490,7 @@ static void clip2_play (void)
 	SceIoStat st;
 	sceClibMemset (&st, 0, sizeof st);
 	rc = sceIoGetstat (g_clip2_path, &st);
-	if (rc < 0 || st.st_size <= K8SHV_HEADER_SIZE || st.st_size > 64ll * 1024 * 1024) why = "the clip file is missing (vita/tools/mmlogo_record.sh makes data/video/MassiveMonster.shv)";
+	if (rc < 0 || st.st_size <= K8SHV_HEADER_SIZE || st.st_size > 64ll * 1024 * 1024) why = g_k141_mmfirst ? "the clip file is missing" : "the clip file is missing (vita/tools/mmlogo_record.sh makes data/video/MassiveMonster.shv)";
 	else {
 		g_clip_len = (unsigned) st.st_size;
 		if ((g_clip_mem = cdram ("shepherd-splash-clip2", g_clip_len, &g_clip)) < 0) { why = "no CDRAM for the clip"; rc = g_clip_mem; }
@@ -485,6 +552,7 @@ static void clip2_play (void)
 			if (h->audio_bytes && g_astart >= 0 && (g_audio_port = sceAudioOutOpenPort (SCE_AUDIO_OUT_PORT_TYPE_BGM, 1024, (int) h->audio_rate, SCE_AUDIO_OUT_MODE_STEREO)) >= 0) {
 				int vol [2] = { SCE_AUDIO_OUT_MAX_VOL, SCE_AUDIO_OUT_MAX_VOL };
 				sceAudioOutSetVolume (g_audio_port, (SceAudioOutChannelFlag) (SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH), vol);
+				g_aclip = 1;   /* (kit 15 boot: its pacing counters in slot 1) */
 				g_athread = sceKernelCreateThread ("shepherd-splash-audio2", audio_main, 70, 0x4000, 0, 0x40000 /* USER_2 */, NULL);
 				if (g_athread >= 0 && sceKernelStartThread (g_athread, 0, NULL) < 0) { sceKernelDeleteThread (g_athread); g_athread = -1; }
 			}
@@ -494,6 +562,7 @@ static void clip2_play (void)
 			g_l.k12_clip2_state = 1;
 			sceClibSnprintf (g_l.k12_clip2_why, sizeof g_l.k12_clip2_why, "still playing when the launcher's wait ended (the first clip's counters hold its partial counts)");
 			g_l.frames_shown = 0; g_l.frames_late = 0; g_l.t_first_frame = 0; g_l.splash_why [0] = 0;
+			g_l.decode_us_max = 0;   /* (kit 15 boot: the second clip's own slowest decode -> k15_clip2_dmax; the first clip's is put back below) */
 			unsigned sk = clip_loop ();
 			if (g_abandon) {   /* (review fix: release () gave up during the clip -- nothing more here, as video_main after the first clip.
 			                    * kit #12 fix + kit, review finding: release () sets g_abandon only after its own audio_end () returned, so this
@@ -506,9 +575,8 @@ static void clip2_play (void)
 			}
 			if (g_refeed_marked) { k10_avc_refeed_end (); g_refeed_marked = 0; }   /* (the second clip's flush is over: kit #10's refeed guard file goes) */
 			g_l.k12_clip2_shown = g_l.frames_shown; g_l.k12_clip2_late = g_l.frames_late; g_l.k12_t_clip2_first = g_l.t_first_frame;
-			if (h->flags & K8SHV_F_LUMA_RED)
-				llog ("launcher: K13 clip 2: luma-red (%u x %u at %u,%u: G and B cleared before each picture, at most %u us; SHEPHERD_K13_LUMARED=0 = the RGB clip)",
-				      h->content_w, h->content_h, h->content_x, h->content_y, g_k13_red_us);
+			g_l.k15_clip2_dmax = g_l.decode_us_max;   /* kit 15 boot: the host's K15 logos line */
+			if (h->flags & K8SHV_F_LUMA_RED) k141_luma_line (h, 2);
 			g_l.k12_t_clip2_end = now_us ();
 			g_l.k12_skip2_at = sk;
 			g_l.k12_clip2_state = sk ? 3 : g_l.frames_shown == h->frames ? 2 : -1;
@@ -534,6 +602,7 @@ static int video_main (SceSize args, void *argp)
 		sceKernelExitThread (0);
 		return 0;
 	}
+	if (h->flags & K8SHV_F_LUMA_RED) k141_luma_line (h, 1);   /* kit 14.1: the logo clip first (review: after the abandon test -- llog writes the block) */
 
 	if (g_refeed_marked) { k10_avc_refeed_end (); g_refeed_marked = 0; }   /* kit #10 review fix (finding 7): the flush is over, the refeed came back */
 	g_l.fed = g_avc.fed; g_l.drained = g_avc.drained;
@@ -544,7 +613,7 @@ static int video_main (SceSize args, void *argp)
 	g_l.splash_state = g_l.frames_shown == h->frames || sk1 ? 2 : -1;   /* (kit #12: a clip Cross skipped ended as asked) */
 	if (sk1) { g_l.k12_skip1 = 1; g_l.k12_skip1_at = sk1; g_audio_stop = 1; }
 	if (g_astart >= 0 && !g_l.t_first_frame) sceKernelSignalSema (g_astart, 1);   /* (no picture: let the audio thread end) */
-	if (g_k12_seq && g_l.splash_state == 2) clip2_play ();   /* kit #12: the Massive Monster clip, then the host */
+	if (g_k12_seq && g_l.splash_state == 2) clip2_play ();   /* kit #12: the second clip (kit 14.1: the splash clip; kit 14: the logo clip), then the host */
 	if (g_abandon) {   /* (review fix: release () gave up during the second clip -- exit without touching anything, as after the first) */
 		sceKernelExitThread (0);
 		return 0;
@@ -614,10 +683,13 @@ static int splash_start (const char *path)
 	sceClibSnprintf (g_l.clip, sizeof g_l.clip, "%s", h->clip);
 	g_l.frames_total = h->frames;
 	if (h->width != FB_W || h->height != FB_H) return splash_fail ("the clip is not 960 x 544", (int) h->width);
+	if (g_k141_mmfirst)   /* kit 14.1: the work area on a 1 MiB boundary whatever the clip block's size (k8_avc.h "THE WORK AREA") */
+		r = k13avc_open (&g_avc, h->width, h->height, 3, SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW);
+	else
 	r = k8avc_open (&g_avc, h->width, h->height, 3, SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW);
 	if (r < 0) return splash_fail (g_avc.why ? g_avc.why : "the decoder did not open", g_avc.rc);
 	g_avc.tag_clip = g_l.k9_delay && g_k10_flush == K10_FLUSH_REFEED && g_k10_tag;   /* kit #10 integration review: the clip's own access units time-stamped too */
-	g_l.cdram_kib += g_avc.mem_bytes / 1024u;
+	g_l.cdram_kib += g_avc.mem_bytes / 1024u + (g_avc.k13_how == 2 ? K13_AVC_ALIGN / 1024u : 0u);
 	for (int i = 0; i < 2; i++) {
 		if ((g_fb_mem [i] = cdram ("shepherd-splash-fb", FB_BYTES, &g_fb [i])) < 0) return splash_fail ("no CDRAM for the frame buffers", g_fb_mem [i]);
 		sceClibMemset (g_fb [i], 0, FB_BYTES);
@@ -631,6 +703,7 @@ static int splash_start (const char *path)
 		if (g_audio_port >= 0) {
 			int vol [2] = { SCE_AUDIO_OUT_MAX_VOL, SCE_AUDIO_OUT_MAX_VOL };
 			sceAudioOutSetVolume (g_audio_port, (SceAudioOutChannelFlag) (SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH), vol);
+			g_aclip = 0;   /* (kit 15 boot: its pacing counters in slot 0) */
 			g_athread = sceKernelCreateThread ("shepherd-splash-audio", audio_main, 70, 0x4000, 0, 0x40000 /* USER_2 */, NULL);
 			if (g_athread >= 0 && sceKernelStartThread (g_athread, 0, NULL) >= 0) g_l.audio_state = 1;
 			else { sceClibSnprintf (g_l.audio_why, sizeof g_l.audio_why, "no audio thread (0x%08x)", (unsigned) g_athread); g_l.audio_state = -1; }
@@ -653,13 +726,18 @@ static int splash_start (const char *path)
 	return 0;
 }
 
-/* the host calls this once, before its partition (k8_launch.h) */
+/* the host calls this once, before its partition (k8_launch.h; kit 14.2: after the partition and the pools, kit 14.3 boot (b): after the
+ * runtime's gate). Kit 14.3 boot review fix: it also waits when the FIRST clip has ended (splash_state 2) -- the video thread may still be
+ * loading or playing the second clip (the boot sequence) and signals g_vdone at its end (at once when it has ended: then nothing is waited
+ * for). Before, a call in that window took the no-wait path and gave the clip's memory, decoder and sound back under the playing thread:
+ * the second clip stopped early and the boot sequence was off (VLX k143b6, the runtime's gate at 12.5 s, inside the second clip). Kit 14.2's
+ * order asks during the first clip (splash_state 1): unchanged. */
 static int release (void)
 {
 	if (g_released) return 0;
 	g_released = 1;
 	unsigned long long t = now_us ();
-	if (g_l.splash_state == 1 && g_vdone >= 0) {
+	if ((g_l.splash_state == 1 || g_l.splash_state == 2) && g_vdone >= 0) {
 		SceUInt to = (g_l.wait_ms_max ? g_l.wait_ms_max : 15000u) * 1000u;
 		if (sceKernelWaitSema (g_vdone, 1, &to) < 0) {
 			/* a decoder that hangs must not stop the boot: the video thread, the decoder and the clip are left (the thread may be inside the
@@ -802,26 +880,58 @@ void _start (unsigned args, void *argp)
 		int luma = !(c2 && *c2) && !env_is ("SHEPHERD_K13_LUMARED", "0") && sceIoGetstat (CLIP2_LUMA, &lst) >= 0;   /* kit #13 fixlooks */
 		sceClibSnprintf (g_clip2_path, sizeof g_clip2_path, "%s", c2 && *c2 ? c2 : luma ? CLIP2_LUMA : CLIP2_DEFAULT);
 	}
-	if (g_k12_seq) {
-		g_l.wait_ms_max = 30000;
-		llog ("launcher: kit #12 boot sequence ON (SHEPHERD_K12_BOOTSEQ=1): the Devolver splash, then %s; Cross skips the clip on the screen%s; release () waits up to 30 s",
-		      g_clip2_path, g_k12_xskip ? "" : " -- OFF (SHEPHERD_K12_XSKIP=0)");
-	}
+	g_k141_luma = !env_is ("SHEPHERD_K141_LUMA", "0") && !env_is ("SHEPHERD_K141_BOOT", "0");   /* kit 14.1 (above) */
+	g_k141_luma_neg = g_k141_luma && env_is ("SHEPHERD_K141_LUMA_NEGCTL", "1");                  /* (TEST ONLY: the clear's negative control) */
 	const char *clip = env_get ("SHEPHERD_K8_SPLASH_FILE");
 	static char clip_path [160];
 	sceClibSnprintf (clip_path, sizeof clip_path, "%s", clip && *clip ? clip : CLIP_DEFAULT);
+	/* kit 14.1: the logo clip first, the splash clip second (the two paths swap); a missing logo clip file = kit 14's order */
+	if (g_k12_seq && !off && !env_is ("SHEPHERD_K141_MMFIRST", "0") && !env_is ("SHEPHERD_K141_BOOT", "0")) {
+		SceIoStat mst;
+		sceClibMemset (&mst, 0, sizeof mst);
+		if (sceIoGetstat (g_clip2_path, &mst) >= 0 && mst.st_size > K8SHV_HEADER_SIZE) {
+			char t [160];
+			sceClibSnprintf (t, sizeof t, "%s", clip_path);
+			sceClibSnprintf (clip_path, sizeof clip_path, "%s", g_clip2_path);
+			sceClibSnprintf (g_clip2_path, sizeof g_clip2_path, "%s", t);
+			g_k141_mmfirst = 1;
+		} else
+			llog ("launcher: K141 the logo clip first: %s is missing -- kit 14's order (the splash clip first)", g_clip2_path);
+	}
+	if (g_k12_seq) {
+		g_l.wait_ms_max = 30000;
+		llog ("launcher: kit #12 boot sequence ON (SHEPHERD_K12_BOOTSEQ=1): %s, then %s%s; Cross skips the clip on the screen%s; release () waits up to 30 s",
+		      clip_path, g_clip2_path, g_k141_mmfirst ? " (kit 14.1: the logo clip first, as the game orders them; SHEPHERD_K141_MMFIRST=0 = the splash clip first)" : "",
+		      g_k12_xskip ? "" : " -- OFF (SHEPHERD_K12_XSKIP=0)");
+	}
+	int started = 0;
 	if (off) {
 		sceClibSnprintf (g_l.splash_why, sizeof g_l.splash_why, "SHEPHERD_K8_%s=0 (the module loads at once; no splash)", env_is ("SHEPHERD_K8_BOOT", "0") ? "BOOT" : "SPLASH");
 		llog ("launcher at %u ms: splash OFF (%s)", ms (g_l.t_start), g_l.splash_why);
-	} else if (splash_start (clip_path) == 0) {
+	} else if (!(started = splash_start (clip_path) == 0) && g_k141_mmfirst) {
+		/* kit 14.1: the logo clip did not start (its file, its decoder, a thread): kit 14's order -- the splash clip first, this clip second */
+		llog ("launcher: K141 the logo clip did not start first (%s): kit 14's order (the splash clip first)", g_l.splash_why);
+		char t [160];
+		sceClibSnprintf (t, sizeof t, "%s", clip_path);
+		sceClibSnprintf (clip_path, sizeof clip_path, "%s", g_clip2_path);
+		sceClibSnprintf (g_clip2_path, sizeof g_clip2_path, "%s", t);
+		g_k141_mmfirst = 0;
+		g_l.splash_state = 0; g_l.splash_why [0] = 0; g_l.audio_state = 0; g_l.audio_why [0] = 0; g_l.cdram_kib = 0; g_l.clip [0] = 0; g_l.frames_total = 0;
+		g_audio_stop = 0;   /* review fix: a start that failed after its sound thread began ended that thread (audio_end sets the flag) -- the retried clip's
+		                     * sound thread must not see it, or it plays silent */
+		started = splash_start (clip_path) == 0;
+	}
+	if (started) {
 		llog ("launcher at %u ms: splash '%s' started (%u frames, %u KiB CDRAM: the clip %u KiB + the decoder %u KiB + 2 frame buffers; sound %s; %s)", ms (g_l.t_start), g_l.clip,
 		      g_l.frames_total, g_l.cdram_kib, ((g_clip_len + 0x3FFFFu) & ~0x3FFFFu) / 1024u, g_avc.mem_bytes / 1024u, g_l.audio_state > 0 ? "on" : g_l.audio_why,
 		      g_l.k9_delay ? "kit #9: the decoder's output delay tolerated" : "SHEPHERD_K9_AVC_DELAY=0: kit #8's loop");
-		if (g_k13_avc)   /* kit #13 bootc: device evidence for k8_avc.h's work-area rule (the clip block's and the area's addresses) */
-			llog ("launcher: K13 clip 1: clip block 0x%08x, decoder work area 0x%08x (%s a 1 MiB boundary)", (unsigned) g_clip, (unsigned) g_avc.ctrl.frameBuf.pBuf,
-			      ((unsigned) g_avc.ctrl.frameBuf.pBuf & (K13_AVC_ALIGN - 1u)) ? "NOT on" : "on");
-	} else
+		if (g_k13_avc || g_k141_mmfirst)   /* kit #13 bootc: device evidence for k8_avc.h's work-area rule (the clip block's and the area's addresses) */
+			llog ("launcher: K13 clip 1: clip block 0x%08x, decoder work area 0x%08x (%s a 1 MiB boundary%s)", (unsigned) g_clip, (unsigned) g_avc.ctrl.frameBuf.pBuf,
+			      ((unsigned) g_avc.ctrl.frameBuf.pBuf & (K13_AVC_ALIGN - 1u)) ? "NOT on" : "on",
+			      g_avc.k13_how == 1 ? "; kit 14.1: the memblock's 1 MiB alignment" : g_avc.k13_how == 2 ? "; kit 14.1: a block 1 MiB larger, the area at its first boundary" : "");
+	} else if (!off)
 		llog ("launcher at %u ms: NO splash: %s (%s): the module loads with a black screen", ms (g_l.t_start), g_l.splash_why, clip_path);
+	g_l.k141_mm_first = g_k141_mmfirst;
 	env_free ();   /* (every env lookup is done: the file's memory goes back before the module and the host) */
 	K8ModArg arg = { &g_l };
 	g_l.t_load_begin = now_us ();

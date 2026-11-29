@@ -81,6 +81,7 @@ void shepgl_swap(void) { glFlush(); g_swaps++; }
 int shepgl_boot_frame(void) { return 0; }   /* kit #8: the Mac rehearsal host has no boot screen */
 void *shepgl_vram_alloc(unsigned bytes, unsigned align) { (void)bytes; (void)align; return NULL; }   /* kit #8: no hardware video on the Mac */
 void shepgl_vram_free(void *p) { (void)p; }
+int shepgl_vram_exact(void) { return 0; }
 void *shepgl_tex_data(GLuint name) { (void)name; return NULL; }
 unsigned shepgl_swap_count(void) { return g_swaps; }
 void shepgl_set_vsync(int on) { (void)on; }

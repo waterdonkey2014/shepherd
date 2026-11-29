@@ -22,7 +22,12 @@ public static class DerivedRender
     /// <summary>The contract version. Bump it whenever an interface below or a <see cref="RenderKit"/> member changes shape or
     /// meaning, or is added: the provider compiles the value it was built against into itself; a provider outside
     /// <see cref="MinApi"/>..Api is not loaded (<see cref="NotLoaded"/>).</summary>
-    public const int Api = 6;   // 6 (kit #13 looks): + IWorldLooks / IDerivedRenderWorld / WorldSprite (owner-local programs of world SpriteRenderers, opt-in)
+    public const int Api = 10;  // 10 (kit 14.4 render): + NMaterial.PVer / NMaterial.LitMemo, Render/K144Render (the lit model's answer kept per material; the post zone's
+                                //   profiler sub-zones K7Prof.ZRP*): engine members ADDED, none changed (an api-9 provider runs as in kit 14.3: MinApi unchanged)
+                                // 9 (kit 14.3 lit): + ILitShadingGpu (the lit model's per-vertex shading as its own vertex program; optional, on the Lighting object)
+                                // 8 (kit 14.2 world): + ILitShadingMt (the lit model's per-vertex shading on the render thread; optional, on the Lighting object)
+                                // 7 (kit 14.1 looks): + IRampLooks / IDerivedRenderRamp (a ramp panel drawn by an owner-local program, opt-in)
+                                // 6 (kit #13 looks): + IWorldLooks / IDerivedRenderWorld / WorldSprite (owner-local programs of world SpriteRenderers, opt-in)
                                 // 5 (kit #11 gpu2): + LutArgs.Blend / Lut1Blend / Lut2Blend / BlendAmount (the post effect's blended LUT pair; an Api-4 provider never sets them),
                                 //   IGpuMesh.DrawGpuMeshTex / RenderKit.SubmitGpuMeshTex, IUiLooks / IDerivedRenderUi (owner-local UI programs, opt-in)
                                 // 4 (kit #6 gpulight): + RenderKit.GpuProgram / SubmitGpuMesh / ReleaseGpuMesh (IGpuMesh: static meshes drawn by a vertex program)
@@ -73,6 +78,10 @@ public static class DerivedRender
     /// SHEPHERD_K13_SDF=1 (opt-in) or with an older provider.</summary>
     public static ITextLooks TextLooks { get { if (!K13Looks.Sdf) return null; if (!_tried) Load(); return _textLooks; } }
     static ITextLooks _textLooks;
+    /// <summary>Kit 14.1 looks (Api 7): the provider's ramp-panel program (IDerivedRenderRamp.RampLooks), or null -- also null unless
+    /// SHEPHERD_K141_BACKDROP=1 (opt-in) or with an older provider.</summary>
+    public static IRampLooks RampLooks { get { if (!K141Looks.Backdrop) return null; if (!_tried) Load(); return _rampLooks; } }
+    static IRampLooks _rampLooks;
     /// <summary>A GLSL body the provider embeds (GlBackend.ShaderSource's third source), or null.</summary>
     public static string Shader(string file) => Provider?.Shader(file);
     /// <summary>One line for the logs: what was loaded (or why not).</summary>
@@ -103,6 +112,7 @@ public static class DerivedRender
             if (api >= 5 && p is IDerivedRenderUi pu) _uiLooks = pu.UiLooks;   // kit #11 gpu2 (an Api-5 provider may add it)
             if (api >= 6 && (K13Looks.WcWorld || K13Looks.KeyArt) && p is IDerivedRenderWorld pw) _worldLooks = pw.WorldLooks;   // kit #13 looks (only asked with a row on)
             if (api >= 6 && K13Looks.Sdf && p is IDerivedRenderText pt) _textLooks = pt.TextLooks;   // kit #13 looks
+            if (api >= 7 && K141Looks.Backdrop && p is IDerivedRenderRamp pr) _rampLooks = pr.RampLooks;   // kit 14.1 looks (only asked with the row on)
             // (kit #6 gpulight review: the provider's own api -- this line printed the engine's before; vlx-run / read-logs.sh read it)
             Log.Info($"[derived] render: provider api {api} from {asm.Location} (lighting {(lit != null ? "on" : "-")}, post {(post != null ? "on" : "-")}, stylizer {(sty != null ? "on" : "-")})"
                 + (api < Api ? $" -- older than this engine's api {Api}: it runs as with an api-{api} engine (it never calls the later additions)" : ""));
@@ -159,6 +169,50 @@ public interface ILitShading
     (int Lit, int Fog) LastStats { get; }
 }
 
+/// <summary>Kit 14.2 world (Api 8; vita/notes/kit14-2-world.md): a lit model (the <see cref="ILitShading"/> object) whose per-vertex shading can run on
+/// another thread -- with SHEPHERD_MT_RENDER=1 the engine captures a lit world draw like an unlit one and the render thread builds AND shades it.
+/// The main thread still calls Begin (the draw's decision and its per-draw state) and End; right after a Begin that returned true it calls
+/// <see cref="CaptureDraw"/>, and once per camera pass, before its first capture, <see cref="CapturePass"/> (after BeginCamera): the values
+/// <see cref="ILitShading.Draw"/> would read from the model's frame, camera and draw state, as plain floats the engine keeps with the capture.
+/// <see cref="Shade"/> later does what Draw does to the vertices -- the same arithmetic, in the same order -- from those floats alone, on any
+/// thread: v[0..nv) shaded in place (clip[0..nv) = the draw's clip positions, what RenderKit.ClipPositions holds during Draw), add[0..nv) = the
+/// added colours Draw would hand IAddDraw.DrawAdd; it returns the count Draw adds to the second of <see cref="ILitShading.LastStats"/> (the engine
+/// adds the render thread's counts to it). <paramref name="ctx"/> = one <see cref="NewContext"/> object per thread that shades (its scratch: no
+/// state shared with the main thread). The engine draws the result exactly as Draw would have (DrawAdd, or the perspective form). Arrays, not
+/// spans: no generic instance the device's trimmed AOT images might lack (an interpreted shading loop on the render thread).</summary>
+public interface ILitShadingMt
+{
+    /// <summary>Floats CapturePass writes (a constant).</summary>
+    int PassFloats { get; }
+    /// <summary>Floats CaptureDraw writes (a constant).</summary>
+    int DrawFloats { get; }
+    /// <summary>dst[0..PassFloats).</summary>
+    void CapturePass(float[] dst);
+    /// <summary>dst[0..DrawFloats).</summary>
+    void CaptureDraw(float[] dst);
+    object NewContext();
+    int Shade(object ctx, float[] pass, float[] draw, Vertex[] v, int nv, Vector4[] clip, uint blend, FColor[] add);
+}
+
+/// <summary>Kit 14.3 lit (Api 9; vita/notes/kit14-3-lit.md, Render/K143Lit.cs): a lit model (the <see cref="ILitShading"/> object, also an
+/// <see cref="ILitShadingMt"/>) whose per-vertex shading can be computed by the GPU -- by its own vertex program, the owner-local shader file
+/// <see cref="K143Lit.VertexFile"/>, linked with the lit draws' fragment stage (sprite.frag's ADD variant). The program's inputs: the engine's
+/// vertex (a_pos, a_color, a_uv), one vec4 per vertex (a_add: the fourth component's magnitude is the clip w, as the perspective draws carry it;
+/// its sign and the other three are the model's), and the uniforms u_p0 (one vec4 per draw) and u_p1 .. u_p<see cref="GpuPassVec4"/> (per camera
+/// pass); its outputs are v_color / v_add / v_uv as the ADD program reads them and gl_Position = ((a_pos x u_xform.xy + u_xform.zw) x w, 0, w).
+/// <see cref="GpuPass"/> turns a capture's camera-pass floats (ILitShadingMt.CapturePass) into those uniforms; <see cref="GpuDraw"/> does for one
+/// draw what is left for the CPU: v[0..nv) prepared in place (what the program reads as a_color), s[0..nv) the per-vertex vec4 with
+/// |s[k].a| = w[k] (w null: 1; every w &gt; 0), s[nv] the draw's vec4. Any thread, with that thread's <see cref="ILitShadingMt.NewContext"/>.
+/// Arrays, not spans (ILitShadingMt's rule).</summary>
+public interface ILitShadingGpu
+{
+    /// <summary>The camera pass's uniforms, in vec4 (a constant; at most K143Lit.MaxTail - 1).</summary>
+    int GpuPassVec4 { get; }
+    /// <summary>u[0..GpuPassVec4) from pass[0..PassFloats).</summary>
+    void GpuPass(float[] pass, FColor[] u);
+    void GpuDraw(object ctx, float[] pass, float[] draw, Vertex[] v, int nv, Vector4[] clip, uint blend, float[] w, FColor[] s);
+}
+
 /// <summary>The gameplay camera's post effects (grading with a light mask) and the main camera's additive volumetric glows.</summary>
 public interface IPostEffects
 {
@@ -196,6 +250,20 @@ public interface IUiLooks
     /// <summary>v[0..nv) with idx[0..ni): the UI pass's vertices (target pixels; colour = vertex colour x tint, straight unless the blend
     /// is premultiplied; tex_coord = (u, 1 - v) of the mesh's uv0), the main texture, the blend. True = drawn here.</summary>
     bool Draw(NMaterial mat, Vertex[] v, int nv, int[] idx, int ni, NTexture tex, uint blend);
+}
+/// <summary>Kit 14.1 looks (Api 7): a ramp panel (a UI material the engine draws by IShaderLooks.RampVertex: its colour is a ramp texture, looked
+/// up per vertex) drawn by the provider's program per pixel, with the blend the material's shader pass uses. v[0..nv) with idx[0..ni): the UI
+/// pass's vertices BEFORE the ramp rule (target pixels; colour = vertex colour x tint, straight; tex_coord = (u, 1 - v) of the mesh's uv0);
+/// uv0 / tan = the canvas renderer's own uv0 and tangent channels (index = vertex index; tan may be null); ramp = the ramp texture the engine
+/// would bind. True = drawn here; false = the engine applies the ramp rule and draws as before. Asked only with SHEPHERD_K141_BACKDROP=1.</summary>
+public interface IRampLooks
+{
+    bool Draw(NMaterial mat, Vertex[] v, int nv, int[] idx, int ni, Vector4[] uv0, Vector4[] tan, NTexture ramp);
+}
+/// <summary>Kit 14.1 looks (Api 7): what a provider implements, besides IDerivedRender, to hand the engine its ramp-panel program (null: none).</summary>
+public interface IDerivedRenderRamp
+{
+    IRampLooks RampLooks { get; }
 }
 /// <summary>Kit #11 gpu2 (Api 5): what a provider implements, besides IDerivedRender, to hand the engine its UI programs.</summary>
 public interface IDerivedRenderUi

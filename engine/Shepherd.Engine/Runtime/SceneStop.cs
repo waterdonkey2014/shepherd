@@ -8,14 +8,21 @@ namespace Shepherd.Engine.Runtime;
 /// The trigger is the game's own announcement, the earliest moment the engine learns the destination: its transition logs
 /// "Loading scene &lt;name&gt;" when the fade starts (f2916 of the New Game route) and "SceneToLoad&lt;name&gt;" after the buffer scene,
 /// both before anything of the scene is requested; a LoadSceneAsync of the scene itself is the fallback (a game that logs neither).
-/// SHEPHERD_STOP_SCENE (env file): unset = "Game Biome Intro" in the Vita profile, nothing on the Mac default; empty or 0 = no stop
+/// SHEPHERD_STOP_SCENE (env file): unset = "Game Biome Intro" in the Vita profile (nothing in an app the host marks as played through,
+/// see WalkPassed), nothing on the Mac default; empty or 0 = no stop
 /// (the intro's load runs, for measurement); any other text = the scene name to stop at. Only ends the session: no game state changes.
 /// [ProfileOnly]: reads no property-bag keys (its literals stay out of the V3 diet's scan).</summary>
 [ProfileOnly]
 public static class SceneStop
 {
+    /// <summary>The host's word (SHEPHERD_K15_WALK_PASSED; "k15" is a leftover build label): "1" = this app has been played through
+    /// on the device, so an unset SHEPHERD_STOP_SCENE means no stop -- a start without an env file plays on, as on the PC; "0" = it has,
+    /// but the env file switched that off (SHEPHERD_K15_PLAINSTART=0 on the Vita host); unset = it has not: the default stop stays.
+    /// SHEPHERD_STOP_SCENE=&lt;scene&gt; stops any app at that scene.</summary>
+    static readonly string WalkPassedRaw = Environment.GetEnvironmentVariable("SHEPHERD_K15_WALK_PASSED");
+    static readonly bool WalkPassed = WalkPassedRaw == "1";
     static readonly string Scene = Environment.GetEnvironmentVariable("SHEPHERD_STOP_SCENE") is { } v
-        ? (v.Trim() is "0" or "off" ? "" : v.Trim()) : (Profile.Vita ? "Game Biome Intro" : "");
+        ? (v.Trim() is "0" or "off" ? "" : v.Trim()) : (Profile.Vita && !WalkPassed ? "Game Biome Intro" : "");
     public static bool Hit { get; private set; }
 
     /// <summary>A Debug.Log line of the game (Impl/AppIcalls Internal_Log).</summary>
@@ -35,8 +42,11 @@ public static class SceneStop
     static void Stop(string why)
     {
         Hit = true;
-        Log.Info($"[scenestop] END intro at frame {Time.FrameCount}: New Game reached '{Scene}' ({why}). The intro needs the Spine-data and engine " +
-                 "memory passes (kit #5+): the session ends here, cleanly, after this frame. SHEPHERD_STOP_SCENE= (empty) in the env file goes on into the load.");
+        Log.Info($"[scenestop] END intro at frame {Time.FrameCount}: the game reached '{Scene}' ({why}): the session ends here, cleanly, after this frame (" +
+                 (Environment.GetEnvironmentVariable("SHEPHERD_STOP_SCENE") != null ? "SHEPHERD_STOP_SCENE names this scene"
+                  : WalkPassedRaw == "0" ? "the default stop: this app's plain start was switched back (SHEPHERD_K15_PLAINSTART=0)"
+                  : "the default stop: this app is not marked as played through on the device") +
+                 "; SHEPHERD_STOP_SCENE=0 in the env file goes on into the load).");
         Boot.QuitRequested = true;
     }
 }

@@ -175,7 +175,7 @@ public static partial class PhysCheck
                         if (k == 0) break;
                         var p = T(hg[Next(hg.Length)]);
                         if (p == t || p.IsChildOf(t) || t.Parent == p) break;
-                        t.Parent.Children.Remove(t); t.Parent = p; p.Children.Add(t); reparents++;
+                        t.Parent.Children.Remove(t); t.Parent = p; p.ChildrenW.Add(t); reparents++;
                         break;
                 }
                 foreach (var h in hg) if (h.transform.hasChanged != model[T(h)]) bad++;

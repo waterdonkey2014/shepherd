@@ -155,6 +155,16 @@ static class Core
             if (g != null) { var cs = g.Components; for (int i = 0; i < cs.Count; i++) { var c = cs[i]; if (!c.Destroyed && t.IsInstanceOfType(c.Managed)) rl.Add((Component)c.Managed); } }
             return null;
         }
+        // kit 15 engine (churn): one object into the caller's list (List<T> or any IList) the same way -- no list of finds, no array of one
+        // object, no boxed enumerator. The same elements in the same order: the type test reads nothing the list's Add can change (the
+        // object's component list is the engine's own), and t != null keeps the exception path below (a null type throws before the Clear).
+        if (!recursive && t != null && Runtime.K15Engine.Churn && resultList is IList rl2)
+        {
+            rl2.Clear();
+            if (g != null) { var cs = g.Components; for (int i = 0; i < cs.Count; i++) { var c = cs[i]; if (!c.Destroyed && t.IsInstanceOfType(c.Managed)) rl2.Add(c.Managed); } }
+            Interlocked.Increment(ref Runtime.K15Engine.CompsFilled);
+            return null;
+        }
         var found = new List<UObject>();
         if (g != null)
         {
@@ -305,6 +315,7 @@ static class Core
                     try
                     {
                         var r = mi.Invoke(m.Managed, mi.GetParameters().Length == 1 ? new[] { value } : null);
+                        if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                         if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: SendMessage / Broadcast targets)
 #endif
@@ -313,6 +324,7 @@ static class Core
                     catch (Exception e)
                     {
                         Log.Exception(e, $"SendMessage {method}");
+                        if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                         if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE
 #endif
@@ -373,12 +385,12 @@ static class Core
     // ---------------- ScriptableObject ----------------
     [Icall("UnityEngine.ScriptableObject::CreateScriptableObject")] static object CreateSO(object[] a)
     {
-        var so = (UObject)a[0]; if (Objects.Get(so) == null) Objects.Bind(so, new NObj { Name = "" }); return null;
+        var so = (UObject)a[0]; if (Objects.Get(so) == null) Runtime.K15Dead.Made(Objects.Bind(so, new NObj { Name = "" })); return null;
     }
     [Icall("UnityEngine.ScriptableObject::CreateScriptableObjectInstanceFromType")] static object CreateSOType(object[] a)
     {
         var t = (Type)a[0]; if (t == null || t.IsAbstract) return null;
-        var so = Objects.NewManaged(t); var n = Objects.Bind(so, new NObj { Name = "" });
+        var so = Objects.NewManaged(t); var n = Objects.Bind(so, new NObj { Name = "" }); Runtime.K15Dead.Made(n);
         Objects.RunCtor(so); Lifecycle.ScriptableAwakeEnable(n); return so;
     }
     [Icall("UnityEngine.ScriptableObject::CreateScriptableObjectInstanceFromName")] static object CreateSOName(object[] a) => CreateSOType(new object[] { TypeByName((string)a[0]), true });

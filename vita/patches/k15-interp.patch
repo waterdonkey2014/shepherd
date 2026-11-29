@@ -1,0 +1,348 @@
+SHEPHERD-VITA kit 15, track interp (vita/notes/kit15-interp.md): three runtime rows behind one word the host sets before the runtime starts
+(mono_shepherd_k15_rows, utils/mono-threads-coop.c; 0 = kit 14.4's paths, which is also what a host without vita/shepherd/k15_interp.inc.c gets):
+  0x1   row X  MONO_ENTER_GC_UNSAFE on a thread whose state word is exactly RUNNING returns without first copying a stack region into the
+        thread's gc_stackdata buffer (the stock AbortBlockingIgnore case makes the copy and never uses it) -- utils/mono-threads-coop.c;
+  0x2   row Z1 inside the interpreter's main loop a zero memset of 8..64 bytes of whole slots is word stores in line (MINT_INITLOCAL(S): a
+        method's IL locals at entry); the handlers' text is untouched, so k8-jit-ops applies as before and the stencils do not change;
+  0x4   row Z2 do_jit_call (interpreted -> compiled calls) marks its exit with a two-word record on the LMF chain (MonoShepherdK15Exit,
+        previous_lmf tagged 3) instead of a zeroed MonoLMFExt; the four places that look inside a tagged LMF (three in mini-exceptions.c,
+        interp.c's hot-reload frame walk metadata_update_prepare_to_invalidate) report the same frame from it; the debugger component is
+        not taught (the Vita links its stub) -- mini/interp/interp.c, mini/mini-runtime.h, mini/mini-exceptions.c;
+  0x100 counters + a census of GC-safe enters by caller (statistics).
+Applied LAST in SHEPHERD_K10_PATCHES (after k144-runonce.patch, before every JIT patch).
+
+--- a/src/mono/mono/utils/mono-threads-coop.c
++++ b/src/mono/mono/utils/mono-threads-coop.c
+@@ -107,6 +107,51 @@
+ static int coop_do_blocking_count;
+ static int coop_do_polling_count;
+ static int coop_save_count;
++
++/* SHEPHERD-VITA kit 15, track interp (vita/patches/k15-interp.patch, vita/notes/kit15-interp.md; host: vita/shepherd/k15_interp.inc.c).
++ * mono_shepherd_k15_rows: 0 = the runtime exactly as kit 14.4's (also what a host that does not know the rows gets). The host sets it
++ * before the runtime starts and never changes it afterwards.
++ *   0x1  row X (a hop into the interpreter without the stack snapshot): MONO_ENTER_GC_UNSAFE on a thread whose state word is exactly
++ *        RUNNING (no suspend request, suspend count 0, no_safepoints clear) returns at once. That is the transition's own
++ *        AbortBlockingIgnore case: the stock code copies a stack region into the thread's gc_stackdata buffer FIRST and only then reads
++ *        the state, finds RUNNING, marks the saved state not valid and returns NULL -- the copy is never used for that transition. The
++ *        state word is read once, as mono_threads_transition_abort_blocking reads it; any other state takes the stock path.
++ *   0x2  row Z1 (interp.c): MINT_INITLOCAL(S) of up to K15_INITLOCALS_INLINE bytes written as word stores in line (the same bytes).
++ *   0x4  row Z2 (interp.c, mini-runtime.h, mini-exceptions.c): do_jit_call marks its exit with a two-word record on the LMF chain
++ *        instead of a whole MonoLMFExt zeroed first; the stack walkers read the same frame type and interp_exit_data from it.
++ *   0x100 count: the counters below (statistics; off in play). */
++unsigned mono_shepherd_k15_rows;
++/* count mode: [0] GC-unsafe enters (blocking transitions enabled), [1] of them returned by row X's test, [2] GC-safe enters,
++ * [3] zero fills of the interpreter's loop written in line, [4] through memset, [5] do_jit_call's exit records, [6] bytes the
++ * GC-unsafe enters copied, [7] those zero fills' bytes in all, [8] stack-walk steps over a two-word exit record (mini-exceptions.c),
++ * [9] over a full INTERP_EXIT / INTERP_EXIT_WITH_CTX record (KiB are derived by the host). Plain increments: a census, not an account. */
++unsigned mono_shepherd_k15_n [10];
++/* count mode: the transitions by caller. GC-safe enters: the return address of the wrapper that asked (the icall
++ * mono_threads_enter_gc_safe_region_unbalanced, called straight from compiled managed-to-native wrappers), or the C function's name for
++ * the runtime's own MONO_ENTER_GC_SAFE regions; GC-unsafe enters: the C function's name (MONO_ENTER_GC_UNSAFE records it). A fixed
++ * table, linear probe, racy by design; a full table drops new callers (the host prints how many slots are in use). */
++#define K15_SAFE_SLOTS 64
++static struct { gsize key; const char *name; unsigned n; } k15_safe_tab [K15_SAFE_SLOTS];
++static void
++k15_safe_note (gsize key, const char *name)
++{
++	unsigned h = (unsigned)((key >> 2) * 2654435761u) % K15_SAFE_SLOTS;
++	for (int i = 0; i < K15_SAFE_SLOTS; i++) {
++		unsigned j = (h + i) % K15_SAFE_SLOTS;
++		if (k15_safe_tab [j].key == key) { k15_safe_tab [j].n++; return; }
++		if (!k15_safe_tab [j].key) { k15_safe_tab [j].name = name; k15_safe_tab [j].n = 1; k15_safe_tab [j].key = key; return; }
++	}
++}
++/* The host's (the END): slot i of the census; returns 0 past the table. */
++MONO_API int mono_shepherd_k15_safe_slot (int i, gsize *key, const char **name, unsigned *n);
++int
++mono_shepherd_k15_safe_slot (int i, gsize *key, const char **name, unsigned *n)
++{
++	if (i < 0 || i >= K15_SAFE_SLOTS)
++		return 0;
++	*key = k15_safe_tab [i].key; *name = k15_safe_tab [i].name; *n = k15_safe_tab [i].n;
++	return 1;
++}
+ 
+ static void
+ mono_threads_state_poll_with_info (MonoThreadInfo *info);
+@@ -295,6 +340,8 @@
+ {
+ 	MONO_STACKDATA (stackdata);
+ 	stackdata.stackpointer = stackpointer;
++	if (G_UNLIKELY (mono_shepherd_k15_rows & 0x100))   /* kit 15 interp, count mode: who asks */
++		k15_safe_note ((gsize)__builtin_return_address (0), NULL);
+ 	return mono_threads_enter_gc_safe_region_unbalanced_internal (&stackdata);
+ }
+ 
+@@ -309,6 +356,12 @@
+ 	const char *function_name = mono_stackdata_get_function_name (stackdata);
+ 
+ 	check_info (info, "enter", "safe", function_name);
++
++	if (G_UNLIKELY (mono_shepherd_k15_rows & 0x100)) {   /* kit 15 interp, count mode */
++		mono_shepherd_k15_n [2]++;
++		if (function_name)
++			k15_safe_note ((gsize)function_name, function_name);
++	}
+ 
+ 	// NOTE, copy_stack_data needs to be done. One problem it solves is optimization taking place between stackdata snapshot and
+ 	// thread_state_init, storing changed register(s) on stack and if those register(s) include managed references
+@@ -475,7 +528,30 @@
+ 
+ 	check_info (info, "enter", "unsafe", function_name);
+ 
++	/* SHEPHERD-VITA kit 15 interp, row X (see mono_shepherd_k15_rows above): the thread is plainly RUNNING -- the stock code's
++	 * AbortBlockingIgnore case, minus the stack copy it makes before it looks. Exactly that state word and nothing else: a pending
++	 * suspend (ASYNC_SUSPEND_REQUESTED), a blocking state, a suspend count or no_safepoints all take the stock path below, with its
++	 * poll, its waits and its assertions. */
++	{
++		unsigned k15 = mono_shepherd_k15_rows;
++		if (k15) {
++			if (G_UNLIKELY (k15 & 0x100)) {
++				mono_shepherd_k15_n [0]++;
++				if (function_name)
++					k15_safe_note ((gsize)function_name | 1, function_name);   /* (| 1: an unsafe enter's key, apart from the same function's safe enters) */
++			}
++			if ((k15 & 0x1) && info && mono_atomic_load_i32 (&info->thread_state.raw) == STATE_RUNNING) {
++				if (G_UNLIKELY (k15 & 0x100))
++					mono_shepherd_k15_n [1]++;
++				info->thread_saved_state [SELF_SUSPEND_STATE_INDEX].valid = FALSE;
++				return NULL;
++			}
++		}
++	}
++
+ 	copy_stack_data (info, stackdata);
++	if (G_UNLIKELY (mono_shepherd_k15_rows & 0x100))
++		mono_shepherd_k15_n [6] += (unsigned) info->thread_saved_state [SELF_SUSPEND_STATE_INDEX].gc_stackdata_size;
+ 
+ 	switch (mono_threads_transition_abort_blocking (info, function_name)) {
+ 	case AbortBlockingIgnore:
+--- a/src/mono/mono/mini/interp/interp.c
++++ b/src/mono/mono/mini/interp/interp.c
+@@ -633,6 +633,56 @@
+  * This is needed for the native code to
+  * be able to do stack walks.
+  */
++/* SHEPHERD-VITA kit 15, track interp (vita/patches/k15-interp.patch; the rows' word lives in utils/mono-threads-coop.c).
++ * Row Z2 (0x4): do_jit_call -- every call from interpreted code into compiled code -- marks its exit with a two-word record
++ * (MonoShepherdK15Exit, mini-runtime.h: previous_lmf tagged 3, interp_exit_data) instead of a whole MonoLMFExt zeroed and then given the
++ * same two facts. An INTERP_EXIT record's readers (mini-exceptions.c: the unwinder's LMF step, its debugger-invoke test, the chain print;
++ * this file: metadata_update_prepare_to_invalidate, the hot-reload frame walk) read previous_lmf, the kind and interp_exit_data and
++ * nothing else; they now know the tagged record and report the same frame (FRAME_TYPE_INTERP_TO_MANAGED with the same interp_exit_data).
++ * Not taught: the debugger component (component/debugger-engine.c, debugger-agent.c read the kind of the top record): the Vita links its
++ * stub. Every other pusher keeps the full record. With the row off do_jit_call pushes kit 14.4's full record (from g_alloca, so that the
++ * row's frame does not carry the big record's unwritten bytes).
++ * Row Z1 (0x2): inside the interpreter's main loop (mono_interp_exec_method, and only there: the #define before it, the #undef after
++ * it) a memset of zero over 8..K15_INITLOCALS_INLINE bytes of whole 8-byte slots at an 8-byte address is written as word stores in line
++ * instead of a library call: the same bytes get the same value. Everything else (another fill value, a larger or odd block, an odd
++ * address, the row off) is the library's memset as before. Its main user is MINT_INITLOCAL(S) -- a method's IL locals at entry; the
++ * handler's text is untouched, so the JIT's opcode patches (k8-jit-ops) apply as they did and the JIT's stencils (their own file, their
++ * own memset helper) do not change. */
++extern unsigned mono_shepherd_k15_rows;
++extern unsigned mono_shepherd_k15_n [10];
++#define K15_INITLOCALS_INLINE 64
++
++static MONO_ALWAYS_INLINE void*
++k15_memset (void *d, int c, size_t n)
++{
++	unsigned k15 = mono_shepherd_k15_rows;
++	if (k15 & 0x102) {
++		if ((k15 & 0x2) && !c && n - 8u <= K15_INITLOCALS_INLINE - 8u && !((n | (gsize)d) & 7)) {
++			guint32 *p = (guint32*)d;
++			switch (n >> 3) {
++			case 8: p [14] = 0; p [15] = 0; /* fallthrough */
++			case 7: p [12] = 0; p [13] = 0; /* fallthrough */
++			case 6: p [10] = 0; p [11] = 0; /* fallthrough */
++			case 5: p [8] = 0; p [9] = 0; /* fallthrough */
++			case 4: p [6] = 0; p [7] = 0; /* fallthrough */
++			case 3: p [4] = 0; p [5] = 0; /* fallthrough */
++			case 2: p [2] = 0; p [3] = 0; /* fallthrough */
++			default: p [0] = 0; p [1] = 0;
++			}
++			if (G_UNLIKELY (k15 & 0x100)) {
++				mono_shepherd_k15_n [3]++;
++				mono_shepherd_k15_n [7] += (unsigned) n;
++			}
++			return d;
++		}
++		if (G_UNLIKELY (k15 & 0x100) && !c) {
++			mono_shepherd_k15_n [4]++;
++			mono_shepherd_k15_n [7] += (unsigned) n;
++		}
++	}
++	return memset (d, c, n);
++}
++
+ static void
+ interp_push_lmf (MonoLMFExt *ext, InterpFrame *frame)
+ {
+@@ -649,6 +699,23 @@
+ 	mono_pop_lmf (&ext->lmf);
+ }
+ 
++/* SHEPHERD-VITA kit 15 interp, row Z2: the two-word exit record (see above). The tag 3 = bit 1 "not a plain MonoLMF" (every LMF walker
++ * tests it and masks the two low bits off, as for a MonoLMFExt) + bit 0 "the small record" (mini-exceptions.c reads it before the kind). */
++static MONO_ALWAYS_INLINE void
++k15_push_exit (MonoShepherdK15Exit *x, InterpFrame *frame)
++{
++	MonoLMF **lmf_addr = mono_get_lmf_addr ();
++	x->interp_exit_data = frame;
++	x->previous_lmf = (gpointer)(((gsize)*lmf_addr) | MONO_SHEPHERD_K15_EXIT_TAG);
++	*lmf_addr = (MonoLMF*)x;
++}
++
++static MONO_ALWAYS_INLINE void
++k15_pop_exit (MonoShepherdK15Exit *x)
++{
++	mono_set_lmf ((MonoLMF *)(((gsize)x->previous_lmf) & ~(gsize)3));
++}
++
+ static InterpMethod*
+ get_virtual_method (InterpMethod *imethod, MonoVTable *vtable)
+ {
+@@ -2664,7 +2731,9 @@
+ static MONO_NEVER_INLINE void
+ do_jit_call (ThreadContext *context, stackval *ret_sp, stackval *sp, InterpFrame *frame, InterpMethod *rmethod, MonoError *error)
+ {
++#if JITERPRETER_ENABLE_JIT_CALL_TRAMPOLINES
+ 	MonoLMFExt ext;
++#endif
+ 	JitCallInfo *cinfo;
+ 	gboolean thrown = FALSE;
+ 
+@@ -2776,7 +2845,20 @@
+ 		cb_data.extra_arg = &cb_data.ftndesc;
+ 	}
+ 
+-	interp_push_lmf (&ext, frame);
++	/* SHEPHERD-VITA kit 15 interp, row Z2: the two-word exit record, or (row off) kit 14.4's full record */
++	MonoShepherdK15Exit k15_exit;
++	MonoLMFExt *k15_ext = NULL;
++	{
++		unsigned k15 = mono_shepherd_k15_rows;
++		if (G_UNLIKELY (k15 & 0x100))
++			mono_shepherd_k15_n [5]++;
++		if (k15 & 0x4) {
++			k15_push_exit (&k15_exit, frame);
++		} else {
++			k15_ext = (MonoLMFExt*)g_alloca (sizeof (MonoLMFExt));
++			interp_push_lmf (k15_ext, frame);
++		}
++	}
+ 
+ 	if (mono_aot_mode == MONO_AOT_MODE_LLVMONLY_INTERP) {
+ 		/* Catch the exception thrown by the native code using a try-catch */
+@@ -2785,7 +2867,10 @@
+ 		jit_call_cb (&cb_data);
+ 	}
+ 
+-	interp_pop_lmf (&ext);
++	if (k15_ext)
++		interp_pop_lmf (k15_ext);
++	else
++		k15_pop_exit (&k15_exit);
+ 
+ #if JITERPRETER_ENABLE_JIT_CALL_TRAMPOLINES
+ epilogue:
+@@ -4035,6 +4120,9 @@
+ 	InterpMethod *imethod = mono_interp_get_imethod (res);
+ 	return imethod_to_ftnptr (imethod, need_unbox);
+ }
++
++/* SHEPHERD-VITA kit 15 interp, row Z1: the main loop's memsets go through k15_memset (above) until the #undef after the loop */
++#define memset(d, c, n) k15_memset ((d), (c), (n))
+ 
+ /*
+  * If CLAUSE_ARGS is non-null, start executing from it.
+@@ -8142,6 +8230,8 @@
+ }
+ 
+ #undef SET_TEMP_POINTER
++
++#undef memset   /* SHEPHERD-VITA kit 15 interp, row Z1: the main loop's memsets only */
+ 
+ static void
+ interp_parse_options (const char *options)
+@@ -8816,7 +8906,10 @@
+ 
+ 		MonoLMF *lmf = info->jit_data->lmf;
+ 		while (lmf) {
+-			if (((gsize) lmf->previous_lmf) & 2) {
++			if (MONO_SHEPHERD_K15_IS_EXIT (lmf)) {
++				/* SHEPHERD-VITA kit 15 interp, row Z2: the two-word exit record = an INTERP_EXIT record (it has no kind to read) */
++				metadata_update_backup_frames (info, (InterpFrame *) ((MonoShepherdK15Exit *) lmf)->interp_exit_data);
++			} else if (((gsize) lmf->previous_lmf) & 2) {
+ 				MonoLMFExt *ext = (MonoLMFExt *) lmf;
+ 				if (ext->kind == MONO_LMFEXT_INTERP_EXIT || ext->kind == MONO_LMFEXT_INTERP_EXIT_WITH_CTX) {
+ 					InterpFrame *frame = ext->interp_exit_data;
+--- a/src/mono/mono/mini/mini-runtime.h
++++ b/src/mono/mono/mini/mini-runtime.h
+@@ -257,6 +257,20 @@
+ 	gboolean interp_exit_label_set;
+ #endif
+ } MonoLMFExt;
++
++/* SHEPHERD-VITA kit 15, track interp (vita/patches/k15-interp.patch, row Z2): the interpreter's two-word exit record for calls into compiled
++ * code (interp.c do_jit_call). It sits on the LMF chain like a MonoLMFExt of kind INTERP_EXIT; previous_lmf carries the tag 3: bit 1 as for
++ * every MonoLMFExt ("not a plain MonoLMF": all LMF walkers test it and mask the low two bits off) and bit 0 = this record, which has no
++ * kind / ctx / il_state. Its readers are the places that look inside a tagged LMF: three in mini-exceptions.c (the unwinder's LMF step, its
++ * debugger-invoke test, print_lmf_chain) and interp.c's metadata_update_prepare_to_invalidate (the hot-reload frame walk). */
++typedef struct {
++	gpointer previous_lmf;
++	gpointer interp_exit_data;
++} MonoShepherdK15Exit;
++#define MONO_SHEPHERD_K15_EXIT_TAG 3
++#define MONO_SHEPHERD_K15_IS_EXIT(lmf) ((((gsize)(lmf)->previous_lmf) & 3) == MONO_SHEPHERD_K15_EXIT_TAG)
++extern unsigned mono_shepherd_k15_rows;      /* utils/mono-threads-coop.c: the rows' word (0x100 = count mode) */
++extern unsigned mono_shepherd_k15_n [10];    /* count mode's counters */
+ 
+ typedef void (*MonoFtnPtrEHCallback) (MonoGCHandle gchandle);
+ 
+--- a/src/mono/mono/mini/mini-exceptions.c
++++ b/src/mono/mono/mini/mini-exceptions.c
+@@ -424,7 +424,13 @@
+ 
+ 			*new_ctx = *ctx;
+ 
+-			if (ext->kind == MONO_LMFEXT_DEBUGGER_INVOKE) {
++			if (MONO_SHEPHERD_K15_IS_EXIT (*lmf)) {
++				/* SHEPHERD-VITA kit 15 interp, row Z2: the interpreter's two-word exit record = an INTERP_EXIT entry */
++				frame->type = FRAME_TYPE_INTERP_TO_MANAGED;
++				frame->interp_exit_data = ((MonoShepherdK15Exit*)(*lmf))->interp_exit_data;
++				if (G_UNLIKELY (mono_shepherd_k15_rows & 0x100))
++					mono_shepherd_k15_n [8]++;
++			} else if (ext->kind == MONO_LMFEXT_DEBUGGER_INVOKE) {
+ 				/*
+ 				 * This LMF entry is created by the soft debug code to mark transitions to
+ 				 * managed code done during invokes.
+@@ -434,6 +440,8 @@
+ 			} else if (ext->kind == MONO_LMFEXT_INTERP_EXIT || ext->kind == MONO_LMFEXT_INTERP_EXIT_WITH_CTX) {
+ 				frame->type = FRAME_TYPE_INTERP_TO_MANAGED;
+ 				frame->interp_exit_data = ext->interp_exit_data;
++				if (G_UNLIKELY (mono_shepherd_k15_rows & 0x100))
++					mono_shepherd_k15_n [9]++;
+ 				if (ext->kind == MONO_LMFEXT_INTERP_EXIT_WITH_CTX) {
+ 					frame->type = FRAME_TYPE_INTERP_TO_MANAGED_WITH_CTX;
+ 					memcpy (new_ctx, &ext->ctx, sizeof (MonoContext));
+@@ -773,7 +781,7 @@
+ 		/* Process debugger invokes */
+ 		/* The DEBUGGER_INVOKE should be returned before the first interpreter frame for the invoke */
+ 		if (unwinder->last_frame_addr < (gpointer)(*lmf)) {
+-			if (((gsize)(*lmf)->previous_lmf) & 2) {
++			if ((((gsize)(*lmf)->previous_lmf) & 2) && !MONO_SHEPHERD_K15_IS_EXIT (*lmf)) {   /* (kit 15 interp: the two-word exit record has no kind) */
+ 				MonoLMFExt *ext = (MonoLMFExt*)(*lmf);
+ 				if (ext->kind == MONO_LMFEXT_DEBUGGER_INVOKE) {
+ 					*lmf = (MonoLMF *)(((gsize)(*lmf)->previous_lmf) & ~7);
+@@ -3481,7 +3489,10 @@
+ 	while (lmf && lmf != jit_tls->first_lmf) {
+ 		printf ("LMF: %p ", lmf);
+ 
+-		if (((gsize)lmf->previous_lmf) & 2) {
++		if (MONO_SHEPHERD_K15_IS_EXIT (lmf)) {   /* kit 15 interp: the two-word exit record */
++			printf ("interp exit (k15)\n");
++			lmf = (MonoLMF *)(((gsize)lmf->previous_lmf) & ~3);
++		} else if (((gsize)lmf->previous_lmf) & 2) {
+ 			MonoLMFExt *ext = (MonoLMFExt*)lmf;
+ 
+ 			switch (ext->kind) {

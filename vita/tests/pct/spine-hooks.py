@@ -30,7 +30,7 @@ def after_line(rel, pattern, name, critical=False, all_matches=False, hook=HOOK)
         out.append(l)
         if re.search(pattern, l) and (all_matches or n + already == 0):
             nxt = lines[i + 1] if i + 1 < len(lines) else ""
-            if "Diag.TestSpine." in nxt: already += 1; continue
+            if "Diag.TestSpine." in nxt or "K143Spine.After()" in nxt: already += 1; continue   # (kit 14.3 spine: the batch schedule's line sits right before the Mac-only hook)
             ind = re.match(r"\s*", l).group(0)
             if l.rstrip().endswith("{"): ind += "    "
             out.append(ind + hook); n += 1

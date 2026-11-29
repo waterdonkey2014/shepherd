@@ -287,10 +287,10 @@ static int build_program(prog *p, const char *name, const char *vs_src, const ch
 	p->u_lut1 = G.GetUniformLocation(p->id, "u_lut1_info");
 	p->u_lut2 = G.GetUniformLocation(p->id, "u_lut2_info");
 	G.UseProgram(p->id);
-	static const char *const su[5] = { "u_tex", "u_src", "u_layers", "u_lut1", "u_lut2" };
-	static const int unit[5] = { 0, 0, 1, 2, 3 };
+	static const char *const su[8] = { "u_tex", "u_src", "u_layers", "u_lut1", "u_lut2", "u_grab", "u_tex1", "u_tex2" };   /* (kit 14.2: + GlBackend.Build's u_grab, DrawGpuMeshTex's u_tex1 / u_tex2) */
+	static const int unit[8] = { 0, 0, 1, 2, 3, 1, 1, 2 };
 	int samplers = 0;
-	for (int k = 0; k < 5; k++) { GLint l = G.GetUniformLocation(p->id, su[k]); if (l >= 0) { G.Uniform1i(l, unit[k]); samplers++; } }
+	for (int k = 0; k < 8; k++) { GLint l = G.GetUniformLocation(p->id, su[k]); if (l >= 0) { G.Uniform1i(l, unit[k]); samplers++; } }
 	G.UseProgram(0);
 	const char *e = errs();
 	p->ok = 1;
@@ -408,6 +408,8 @@ static void set_blend(int b)
 		case BL_ADD_PREMUL: G.BlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE); break;
 		case BL_MOD: G.BlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_ONE); break;
 		case BL_MUL: G.BlendFuncSeparate(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE); break;
+		case BL_MUL2X: G.BlendFuncSeparate(GL_DST_COLOR, GL_SRC_COLOR, GL_ZERO, GL_ONE); break;          /* ShaderPolicy.Mul2x (composed) */
+		case BL_SCREEN: G.BlendFuncSeparate(GL_ONE_MINUS_DST_COLOR, GL_ONE, GL_ZERO, GL_ONE); break;     /* ShaderPolicy.Screen (composed) */
 		default: G.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
 		}
 	}
@@ -1506,6 +1508,10 @@ static void final_screen(progset *ps, int ok)
 
 static void diag_line(const char *l) { LOG("SHACCCG %s", l); }
 
+#ifdef GLTEST_BLENDPROBE
+#include "blendprobe.inc.c"
+#endif
+
 /* a dark-blue frame on the display between phases, so the screen never sits on stale content while the CPU reference runs */
 static void show_working(void)
 {
@@ -1525,6 +1531,13 @@ static void show_working(void)
 int main(void)
 {
 	plat_log_open();
+#ifdef GLTEST_BLENDPROBE
+	/* the hardware probes' header (ux0:data/shepherd-probes convention): probe, version, title, build; then the gltest's own lines */
+	LOG("PROBE gpu-blend");
+	LOG("VERSION 1.0 (kit 14.2 gpu: every GlBackend.SetBlend mode read back on vitaGL + the MOD grab path)");
+	LOG("TITLE_ID SHPP00007");
+	LOG("BUILD %s", GLTEST_BUILD);
+#endif
 	LOG("=== %s (build %s) ===", GLTEST_VERSION, GLTEST_BUILD);
 	plat_screen(1);
 	LOG("Shepherd GL Test: GlBackend's shaders + GL calls on vitaGL, checked pixel by pixel against a CPU reference. Synthetic data only.");
@@ -1603,6 +1616,22 @@ int main(void)
 	mem_sample("after fixtures");
 
 	test_orientation(&ps);
+#ifdef GLTEST_BLENDPROBE
+	{   /* kit 14.2 gpu: the blend probe only (src/blendprobe.inc.c), then the probe's last lines and its own exit */
+		int pr = run_blend_probe(&ps);
+		mem_sample("end");
+		char cl2[200];
+		plat_clocks_str(cl2, sizeof cl2);
+		LOG("CLK end %s", cl2);
+		LOG("SUMMARY gltest checks pass=%d warn=%d fail=%d (table, compile, orientation; the blend answers are the RESULT lines)", n_pass, n_warn, n_fail);
+		LOG("DONE the screen is now %s (GREEN = every blend mode and the MOD grab path within 1 level) with a white bar at the top; it closes by itself in about 30 s (or press X, O or START)",
+		    g_bp_green ? "GREEN" : "RED");
+		LOG("%s", pr && n_fail == 0 ? "PASS" : n_fail ? "FAIL a gltest check failed (table / compile / orientation: see its FAIL lines)" : "FAIL the readback calibration or the negative control did not hold (see the CASE lines)");
+		final_screen(&ps, g_bp_green);
+		plat_exit(0);
+		return 0;
+	}
+#endif
 	run_correctness(&ps);
 	mem_sample("after correctness");
 	test_perf(&ps);

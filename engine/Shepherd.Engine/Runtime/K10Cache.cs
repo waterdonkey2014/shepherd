@@ -153,7 +153,7 @@ public static class K10Cache
         bool runnable = false;
         for (int i = 0; i < _qn && !runnable; i++) { var c = _q[(_qh + i) % _q.Length]; runnable = !c.Write || _window || _forced; }
         if (!runnable) return;
-        _thread = new Thread(Loop, 128 * 1024) { IsBackground = true, Name = "shepherd-cache", Priority = ThreadPriority.BelowNormal };
+        _thread = new Thread(Loop, ThreadStacks.Helper) { IsBackground = true, Name = "shepherd-cache", Priority = ThreadPriority.BelowNormal };   // (kit 14.3 mem: 128 KiB = kit 14.2's; the test set SHEPHERD_STACKS=k143 = 64)
         Starts++;
         _thread.Start();
     }

@@ -26,8 +26,35 @@ Negative control: `piccheck.py selftest` -- with the SAME verdict as `run` (the 
 24 px across, moved 16 px down, recoloured and blanked must FAIL. `--no-align` turns the alignment check off (the selftest must then FAIL:
 the check of the check).
 
+Pattern check (kit 14.1 looks): block-averaged colour cannot see HOW a colour is made -- a one-pixel diagonal hatch of tan and mint and a
+random grain of the same two colours average to the same cell colour (the crowd of kit 14: clean hatch lines where the PC has grain over the
+hatch, and orange / mint outlines the PC does not have). `pattern` compares, per region, at the frames' OWN resolution (no scaling: a grain is a
+per-pixel thing, and a scaled frame loses it):
+  pal    = the colour composition: the reference region's own colour mix (its commonest colours, up to 12) as the bins, every pixel of both
+           regions to the nearest (CIELAB; farther than 25 dE = "other"), half the L1 distance between the two share lists, in % (0 = the same
+           mix; a capture's colour levels a few off the palette's still land in the same bins)
+  grain  = % of the region's pixels that differ (> 24 levels in a channel) from all 8 of their neighbours: isolated dots
+  hatch  = % of the region's edge pixels (pixels that differ from an axis neighbour) that equal (<= 8 levels) both neighbours along one diagonal:
+           one-pixel diagonal lines
+A region PASSes when pal <= --pal (default 25) and the grain is not off (more than 0.1 points apart AND outside half to twice the
+reference's: a region with little grain must still keep it; --grain G = an absolute tolerance instead) and |hatch - the reference's| <=
+--hatch (default 10 points). --native compares two frames of the same size as they are (e.g. the PC capture at 1920x1080 and a Mac shot made
+at that size with SHEPHERD_K141_SCREEN=1920x1080; regions are still given in Vita pixels and mapped onto the frame); without it the PC frame is
+brought to 960x544 as for `compare`. Negative control: `pattern-selftest REF.png --region ...` builds, from the reference region's own pixels,
+a HATCH-ONLY version (its colours in one-pixel diagonal lines) and a GRAIN-ONLY version (the same colours placed at random): both have the
+reference's colour mix and block-average colour (so `compare` passes them), and the pattern check must FAIL each where the reference has the
+other pattern; a GRAIN-REMOVED version (each isolated dot replaced by the median of its 8 neighbours, everything else kept) must FAIL on the
+grain wherever the reference has any (> 0.1 %); identity must PASS with 0.
+
+Frame series: `series A_DIR B_DIR` compares every f<frame>.png the two shot folders share (two Mac runs, a Mac run and a device run's shots made
+with the same SHEPHERD_SHOT_FRAMES, a probe series), frame by frame, with the cell dE (and the pattern numbers with --pattern): per frame mean /
+p90 / far, the worst frame, the frames over the threshold. No frame in common = NOT COMPARED (FAIL).
+
 Usage:
   piccheck.py compare PC.png MAC.png [--threshold T] [--region name=x,y,w,h[:T]]... [--out DIR] [--label L] [--no-align]
+  piccheck.py pattern REF.png PIC.png --region name=x,y,w,h... [--native] [--pal P] [--grain G] [--hatch H] [--out DIR]
+  piccheck.py pattern-selftest REF.png --region name=x,y,w,h... [--native]
+  piccheck.py series A_DIR B_DIR [--frames a-b] [--threshold T] [--region name=x,y,w,h[:T]]... [--pattern] [--report FILE]
   piccheck.py run MANIFEST.tsv --pc-dir DIR --runs DIR [--arm NAME=RUNDIR]... [--out DIR] [--report FILE] [--no-align]
   piccheck.py selftest IMAGE.png [--manifest MANIFEST.tsv --screen NAME] [--no-align]
 
@@ -262,6 +289,232 @@ def cmd_selftest(a):
     return 0 if fails == 0 else 1
 
 
+# ---------------- kit 14.1 looks: the pattern check and the frame series ----------------
+
+PAT_DIFF, PAT_SAME = 24, 8   # levels: "differs" (an isolated dot / an edge) and "equals" (along a hatch line)
+
+
+def load_native(path):
+    """A frame as it is (RGB), the PC capture's 44 px window bar dropped."""
+    im = Image.open(path).convert('RGB')
+    if im.size == (1920, 1124):
+        im = im.crop((0, 44, 1920, 1124))
+    return np.asarray(im)
+
+
+def vita_box(x, y, w, h, fw, fh):
+    """A region in Vita pixels (960x544, the PC frame's vertical field kept and centre-cropped) on a frame of fw x fh (16:9 or the Vita's own)."""
+    if (fw, fh) == (W, H):
+        return x, y, w, h
+    s = fh / H; sw = round(fw / s); x0 = (sw - W) // 2   # the Vita picture's column 0 in the frame scaled to 544 rows
+    return int(round((x + x0) * s)), int(round(y * s)), int(round(w * s)), int(round(h * s))
+
+
+def pattern_stats(rgb):
+    """grain %, hatch %, edges % of one region (an RGB array)."""
+    a = rgb.astype(np.int32)
+    p = np.pad(a, ((1, 1), (1, 1), (0, 0)), mode='edge')
+    c = p[1:-1, 1:-1]
+    def nb(dy, dx): return p[1 + dy:p.shape[0] - 1 + dy, 1 + dx:p.shape[1] - 1 + dx]
+    diff = lambda b: np.abs(c - b).max(axis=-1)
+    d8 = [diff(nb(dy, dx)) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx]
+    isolated = np.all(np.stack(d8) > PAT_DIFF, axis=0)
+    edge = (diff(nb(0, 1)) > PAT_DIFF) | (diff(nb(1, 0)) > PAT_DIFF) | (diff(nb(0, -1)) > PAT_DIFF) | (diff(nb(-1, 0)) > PAT_DIFF)
+    line = ((diff(nb(-1, 1)) <= PAT_SAME) & (diff(nb(1, -1)) <= PAT_SAME)) | ((diff(nb(-1, -1)) <= PAT_SAME) & (diff(nb(1, 1)) <= PAT_SAME))
+    n = isolated.size
+    return dict(grain=100.0 * isolated.sum() / n, hatch=100.0 * (edge & line).sum() / max(edge.sum(), 1), edges=100.0 * edge.sum() / n)
+
+
+PAL_DE = 25.0   # dE: a pixel farther than this from every colour of the reference's mix counts as "other"
+
+
+def ref_palette(rgb, cover=0.97, kmax=12):
+    """The reference region's colour mix: its commonest colours (8-level bins, merged while within 6 dE), up to kmax or `cover` of the pixels, in Lab."""
+    a = rgb.reshape(-1, 3).astype(np.int32); key = (a // 8); k = key[:, 0] * 1024 + key[:, 1] * 32 + key[:, 2]
+    vals, inv, cnt = np.unique(k, return_inverse=True, return_counts=True)
+    order = np.argsort(-cnt); cols = []; got = 0
+    for i in order:
+        m = a[inv == i].mean(axis=0) / 255.0; L = lab(m[None, :])[0]
+        if all(np.sqrt(((L - c) ** 2).sum()) > 6 for c in cols): cols.append(L)
+        got += cnt[i]
+        if len(cols) >= kmax or got >= cover * len(a): break
+    return np.array(cols)
+
+
+def shares(rgb, pal):
+    L = lab(rgb.reshape(-1, 3).astype(np.float64) / 255.0)
+    d = np.sqrt(((L[:, None, :] - pal[None, :, :]) ** 2).sum(-1)); j = d.argmin(1); far = d.min(1) > PAL_DE
+    sh = np.bincount(np.where(far, len(pal), j), minlength=len(pal) + 1).astype(np.float64)
+    return sh / max(sh.sum(), 1)
+
+
+GRAIN_FLOOR = 0.1   # points: two grain figures closer than this are the same (both ~none); kit 14.1 fix: was 0.5, which let a region with
+                    # 0.5 % grain pass with none at all (the PC title's back rows 0.52 % vs a grainless picture 0.06 %)
+
+
+def grain_bad(g_ref, g_pic):
+    """Grain differs: more than GRAIN_FLOOR points apart AND outside half / twice the reference's."""
+    return abs(g_pic - g_ref) > GRAIN_FLOOR and (g_pic < 0.5 * g_ref or g_pic > 2.0 * g_ref)
+
+
+def pattern_compare(ref, pic, regions, pal_t=25.0, grain_t=None, hatch_t=10.0):
+    """Per region: (name, pal %, ref grain, pic grain, ref hatch, pic hatch, ok, why). Both frames the same size. grain_t: None = grain_bad's rule,
+    else an absolute tolerance in points."""
+    if ref.shape != pic.shape:
+        raise ValueError(f"frames of different sizes: {ref.shape[1]}x{ref.shape[0]} vs {pic.shape[1]}x{pic.shape[0]}")
+    fh, fw = ref.shape[:2]; out = []
+    for (name, x, y, w, h, t) in regions:
+        if name.startswith('!'):
+            continue
+        X, Y, Wd, Hd = vita_box(x, y, w, h, fw, fh)
+        ra, rb = ref[Y:Y + Hd, X:X + Wd], pic[Y:Y + Hd, X:X + Wd]
+        A, B = pattern_stats(ra), pattern_stats(rb)
+        pal_cols = ref_palette(ra)
+        pal = 50.0 * np.abs(shares(ra, pal_cols) - shares(rb, pal_cols)).sum()
+        gb = grain_bad(A['grain'], B['grain']) if grain_t is None else abs(B['grain'] - A['grain']) > grain_t
+        why = ([f"pal {pal:.1f} > {pal_t:g}"] if pal > pal_t else []) + ([f"grain {B['grain']:.2f} vs {A['grain']:.2f}"] if gb else []) \
+            + ([f"hatch {B['hatch']:.1f} vs {A['hatch']:.1f}"] if abs(B['hatch'] - A['hatch']) > hatch_t else [])
+        out.append((name, pal, A['grain'], B['grain'], A['hatch'], B['hatch'], not why, why))
+    return out
+
+
+def load_pair(ref_path, pic_path, native):
+    if native:
+        return load_native(ref_path), load_native(pic_path)
+    ref = load_pc(ref_path) if Image.open(ref_path).size != (W, H) else load_mac(ref_path)
+    pic = load_pc(pic_path) if Image.open(pic_path).size != (W, H) else load_mac(pic_path)
+    return ref, pic
+
+
+def fmt_pat(r):
+    name, pal, ga, gb, ha, hb, ok, why = r
+    return f"{name}: pal {pal:.1f} %, grain {gb:.2f} % (ref {ga:.2f}), hatch {hb:.1f} % (ref {ha:.1f}) -> {'PASS' if ok else 'FAIL (' + '; '.join(why) + ')'}"
+
+
+def cmd_pattern(a):
+    regions = parse_regions(';'.join(a.region or []))
+    if not regions:
+        print("NOT COMPARED: no --region"); return 2
+    try:
+        ref, pic = load_pair(a.ref, a.pic, a.native)
+        rs = pattern_compare(ref, pic, regions, a.pal, a.grain, a.hatch)
+    except Exception as e:
+        print(f"NOT COMPARED: {e}"); return 2
+    if not rs:
+        print("NOT COMPARED: only excluded regions"); return 2
+    for r in rs: print("  " + fmt_pat(r))
+    if a.out:
+        os.makedirs(a.out, exist_ok=True); fh, fw = ref.shape[:2]
+        for (name, x, y, w, h, t) in regions:
+            if name.startswith('!'): continue
+            X, Y, Wd, Hd = vita_box(x, y, w, h, fw, fh)
+            Image.fromarray(np.concatenate([ref[Y:Y + Hd, X:X + Wd], pic[Y:Y + Hd, X:X + Wd]], axis=1)).save(os.path.join(a.out, f"pattern-{name}.png"))
+    ok = all(r[6] for r in rs)
+    print(f"RESULT: {'PASS' if ok else 'FAIL'} ({len(rs)} region(s))")
+    return 0 if ok else 1
+
+
+def synth(region, kind, seed=1234):
+    """The region's own pixels rearranged: 'hatch' = its two commonest colours (by 16-level bins) in one-pixel 45-degree lines at the share of the
+    second; 'grain' = the same pixels placed at random (a permutation: the exact colour mix); 'nograin' = the region with every isolated dot (the
+    grain measure's own pixels) replaced by the per-channel median of its 8 neighbours, every other pixel as it is."""
+    h, w = region.shape[:2]
+    if kind == 'nograin':
+        a = region.astype(np.int32); p = np.pad(a, ((1, 1), (1, 1), (0, 0)), mode='edge')
+        nbs = np.stack([p[1 + dy:p.shape[0] - 1 + dy, 1 + dx:p.shape[1] - 1 + dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx])
+        iso = np.all(np.abs(nbs - a[None]).max(axis=-1) > PAT_DIFF, axis=0)
+        out = a.copy(); out[iso] = np.median(nbs, axis=0)[iso]
+        return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+    if kind == 'grain':
+        flat = region.reshape(-1, 3).copy(); np.random.default_rng(seed).shuffle(flat); return flat.reshape(h, w, 3)
+    q = (region.astype(np.int32) // 16); key = q[..., 0] * 256 + q[..., 1] * 16 + q[..., 2]
+    vals, cnt = np.unique(key, return_counts=True); order = np.argsort(-cnt)
+    c0 = region[key == vals[order[0]]].mean(axis=0); c1 = region[key == vals[order[1]]].mean(axis=0) if len(order) > 1 else c0
+    share = cnt[order[1]] / max(cnt[order[0]] + cnt[order[1]], 1) if len(order) > 1 else 0.0
+    period = max(2, int(round(1 / max(share, 1e-3))))
+    yy, xx = np.mgrid[0:h, 0:w]
+    out = np.empty((h, w, 3)); on = ((xx + yy) % period) == 0
+    out[...] = c0; out[on] = c1
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def cmd_pattern_selftest(a):
+    regions = [r for r in parse_regions(';'.join(a.region or [])) if not r[0].startswith('!')]
+    if not regions:
+        print("NOT COMPARED: no --region"); return 2
+    ref = load_native(a.ref) if a.native else (load_pc(a.ref) if Image.open(a.ref).size != (W, H) else load_mac(a.ref))
+    fh, fw = ref.shape[:2]; fails = 0
+    for (name, x, y, w, h, t) in regions:
+        X, Y, Wd, Hd = vita_box(x, y, w, h, fw, fh); reg = ref[Y:Y + Hd, X:X + Wd]
+        st = pattern_stats(reg)
+        print(f"region {name} ({Wd}x{Hd} px): grain {st['grain']:.1f} %, hatch {st['hatch']:.1f} %, edges {st['edges']:.1f} %")
+        same = pattern_compare(ref, ref, [(name, x, y, w, h, None)])[0]
+        good = same[6] and same[1] == 0
+        print(f"  identity: {fmt_pat(same)} (must PASS with pal 0: {'ok' if good else 'NOT ok'})"); fails += 0 if good else 1
+        alt = ref.copy(); alt[Y:Y + Hd, X:X + Wd] = reg[..., ::-1]
+        r = pattern_compare(ref, alt, [(name, x, y, w, h, None)])[0]
+        print(f"  negative control, recoloured (channels swapped): {fmt_pat(r)} -> {'FAILS as it must' if not r[6] else 'PASSED: the check is too weak'}"); fails += 0 if not r[6] else 1
+        for kind in ('hatch', 'grain', 'nograin'):
+            alt = ref.copy(); alt[Y:Y + Hd, X:X + Wd] = synth(reg, kind)
+            r = pattern_compare(ref, alt, [(name, x, y, w, h, None)])[0]
+            cm = np.sqrt(((lab(alt[Y:Y + Hd, X:X + Wd].reshape(-1, 3).mean(0) / 255.0) - lab(reg.reshape(-1, 3).mean(0) / 255.0)) ** 2).sum())
+            other = 'hatch' if kind == 'grain' else 'grain'
+            must = (st['grain'] > GRAIN_FLOOR) if other == 'grain' else (st['hatch'] > 10.0)   # the reference has the pattern this version lacks
+            res = 'FAILS as it must' if (must and not r[6]) else ('PASSED: the check is too weak' if must else ('fails' if not r[6] else 'passes') + f" (the reference has no {other} to miss: not a control here)")
+            lbl = 'grain removed' if kind == 'nograin' else kind + '-only'
+            print(f"  negative control, {lbl} (region mean colour dE {cm:.2f}: the block colour check cannot see it): {fmt_pat(r)} -> {res}")
+            fails += 1 if (must and r[6]) else 0
+    print(f"RESULT: {'PASS' if fails == 0 else f'FAIL ({fails})'}")
+    return 0 if fails == 0 else 1
+
+
+def frame_files(d):
+    import re
+    out = {}
+    for f in os.listdir(d):
+        m = re.fullmatch(r'f(\d+)\.png', f)
+        if m: out[int(m.group(1))] = os.path.join(d, f)
+    return out
+
+
+def to_vita(rgb):
+    if rgb.shape[:2] == (H, W): return rgb
+    return np.asarray(Image.fromarray(rgb).resize((W, H), Image.BOX))
+
+
+def cmd_series(a):
+    A, B = frame_files(a.a), frame_files(a.b)
+    common = sorted(set(A) & set(B))
+    if a.frames:
+        lo, hi = (int(v) for v in a.frames.split('-')); common = [f for f in common if lo <= f <= hi]
+    regions = parse_regions(';'.join(a.region or []))
+    if not common:
+        print(f"NOT COMPARED: no frame in common ({len(A)} / {len(B)} shots)"); return 2
+    lines = [f"| frame | whole (dE) | regions | {'pattern | ' if a.pattern else ''}verdict |", "|---|---|---|" + ("---|" if a.pattern else "") + "---|"]
+    bad, worst = [], None
+    for f in common:
+        try:
+            x, y = load_native(A[f]), load_native(B[f])
+            if x.shape != y.shape: raise ValueError(f"sizes differ: {x.shape[1]}x{x.shape[0]} vs {y.shape[1]}x{y.shape[0]}")
+            vx, vy = to_vita(x), to_vita(y)
+            ok, s, rs, al, d = evaluate(vx, vy, a.threshold, regions, use_align=False)
+            pat = pattern_compare(x, y, [r for r in regions if not r[0].startswith('!')]) if a.pattern and regions else []
+            ok = ok and all(r[6] for r in pat)
+        except Exception as e:
+            lines.append(f"| {f} | NOT COMPARED: {e} | | {'| ' if a.pattern else ''}FAIL |"); bad.append(f); continue
+        if worst is None or s['mean'] > worst[1]: worst = (f, s['mean'])
+        if not ok: bad.append(f)
+        rt = "; ".join(f"{r['name']} {r['mean']:.1f}" + (f" (<= {r['t']:g})" if r['t'] is not None else "") for r in rs)
+        pt = "; ".join(f"{r[0]} pal {r[1]:.0f} grain {r[3]:.1f}/{r[2]:.1f} hatch {r[5]:.0f}/{r[4]:.0f}" for r in pat)
+        lines.append(f"| {f} | {fmt(s)} | {rt} | {pt + ' | ' if a.pattern else ''}{'PASS' if ok else 'FAIL'} |")
+    rep = "\n".join(lines) + f"\n\n{len(common)} frame(s) compared ({a.a} vs {a.b}); worst f{worst[0] if worst else '-'} mean {worst[1] if worst else 0:.2f}; " \
+        + (f"over the rule: {len(bad)} ({', '.join(str(b) for b in bad[:12])}{' ...' if len(bad) > 12 else ''})" if bad else "every frame within the rule") \
+        + f"\nRESULT: {'PASS' if not bad else f'FAIL ({len(bad)})'}\n"
+    if a.report: open(a.report, 'w', encoding='utf-8').write(rep)
+    print(rep)
+    return 0 if not bad else 1
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest='cmd', required=True)
@@ -270,8 +523,13 @@ def main():
     r = sp.add_parser('run'); r.add_argument('manifest'); r.add_argument('--pc-dir', required=True); r.add_argument('--runs', default='.')
     r.add_argument('--arm', action='append'); r.add_argument('--out'); r.add_argument('--report'); r.add_argument('--no-align', action='store_true')
     t = sp.add_parser('selftest'); t.add_argument('image'); t.add_argument('--manifest'); t.add_argument('--screen'); t.add_argument('--no-align', action='store_true')
+    q = sp.add_parser('pattern'); q.add_argument('ref'); q.add_argument('pic'); q.add_argument('--region', action='append'); q.add_argument('--native', action='store_true')
+    q.add_argument('--pal', type=float, default=25.0); q.add_argument('--grain', type=float, default=None); q.add_argument('--hatch', type=float, default=10.0); q.add_argument('--out')
+    qs = sp.add_parser('pattern-selftest'); qs.add_argument('ref'); qs.add_argument('--region', action='append'); qs.add_argument('--native', action='store_true')
+    se = sp.add_parser('series'); se.add_argument('a'); se.add_argument('b'); se.add_argument('--frames'); se.add_argument('--threshold', type=float, default=2.0)
+    se.add_argument('--region', action='append'); se.add_argument('--pattern', action='store_true'); se.add_argument('--report')
     a = p.parse_args()
-    return {'compare': cmd_compare, 'run': cmd_run, 'selftest': cmd_selftest}[a.cmd](a)
+    return {'compare': cmd_compare, 'run': cmd_run, 'selftest': cmd_selftest, 'pattern': cmd_pattern, 'pattern-selftest': cmd_pattern_selftest, 'series': cmd_series}[a.cmd](a)
 
 
 if __name__ == '__main__':

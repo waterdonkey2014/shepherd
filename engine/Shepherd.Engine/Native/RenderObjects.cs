@@ -9,7 +9,11 @@ public sealed class NMesh : NObj
     /// keeps no extra array.</summary>
     public Vector4[] Tan;
     public List<int[]> Sub = new() { Array.Empty<int>() }; public List<int> SubTopology = new() { 0 };
-    public Bounds Bounds; public bool BoundsSet; public int Version;
+    public Bounds Bounds; public bool BoundsSet;
+    /// <summary>Runtime/UiLend.cs: the channels whose current array a canvas renderer holds too (bits Pos 1, Col 2, Uv0 4, Tan 8): the
+    /// channel setter never writes such an array in place. Declared beside BoundsSet: the two share one word, the record's size is unchanged.</summary>
+    internal byte Lent;
+    public int Version;
     /// <summary>Polish round 2: SceneRenderer's frustum-culling box, the min/max of Pos as of Version CullVer (vertex data, not the
     /// game-settable Bounds: never culls something that has vertices on screen).</summary>
     internal int CullVer = int.MinValue; internal Vector3 CullMin, CullMax;
@@ -56,6 +60,11 @@ public sealed class NTexture : NObj
     /// <summary>SceneRenderer.Handle's upload cache (stage 2: was a dictionary keyed by (texture, sdf)): the backend handle and the
     /// Version it was uploaded at, for the plain and the SDF upload.</summary>
     internal IntPtr CacheH, CacheHSdf; internal int CacheV, CacheVSdf; internal bool Cached, CachedSdf;
+    /// <summary>Kit 14.1 texmem (Render/K141TexMem.cs): the last frame a draw asked for this texture's handle (SceneRenderer.Handle / TryHandle),
+    /// the frame and scene of its first pack upload, how often its GPU copy was released / made again, whether it is in the tracked list, which
+    /// copies (plain / SDF) row A released and the pack source + Version they were made from (their next upload comes from that source).</summary>
+    internal int TmDrawn = int.MinValue, TmUpFrame = -1, TmReleases, TmReuploads, TmVer; internal string TmUpScene; internal bool TmTracked, TmRelP, TmRelS;
+    internal Shepherd.Assets.TextureDecoder.TextureSource TmSrc;
 }
 
 public sealed class NShader : NObj
@@ -72,6 +81,12 @@ public sealed class NMaterial : NObj
     /// <summary>menu-speed: what the UI pass read from this material during its pass number UiPass (no game code runs during a pass, so
     /// P is constant within it): _ColorMask == 0, _Color, _MainTex (read when first needed) and the shader info.</summary>
     internal int UiPass; internal bool UiCm0, UiHasColor, UiTexRead; internal Color UiColor; internal NTexture UiTex; internal object UiSh;
+    /// <summary>Kit 14.4 render (Render/K144Render.cs): the material's version -- moved by every engine write to <see cref="P"/>, <see cref="Keywords"/> or
+    /// <see cref="Shader"/> after the material is made (RenderIcalls: the Material setters, keywords, CopyPropertiesFromMaterial, set_shader; the loader
+    /// and CreateWithMaterial fill a new material before anything reads it). Equal versions = the same properties, keywords and shader.</summary>
+    public int PVer;
+    /// <summary>Kit 14.4 render: the owner-local lit model's own per-material slot (its kept answers; opaque to the engine, never read by it).</summary>
+    public object LitMemo;
 }
 
 public sealed class NSprite : NObj

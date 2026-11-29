@@ -32,12 +32,25 @@
   <PropertyGroup Condition="'$(ShepherdK8)' == '0'">
     <DefineConstants>$(DefineConstants);SHEPHERD_NO_K8</DefineConstants>
   </PropertyGroup>
+  <!-- Device kit 14.2, track apps (vita/notes/kit14-2-apps.md): -p:ShepherdK8Video=1 with -p:ShepherdK8=0 (vita/shepherd/build.sh
+       SHEPHERD_K142_VIDEO_CODE=1, the eboot play apps' default) keeps the kit #8 REAL VIDEO (Runtime/K8Video.cs and its backend / video-update
+       hooks) and leaves the rest of kit #8's engine side out (the preload, the learning cache's read maps). The video sites test
+       SHEPHERD_NO_K8VIDEO, defined in exactly the builds that leave the video out: ShepherdK8=0 without ShepherdK8Video=1 = kit 14.1's
+       eboot engine image. Without ShepherdK8=0 (the launchers, the Mac) everything is in, as before. -->
+  <PropertyGroup Condition="'$(ShepherdK8)' == '0' And '$(ShepherdK8Video)' != '1'">
+    <DefineConstants>$(DefineConstants);SHEPHERD_NO_K8VIDEO</DefineConstants>
+  </PropertyGroup>
   <!-- Device kit #11, track walk (vita/notes/kit11-walk.md, review fix): -p:ShepherdK11Records=0 (vita/shepherd/build.sh SHEPHERD_K11_RECORDS=0)
        = the build switch back to kit #10's engine records (compile symbol SHEPHERD_K10_RECORDS: NObj / NGameObject / NBehaviour / NMono /
        NTransform / NCanvasRenderer and Shepherd.Assets' ObjectInfo in kit #10's layouts, no side tables). A field layout is fixed when Mono
        loads the class, so the records diet has no env-file switch. Default: the kit #11 layouts. -->
   <PropertyGroup Condition="'$(ShepherdK11Records)' == '0'">
     <DefineConstants>$(DefineConstants);SHEPHERD_K10_RECORDS</DefineConstants>
+  </PropertyGroup>
+  <!-- Kit 14.4 mem (vita/notes/kit14-4-mem.md): -p:ShepherdK144Memo=0 (vita/shepherd/build.sh SHEPHERD_K144_MEMO_CODE=0) = the build switch back
+       to kit 14.3's transform memo (compile symbol SHEPHERD_K144_MEMO1: one 368-byte object, no cold part). A class layout has no env switch. -->
+  <PropertyGroup Condition="'$(ShepherdK144Memo)' == '0'">
+    <DefineConstants>$(DefineConstants);SHEPHERD_K144_MEMO1</DefineConstants>
   </PropertyGroup>
   <!-- Device kit #12, track walkb (vita/notes/kit12-walkb.md, review fix): -p:ShepherdK12TocCode=0 (vita/shepherd/build.sh SHEPHERD_K12_TOC_CODE=0)
        = the build switch back to kit #11's index entries (compile symbol SHEPHERD_K11_TOC: Shepherd.Assets' ObjectInfo a class again, one object
@@ -74,7 +87,27 @@
     <DefineConstants>$(DefineConstants);SHEPHERD_NO_K14SMALL</DefineConstants>
   </PropertyGroup>
   <ItemGroup Condition="'$(ShepherdK14Small)' == '0'">
-    <Compile Remove="Runtime/K14Catalog.cs" />
+    <Compile Remove="Runtime/K14Catalog.cs;Runtime/K14Catalog.K143.cs" />
+  </ItemGroup>
+  <!-- Device kit 14.4, track boot (vita/notes/kit14-4-boot.md, fix round): -p:ShepherdK144Boot=0 (vita/shepherd/build.sh SHEPHERD_K144_BOOT_CODE=0;
+       the default of the menu app SHPD00011 only) = the track's engine code left out (Runtime/IcallTableCache.File.cs, Runtime/K14Catalog.K144.cs and
+       their calls, compile symbol SHEPHERD_NO_K144BOOT): kit 14.3's registry and catalog check (the env switches keep the code; the host's rows c / d
+       are C and stay). Default: compiled in. -->
+  <PropertyGroup Condition="'$(ShepherdK144Boot)' == '0'">
+    <DefineConstants>$(DefineConstants);SHEPHERD_NO_K144BOOT</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(ShepherdK144Boot)' == '0'">
+    <Compile Remove="Runtime/IcallTableCache.File.cs;Runtime/K14Catalog.K144.cs" />
+  </ItemGroup>
+  <!-- Device kit 14.4, track cprep (vita/notes/kit14-4-cprep.md): -p:ShepherdK144CPrep=0 (vita/shepherd/build.sh SHEPHERD_K144_CPREP_CODE=0, and
+       every build without the GL host: it has no k144_cprep.o to answer the calls) = the native drawing prep's managed side left out
+       (Render/SceneRenderer.K144CPrep.cs, Native/K144Off.cs and every hook, compile symbol SHEPHERD_NO_K144CPREP): kit 14.3's methods and
+       eboot span there (the env switch SHEPHERD_K144_CPREP=0 turns the row off but keeps the code). Default: compiled in. -->
+  <PropertyGroup Condition="'$(ShepherdK144CPrep)' == '0'">
+    <DefineConstants>$(DefineConstants);SHEPHERD_NO_K144CPREP</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(ShepherdK144CPrep)' == '0'">
+    <Compile Remove="Render/SceneRenderer.K144CPrep.cs;Native/K144Off.cs" />
   </ItemGroup>
   <ItemGroup>
     <Reference Include="$(MSBuildThisFileDirectory)../../runtime/Managed/UnityEngine.*.dll"><Private>false</Private></Reference>
@@ -96,4 +129,9 @@
     <!-- V4 part 2 GL backend: GLSL ES 1.00 shader bodies (Render/Shaders), embedded; SHEPHERD_GL_SHADERS=<dir> overrides at run time -->
     <EmbeddedResource Include="Render/Shaders/*.vert;Render/Shaders/*.frag" LogicalName="Shepherd.Shaders.%(Filename)%(Extension)" />
   </ItemGroup>
+  <!-- device kit 14.4, track ahead (vita/notes/kit14-4-ahead.md): -p:ShepherdK144Ahead=0 (a global property, as ShepherdEboot; vita/shepherd/build.sh
+       SHEPHERD_K144_AHEAD_CODE=0) leaves out the route's trees decoded ahead (VitaPackAhead.cs, Runtime/K144Ahead.cs and their hooks): kit 14.3's code. -->
+  <PropertyGroup Condition="'$(ShepherdK144Ahead)' == '0'">
+    <DefineConstants>$(DefineConstants);SHEPHERD_NO_K144AHEAD</DefineConstants>
+  </PropertyGroup>
 </Project>

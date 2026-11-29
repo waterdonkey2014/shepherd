@@ -180,13 +180,23 @@ static void k12_names_prepare (void)
 		off += zl;
 	}
 	free (data);
-	/* bottom centre, between the ring (bottom-left) and the corner icon (bottom-right): one line each, stacked up from the ring's baseline */
-	int y = 544 - 11 - (int) total_h;
+	/* bottom centre, between the ring (bottom-left) and the corner icon (bottom-right): one line each, stacked up from the ring's baseline.
+	 * Kit 15.1 (owner 27 Nov: "raise those plugins a little off the bottom of the screen"): the block's bottom 24 px above the screen's edge
+	 * (kit 12-15: 11) and 2 px between the lines (0). SHEPHERD_K151_PLUGINS_MARGIN=<px> / SHEPHERD_K151_PLUGINS_GAP=<px> set them (11 / 0 =
+	 * kit 15's place). */
+	const char *em = getenv ("SHEPHERD_K151_PLUGINS_MARGIN"), *eg = getenv ("SHEPHERD_K151_PLUGINS_GAP");
+	int margin = em && *em ? atoi (em) : 24, gap = eg && *eg ? atoi (eg) : 2, lines = 0;
+	if (margin < 0 || margin > 200) margin = 24;
+	if (gap < 0 || gap > 16) gap = 2;
+	for (int k = 0; k < K12P_N; k++)
+		if (n->show [k] && n->px [k]) lines++;
+	int y = 544 - margin - (int) total_h - gap * (lines > 1 ? lines - 1 : 0);
 	for (int k = 0; k < K12P_N; k++) {
 		if (!n->show [k] || !n->px [k]) continue;
-		n->x [k] = (960 - (int) n->w [k]) / 2; n->y [k] = y; y += (int) n->h [k];
+		n->x [k] = (960 - (int) n->w [k]) / 2; n->y [k] = y; y += (int) n->h [k] + gap;
 		n->on = 1;
 	}
+	if (n->on) LOG ("K12 plugins: %d line(s), the block's bottom %d px above the screen's edge, %d px between lines (SHEPHERD_K151_PLUGINS_MARGIN / _GAP; 11 / 0 = kit 15)", lines, margin, gap);
 	LOG ("K12 plugins: %s", n->on ? "the missing names drawn bottom centre over the loading screen (the loading text's own font)" : "no picture for the missing names in the card's file");
 }
 /* the boot screen's thread, before the next picture's rectangles go into buffer bi: the pixels the names covered in it put back, so the buffer
@@ -233,6 +243,14 @@ static void k12_names_draw (unsigned char *fb, unsigned bi)
 
 /* ---------------------------------------------------------------- the boot sequence: decided when the loading screen starts */
 #define K12_SEQ_SET_DIR DIR_ "/data/video/boot-seq"
+/* the boot sequence's set with the corner icon rebalanced (smaller, in the ring's red, centred on the ring's line as its mirror) is a set of
+ * its own in data/video/boot-seq-k151/ (owner-local, made on the Mac by bootscreen_compose.py; the older set, data/video/boot-seq/, stays on
+ * the card beside it). The sequence takes the new set when its SET.txt is usable and marked 'rings drawn' (the rule the older set has), else
+ * the older set as before. SHEPHERD_K151_BOOTICON=0 = the older set (no read of the new one). Only the folder changes: the screen, the
+ * crossfade and their checks read the folder chosen here. The measurements and the history: vita/notes/kit15-1-bootlooks.md. */
+#define K151_SEQ_SET_DIR DIR_ "/data/video/boot-seq-k151"
+static char g_k151_icon_why [120];
+static int k151_icon_on (void) { const char *e = getenv ("SHEPHERD_K151_BOOTICON"); return !(e && !strcmp (e, "0")); }
 /* k10_bootscreen_start, first: 1 = the sequence holds the loading screen in this start (the screen is asked for, from the boot-seq set if any) */
 static int k12_seq_decide (void)
 {
@@ -243,7 +261,8 @@ static int k12_seq_decide (void)
 	if (so && !strcmp (so, "1")) snprintf (g_k12_seq_why, sizeof g_k12_seq_why, "SHEPHERD_STRICT_ORIGINAL=1 keeps the game's own order");
 	else if (!l) snprintf (g_k12_seq_why, sizeof g_k12_seq_why, "no launcher in this app (an eboot app: kit #11's boot)");
 	else if (!l->k12_seq) snprintf (g_k12_seq_why, sizeof g_k12_seq_why, "the launcher did not run the sequence (its K8 L lines say why)");
-	else if (l->k12_clip2_state != 2 && l->k12_clip2_state != 3) snprintf (g_k12_seq_why, sizeof g_k12_seq_why, "the Massive Monster clip did not play (%s)", l->k12_clip2_why [0] ? l->k12_clip2_why : "?");
+	else if (l->k12_clip2_state != 2 && l->k12_clip2_state != 3) snprintf (g_k12_seq_why, sizeof g_k12_seq_why, "the %s did not play (%s)", l->k141_mm_first ? "Devolver splash (the second clip; kit 14.1: the game's order)" : "Massive Monster clip",
+	                                                                          l->k12_clip2_why [0] ? l->k12_clip2_why : "?");
 	else if (bs && !strcmp (bs, "0")) snprintf (g_k12_seq_why, sizeof g_k12_seq_why, "SHEPHERD_K10_BOOTSCREEN=0: no loading screen to hold");
 	else if (!g_k8_bootscreen) snprintf (g_k12_seq_why, sizeof g_k12_seq_why, "a diagnostic app (no clean loading screen)");
 	else g_k12_seq = 1;
@@ -257,8 +276,12 @@ static int k12_seq_decide (void)
 		if (bf && *bf) { g_k12_seq = 0; snprintf (g_k12_seq_why, sizeof g_k12_seq_why, "SHEPHERD_K10_BOOTSCREEN_FILE names one recording (no set, no rings check): shown only with SHEPHERD_K10_BOOTSCREEN=1"); }
 		else {   /* (g_k11set as the probe: k10_bootscreen_start reads it again from the folder chosen here -- no new memory) */
 			const char *why = NULL;
-			g_k11_set_dir = K12_SEQ_SET_DIR;
-			if (k11_set_read (&g_k11set) == 0 && g_k11set.rings_drawn) seqset = 1;
+			g_k11_set_dir = K151_SEQ_SET_DIR;   /* (the rebalanced icon's set first, unless switched off) */
+			if (!k151_icon_on ()) snprintf (g_k151_icon_why, sizeof g_k151_icon_why, "SHEPHERD_K151_BOOTICON=0: kit 15's set");
+			else if (k11_set_read (&g_k11set) == 0 && g_k11set.rings_drawn) seqset = 2;
+			else snprintf (g_k151_icon_why, sizeof g_k151_icon_why, "%s", g_k11set.present ? "data/video/boot-seq-k151/ not marked 'rings drawn': kit 15's set" : "no usable data/video/boot-seq-k151/SET.txt: kit 15's set");
+			if (!seqset) g_k11_set_dir = K12_SEQ_SET_DIR;
+			if (seqset || (k11_set_read (&g_k11set) == 0 && g_k11set.rings_drawn)) seqset = seqset ? seqset : 1;
 			else {
 				if (g_k11set.present) why = "boot-seq set 'rings white'";
 				g_k11_set_dir = K11_SET_DIR;
@@ -273,16 +296,25 @@ static int k12_seq_decide (void)
 		}
 	} else if (g_k12_seq) {   /* (SHEPHERD_K10_BOOTSCREEN=1: the boot-seq set when the card has one, as before) */
 		void *d = NULL; unsigned sz = 0;
-		seqset = read_file (K12_SEQ_SET_DIR "/SET.txt", &d, &sz) == 0 && sz > 0;
-		free (d);
-		if (seqset) g_k11_set_dir = K12_SEQ_SET_DIR;
+		if (k151_icon_on () && read_file (K151_SEQ_SET_DIR "/SET.txt", &d, &sz) == 0 && sz > 0) { seqset = 2; g_k11_set_dir = K151_SEQ_SET_DIR; }   /* (the rebalanced icon's set first) */
+		free (d); d = NULL; sz = 0;
+		if (!seqset) {
+			if (!k151_icon_on ()) snprintf (g_k151_icon_why, sizeof g_k151_icon_why, "SHEPHERD_K151_BOOTICON=0: kit 15's set");
+			else snprintf (g_k151_icon_why, sizeof g_k151_icon_why, "no data/video/boot-seq-k151/SET.txt: kit 15's set");
+			seqset = read_file (K12_SEQ_SET_DIR "/SET.txt", &d, &sz) == 0 && sz > 0;
+			free (d);
+			if (seqset) g_k11_set_dir = K12_SEQ_SET_DIR;
+		}
 	}
 	if (g_k12_seq) {
-		LOG ("K12 boot sequence ON: the launcher showed the Devolver splash (%u of %u pictures%s) and the Massive Monster clip (%u of %u%s); the loading screen holds the display "
+		LOG ("K12 boot sequence ON: the launcher showed the %s (%u of %u pictures%s) and %s (%u of %u%s); the loading screen holds the display "
 		     "until the Main Menu from %s; the engine skips the game's own splash (Runtime/K12BootSeq.cs)",
-		     l->frames_shown, l->frames_total, l->k12_skip1 ? ", Cross skipped it" : "", l->k12_clip2_shown, l->k12_clip2_total, l->k12_clip2_state == 3 ? ", Cross skipped it" : "",
+		     l->k141_mm_first ? "Massive Monster clip" : "Devolver splash", l->frames_shown, l->frames_total, l->k12_skip1 ? ", Cross skipped it" : "",
+		     l->k141_mm_first ? "then the Devolver splash (kit 14.1: the game's order)" : "the Massive Monster clip", l->k12_clip2_shown, l->k12_clip2_total, l->k12_clip2_state == 3 ? ", Cross skipped it" : "",
 		     seqset ? "the boot-seq emblem set (the controller icon in the corner)" : bs && !strcmp (bs, "1") ? "the card's boot screen (SHEPHERD_K10_BOOTSCREEN=1: as it is)"
 		     : "the boot emblem set, rings drawn (no usable data/video/boot-seq/ on the card: no corner icon)");
+		if (seqset == 2) LOG ("K151 boot icon: the boot sequence's set from data/video/boot-seq-k151/ (the corner icon rebalanced: smaller, in the ring's red, centred on the ring's line; SHEPHERD_K151_BOOTICON=0 = kit 15's data/video/boot-seq/)");
+		else if (seqset) LOG ("K151 boot icon: kit 15's set (data/video/boot-seq/) -- %s", g_k151_icon_why);
 	} else
 		LOG ("K12 boot sequence NOT in this start: %s -- kit #11's boot (the game's own splash)", g_k12_seq_why);
 	return g_k12_seq;

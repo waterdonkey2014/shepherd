@@ -35,7 +35,7 @@ namespace Shepherd.Engine.Render;
 /// program straight to its refusal path (GlBackend.Build) without compiling it. The key is the whole set's, as before; without a refusal
 /// nothing changes. Core programs never get an empty slot (their refusal is fatal, as before).</summary>
 [ProfileOnly]
-sealed class GxpCache
+sealed partial class GxpCache
 {
     public enum Kind { Miss, Verify, Hit }
     public Kind State { get; private set; }
@@ -90,6 +90,7 @@ sealed class GxpCache
         catch (Exception e) { Log.Warn("[gl] gxp cache: unavailable (" + e.GetBaseException().Message + "): compiled from source"); return null; }
         if (identity == null) { Log.Info("[gl] gxp cache: unavailable (" + ShepGl.GxpWhy() + "): compiled from source"); return null; }
         var progs = set();
+        if (ReuseOn) return BeginV2(progs, identity, attributes, ms, sw);   // kit 14.2 boot (c): per program (GxpCache.K142.cs); SHEPHERD_K142_GXP=0 = the lines below
         string key = Key(identity, progs, attributes);
         string path = Path.Combine(Dir, "programs-" + IcallManifest.ContentHash(Encoding.UTF8.GetBytes(key)).ToString("x16") + ".gxpc");
         string why = null; bool verified = false; byte[][] file = null;
@@ -140,6 +141,7 @@ sealed class GxpCache
     /// <summary>The file's shader blobs for a program (hit only).</summary>
     public bool Blobs(string name, out byte[] vs, out byte[] fs)
     {
+        if (_v2) return BlobsV2(name, out vs, out fs);
         vs = fs = null;
         int i = State == Kind.Hit ? Index(name) : -1;
         if (i < 0) return false;
@@ -149,12 +151,12 @@ sealed class GxpCache
     public void Loaded() => _loaded++;
     /// <summary>Hit: the native side refused a cached shader at load time: that program was compiled from source instead and the file
     /// is dropped at the end of the set (the next start compiles every program and writes a new one).</summary>
-    public void LoadRefused(string name, string why) { _problems.Add(name + ": " + why); Log.Warn("[gl] gxp cache: " + name + "'s cached shader refused at load (" + why + "): that program compiled from source; the file is dropped"); }
+    public void LoadRefused(string name, string why) { if (_v2) { LoadRefusedV2(name, why); return; } _problems.Add(name + ": " + why); Log.Warn("[gl] gxp cache: " + name + "'s cached shader refused at load (" + why + "): that program compiled from source; the file is dropped"); }
 
     /// <summary>Miss / verify: after a program linked, its two compiled shaders as vitaGL serializes them (read-only calls).</summary>
     public void Collect(string name, uint prog, uint vs, uint fs)
     {
-        if (State == Kind.Hit) return;
+        if (State == Kind.Hit || (_v2 && HitV2(name))) return;
         var bv = ShepGl.GxpSave(prog, vs, 0); var bf = bv == null ? null : ShepGl.GxpSave(prog, fs, 1);
         if (bv == null || bf == null) { _problems.Add(name + ": " + (bv == null ? "vertex" : "fragment") + " shader not readable (" + ShepGl.GxpWhy() + ")"); return; }
         int i = Index(name);
@@ -166,6 +168,7 @@ sealed class GxpCache
     /// slot was already empty (GlBackend.Build refused it without compiling): nothing to note.</summary>
     public void Failed(string name)
     {
+        if (_v2) { FailedV2(name); return; }
         int i = RefusedOn ? Index(name) : -1;
         if (i >= 0 && State != Kind.Hit) { _compiled[2 * i] = _compiled[2 * i + 1] = Array.Empty<byte>(); return; }
         if (i >= 0 && _file[2 * i].Length == 0) return;
@@ -175,6 +178,7 @@ sealed class GxpCache
     /// <summary>After the set: write / verify / report. One log line.</summary>
     public void End()
     {
+        if (_v2) { EndV2(); return; }
         int n = _progs.Count, got = 0;
         for (int i = 0; i < n; i++) if (_compiled[2 * i] != null) got++;
         string file = Path.GetFileName(_path), of = " of " + n.ToString();
@@ -275,7 +279,7 @@ sealed class GxpCache
     public static int SelfTest() => 2;
 #else
     // ------------------------------------------------------------------ Mac self-test of the file (boot gxpcachetest; not in the Vita eboot)
-    public static bool Handles(string mode) => mode == "gxpcachetest";
+    public static bool Handles(string mode) => mode == "gxpcachetest";   // (kit 14.2: the per-program layout's cases run at the end: SelfTestV2)
     /// <summary>`Shepherd.Engine boot gxpcachetest` (the Mac; left out of the Vita eboot, SHEPHERD_EBOOT): the file layout -- round trip,
     /// the verified flag, a key of other shaders, every single-byte change and every truncation of a file refused without an exception,
     /// wrong magic / version / program list, bytes after the end -- the atomic write (new file, over an old one, a stray temp file, a
@@ -354,6 +358,7 @@ sealed class GxpCache
             Check(WriteAtomic(dpath, f0) != null && !File.Exists(dpath + ".tmp"), "atomic write: a failed write removes its temp file");
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
+        SelfTestV2(Check, Blob, set, attrs, blobs);   // kit 14.2 boot (c): GxpCache.K142.cs
         Log.Info($"[gxptest] {pass} PASS, {fail} FAIL");
         return fail == 0 ? 0 : 1;
     }

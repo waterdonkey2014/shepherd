@@ -166,8 +166,11 @@ const GLubyte *glGetString(GLenum name)
 	}
 	return (const GLubyte *)"";
 }
+static int g_xc_quiet;           /* kit 14.3 pics (xfercheck.inc.c): the thread id of the upload being modelled (0 none) -- that thread's query of the texture being created is answered, not recorded */
+static GLuint xc_bound2d(void);
 void glGetIntegerv(GLenum pname, GLint *data)
 {
+	if (g_xc_quiet && g_xc_quiet == (int)sceKernelGetThreadId()) { if (data) *data = pname == GL_TEXTURE_BINDING_2D ? (GLint)xc_bound2d() : 0; return; }
 	call(1); w32(pname);
 	if (!data) return;
 	switch (pname) {
@@ -220,6 +223,7 @@ static int gllog(void) { if (g_gllog < 0) g_gllog = getenv("VLX_GLLOG") != NULL;
  * deleted then record the same frames (SHEPHERD_K13_TARGETHOLD moves those calls and nothing else; the gate that says so). Off (the default): as before. */
 static int g_nodel = -1;
 static int nodel(void) { if (g_nodel < 0) g_nodel = getenv("VLX_GLREC_NODEL") != NULL; return g_nodel; }
+#include "xfercheck.inc.c"   /* kit 14.3 pics: vitaGL's DXT upload path + the transfer unit's alignment rule (VLX_XFERCHECK=0 = off; no record changes) */
 void glDeleteTextures(GLsizei n, const GLuint *t) { if (nodel()) { for (GLsizei i = 0; i < n && t; i++) { vtex_forget(t[i]); vc_gl_del_tex(t[i]); } return; } call(11); w32(n); for (GLsizei i = 0; i < n && t; i++) { wid(t[i]); vtex_forget(t[i]); vc_gl_del_tex(t[i]); if (gllog()) sceClibPrintf("[gllog] D f%u t%x id%u\n", g_swaps, (unsigned)sceKernelGetThreadId(), t[i]); } }
 void glBindTexture(GLenum target, GLuint texture) { call(12); w32(target); wid(texture); if (target == GL_TEXTURE_2D) g_bound[g_active_unit & 3] = texture; }
 void glActiveTexture(GLenum texture) { call(13); w32(texture); g_active_unit = (unsigned)(texture - GL_TEXTURE0) & 3; }
@@ -244,6 +248,7 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum ifmt, GLsizei w, 
 		if (w <= 64 && h <= 64 && data) { char l[100]; const unsigned char *d = data; for (int i = 0; i < size; i += 32) { int n = 0; for (int k = 0; k < 32 && i + k < size; k++) n += snprintf(l + n, sizeof l - n, "%02x", d[i + k]); sceClibPrintf("[gldata] %u %04x %s\n", g_bound[g_active_unit & 3], i, l); } } }
 	if (g_canon == 1 && level == 0) define(g_bound[g_active_unit & 3], fnv(fnv64(fnv64(fnv64(fnv64(tag(TAG_CX), ifmt), (uint32_t)w), (uint32_t)h), (uint32_t)size), data, data && size > 0 ? (size_t)size : 0), 1);
 	g_uploads++;
+	xc_upload(target, level, ifmt, w, h, size, data);   /* kit 14.3 pics: vitaGL's transfer path (not recorded) */
 }
 void glTexParameteri(GLenum target, GLenum pname, GLint param) { call(16); w32(target); w32(pname); w32(param); }
 void glPixelStorei(GLenum pname, GLint param) { call(17); w32(pname); w32(param); if (pname == GL_UNPACK_ALIGNMENT && param > 0) g_unpack = param; }
@@ -393,6 +398,7 @@ void shepgl_swap(void)
 	if (g_swap_delay_us)
 		sceKernelDelayThread(g_swap_delay_us);
 	vc_swap();
+	xc_swap();   /* kit 14.3 pics: vitaGL's swap (its data pool slice), through the host's wrapper when linked */
 	g_swaps++;
 	flush_frame();
 	if (g_swaps % 200 == 0)
@@ -402,24 +408,26 @@ unsigned shepgl_swap_count(void) { return g_swaps; }
 /* kit #8 boot track (the clean boot screen's black frame, shepgl_vita.c): NOT recorded and not counted -- on the device it presents one
  * cleared frame before the engine starts and leaves no GL state changed, so the engine's record is the same with and without it */
 static unsigned g_boot_frames;
-int shepgl_boot_frame(void) { g_boot_frames++; vc_boot_frame(); if (g_gl_display) gl_display_flip(); return 1; }
+int shepgl_boot_frame(void) { g_boot_frames++; vc_boot_frame(); xc_swap(); if (g_gl_display) gl_display_flip(); return 1; }
 /* kit #8 boot track (the engine's real video): VRAM stands in as the modelled CDRAM (not recorded: the host calls these on the main thread,
  * which makes no GL calls in the MT apps); shepgl_tex_data is a GL-thread call and is recorded (call 121) */
-static struct { void *p; SceUID uid; unsigned kib; } g_vram[8];
+static struct { void *p; SceUID uid; unsigned kib; } g_vram[40];   /* kit 14.3 vram: 8 before (as shepgl_vita.c: a clip held in pieces) */
 static unsigned g_vram_held_kib;   /* what shepgl_vram_alloc holds (the pool model below) */
 void *shepgl_vram_alloc(unsigned bytes, unsigned align)
 {
-	for (int i = 0; i < 8; i++) if (!g_vram[i].p) {
+	for (int i = 0; i < 40; i++) if (!g_vram[i].p) {
 		SceKernelAllocMemBlockOpt opt; memset(&opt, 0, sizeof opt); opt.size = sizeof opt;
 		if (align > 0x1000) { opt.attr = SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ALIGNMENT; opt.alignment = align; }
 		SceUID b = sceKernelAllocMemBlock("vlx-vram", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, (bytes + 0x3FFFFu) & ~0x3FFFFu, align > 0x1000 ? &opt : NULL);
 		void *p = NULL;
 		if (b < 0 || sceKernelGetMemBlockBase(b, &p) < 0) return NULL;
-		g_vram[i].p = p; g_vram[i].uid = b; g_vram[i].kib = (bytes + 1023u) / 1024u; g_vram_held_kib += g_vram[i].kib; vc_host_alloc(p, bytes, align); return p;
+		if (!vc_host_alloc(p, bytes, align)) { sceKernelFreeMemBlock(b); return NULL; }   /* kit 14.3 vram: the model's pool has no block for it -> NULL, as the device (vramcheck.inc.c) */
+		g_vram[i].p = p; g_vram[i].uid = b; g_vram[i].kib = (bytes + 1023u) / 1024u; g_vram_held_kib += g_vram[i].kib; return p;
 	}
 	return NULL;
 }
-void shepgl_vram_free(void *p) { for (int i = 0; i < 8; i++) if (p && g_vram[i].p == p) { sceKernelFreeMemBlock(g_vram[i].uid); g_vram[i].p = NULL; g_vram_held_kib -= g_vram[i].kib; vc_host_free(p); } }
+void shepgl_vram_free(void *p) { for (int i = 0; i < 40; i++) if (p && g_vram[i].p == p) { sceKernelFreeMemBlock(g_vram[i].uid); g_vram[i].p = NULL; g_vram_held_kib -= g_vram[i].kib; vc_host_free(p); } }
+int shepgl_vram_exact(void) { const char *a = getenv("SHEPHERD_K143_VRAM_ALIGN"), *b = getenv("SHEPHERD_K143_CLIPMEM"); return !((a && !strcmp(a, "0")) || (b && !strcmp(b, "0"))); }   /* kit 14.3 vram: as shepgl_vita.c (the model asks the same way: vramcheck.inc.c) */
 void *shepgl_tex_data(GLuint name)
 {
 	unsigned known = 0; for (unsigned i = 0; i < g_nvnames; i++) known |= g_vnames[i] == name;
@@ -427,6 +435,7 @@ void *shepgl_tex_data(GLuint name)
 	call(121); wid(name);
 	uint32_t *b = vtex_buf(name);
 	if (b) return b;
+	if (!vc_tex_contiguous(name)) { sceClibPrintf("VRAMCHECK video texture %u: its block did not fit the pool and went to newlib (main memory): refused, as the device's contiguity check (kit 14.3 vram)\n", name); return NULL; }
 	for (int i = 0; i < K8_VTEX; i++) if (!g_vtex[i].name) {
 		void *p = NULL; SceUID u = sceKernelAllocMemBlock("vlx-vtex", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, 2u << 20, NULL);
 		if (u < 0 || sceKernelGetMemBlockBase(u, &p) < 0) return NULL;
@@ -435,6 +444,21 @@ void *shepgl_tex_data(GLuint name)
 	}
 	return NULL;
 }
+/* kit 14.2 pics (vita/shepherd/k142_pics.c): the engine self-test's helpers (Render/K142Pics.cs) -- no vitaGL, no transfer unit, no texture memory
+ * here: every answer says "not on this host", nothing is recorded (the self-test and the memory checks are off by default).
+ * Kit 14.3 pics: WEAK -- a link with the build's own k142_pics.o (link.sh, a build that has one) takes that object's (its counters then answer,
+ * over xfercheck.inc.c's model) */
+#define K142W __attribute__ ((weak))
+K142W int shepgl_k142_get(int what) { (void) what; return -1; }
+K142W void shepgl_k142_set(int what, int value) { (void) what; (void) value; }
+K142W int shepgl_k142_texinfo(GLuint name, uint32_t *out) { (void) name; out[0] = out[1] = 0; return -1; }
+K142W uint32_t shepgl_k142_hash(const void *p, uint32_t len) { (void) p; (void) len; return 0; }
+K142W uint32_t shepgl_k142_expect(const void *src, uint32_t wb, uint32_t hb, uint32_t bb) { (void) src; (void) wb; (void) hb; (void) bb; return 0; }
+K142W int shepgl_k142_compare(const void *src, const void *mem, uint32_t wb, uint32_t hb, uint32_t bb, uint32_t *out) { (void) src; (void) mem; (void) wb; (void) hb; (void) bb; out[0] = out[1] = out[3] = 0; out[2] = 0xFFFFFFFFu; return -1; }
+K142W int shepgl_k142_fill(int keep_kib) { (void) keep_kib; return 0; }
+K142W void shepgl_k142_unfill(void) {}
+K142W int shepgl_k142_probe(int what, char *out, int cap) { (void) what; if (out && cap > 0) snprintf(out, (size_t) cap, "not on this host (VLX: no vitaGL, no GPU)"); return -1; }
+#undef K142W
 void shepgl_set_vsync(int on) {}
 void shepgl_set_compiler(int opt, int fastmath, int fastprecision, int fastint) {}
 void shepgl_set_semantic_mode(int mode) {}

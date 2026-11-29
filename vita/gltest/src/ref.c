@@ -114,7 +114,7 @@ void ref_bc3_decode(const uint8_t *blocks, int w, int h, uint8_t *rgba) { decode
 void ref_bc3_decode_3colour(const uint8_t *blocks, int w, int h, uint8_t *rgba) { decode(blocks, w, h, rgba, 1, 1); }
 
 /* ---------------------------------------------------------------- blending */
-const char *const ref_blend_names[BL_COUNT] = { "NONE", "BLEND", "ADD", "MOD", "MUL", "BLEND_PREMULTIPLIED", "ADD_PREMULTIPLIED" };
+const char *const ref_blend_names[BL_COUNT] = { "NONE", "BLEND", "ADD", "MOD", "MUL", "BLEND_PREMULTIPLIED", "ADD_PREMULTIPLIED", "MUL2X", "SCREEN" };
 
 void ref_blend(uint8_t dst[4], const double src_in[4], int mode)
 {
@@ -128,9 +128,18 @@ void ref_blend(uint8_t dst[4], const double src_in[4], int mode)
 	case BL_MUL: for (int k = 0; k < 3; k++) o[k] = s[k] * d[k] + d[k] * (1 - s[3]); o[3] = d[3]; break;                       /* DST_COLOR, 1-SRC_ALPHA, ZERO, ONE */
 	case BL_PREMUL: for (int k = 0; k < 3; k++) o[k] = s[k] + d[k] * (1 - s[3]); o[3] = s[3] + d[3] * (1 - s[3]); break;     /* ONE, 1-SRC_ALPHA, ONE, 1-SRC_ALPHA */
 	case BL_ADD_PREMUL: for (int k = 0; k < 3; k++) o[k] = s[k] + d[k]; o[3] = d[3]; break;                                    /* ONE, ONE, ZERO, ONE */
+	case BL_MUL2X: for (int k = 0; k < 3; k++) o[k] = s[k] * d[k] + d[k] * s[k]; o[3] = d[3]; break;                            /* DST_COLOR, SRC_COLOR, ZERO, ONE */
+	case BL_SCREEN: for (int k = 0; k < 3; k++) o[k] = s[k] * (1 - d[k]) + d[k]; o[3] = d[3]; break;                           /* ONE_MINUS_DST_COLOR, ONE, ZERO, ONE */
 	default: for (int k = 0; k < 4; k++) o[k] = s[k]; break;
 	}
 	for (int k = 0; k < 4; k++) dst[k] = ref_u8(o[k]);
+}
+int ref_quantize_src;
+void ref_blend_q(uint8_t dst[4], const double src_in[4], int mode)
+{
+	double s[4];
+	for (int k = 0; k < 4; k++) s[k] = ref_u8(src_in[k]) / 255.0;
+	ref_blend(dst, s, mode);
 }
 
 /* ---------------------------------------------------------------- quads */
@@ -162,7 +171,7 @@ void ref_quad(img *dst, const rquad *q)
 				break;
 			default: for (int k = 0; k < 4; k++) o[k] = tx[k] * c[k]; break;
 			}
-			ref_blend(img_px(dst, x, y), o, q->blend);
+			if (ref_quantize_src) ref_blend_q(img_px(dst, x, y), o, q->blend); else ref_blend(img_px(dst, x, y), o, q->blend);
 		}
 }
 

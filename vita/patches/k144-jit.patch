@@ -1,0 +1,811 @@
+SHEPHERD-VITA kit 14.4, track jit (vita/notes/kit14-4-jit.md): the JIT tier's side data, leaner -- an entry point is a 28-byte seed in a
+chunk, its trace struct waits for the first queue / record, no method names kept, the trace tables at the END only (in slices, each written
+to the card without sj_lock: verify round). SHEPHERD_K144_JIT_LEAN=0 = kit 14.3's allocation, names and 60 s tables (a diagnostic arm, not
+kit 14.3's code: the exact old tier is the runtime built without this patch). Applied LAST, after k9-jit.patch (kind jit only): the diff
+of <work>/rtsrc/v1 (its interp files) against the tree after k9-jit.patch. The stencil table is untouched.
+
+--- a/src/mono/mono/mini/interp/interp.c
++++ b/src/mono/mono/mini/interp/interp.c
+@@ -8018,21 +8018,19 @@
+ 		 * MINT_SJ_ENTRY counts (the compiler thread compiles, publishes and then switches it to MINT_SJ_ENTER); MINT_SJ_ENTER runs the trace,
+ 		 * which returns how far it got (bytes from this opcode): the interpreter goes on exactly there. */
+ 		MINT_IN_CASE(MINT_SJ_ENTRY) {
+-			SjTrace *sjt = (SjTrace*)(gsize)(guint32) READ32 (ip + 1);
+-			if (G_UNLIKELY (++sjt->hits >= sjt->threshold) && sjt->state == SJ_S_COUNTING) {
+-				sjt->ip = (guint16*) ip;
+-				sjt->imethod = frame->imethod;
+-				mono_shepjit_queue (sjt);
+-			}
++			SjSeed *sjs = (SjSeed*)(gsize)(guint32) READ32 (ip + 1);   /* (kit 14.4: the entry point's seed) */
++			if (G_UNLIKELY (++sjs->hits >= sjs->threshold) && sjs->state == SJ_S_COUNTING)
++				mono_shepjit_queue (sjs, (guint16*) ip, frame->imethod);
+ 			ip += 3;
+ 			MINT_IN_BREAK;
+ 		}
+ 		MINT_IN_CASE(MINT_SJ_ENTER) {
+-			SjTrace *sjt = (SjTrace*)(gsize)(guint32) READ32 (ip + 1);
++			SjSeed *sjs = (SjSeed*)(gsize)(guint32) READ32 (ip + 1);   /* (kit 14.4: fn and the trace both in the seed) */
++			SjTrace *sjt = sjs->t;
+ 			/* SHEPHERD kit #9 (vita/notes/kit9-jit.md): the trace also gets the thread context (for the calls it makes), and an ODD
+ 			 * result is its slow exit -- a trap (a path the trace left out: counted, shepjit.c) or a call it made that left an exception /
+ 			 * resume state: the interpreter goes on exactly as after its own MINT_JIT_CALL (CHECK_RESUME_STATE) */
+-			ptrdiff_t sjr = sjt->fn (frame, locals, sjt, context);
++			ptrdiff_t sjr = sjs->fn (frame, locals, sjt, context);
+ 			if (G_UNLIKELY (sjr & 1)) {
+ 				ip = (const guint16*) ((const guint8*) ip + mono_shepjit_slow_exit (sjt, sjr, frame, locals, context));
+ 				CHECK_RESUME_STATE (context);
+--- a/src/mono/mono/mini/interp/shepjit.c
++++ b/src/mono/mono/mini/interp/shepjit.c
+@@ -137,6 +137,12 @@
+ static volatile int sj_count_win_on;
+ static SjCallHelper sj_call_helper;          /* interp.c: mono_shepjit_interp_jit_call */
+ static int sj_want_cmap;                     /* (vita/jit/sjtest: the harness walks kit #9 traces by their cmap too) */
++/* kit 14.4 (vita/notes/kit14-4-jit.md) */
++static int sj_lean = 1;                      /* SHEPHERD_K144_JIT_LEAN: 1 = a trace's own data only once its entry point is queued or recorded, no kept
++                                              * method names, the trace tables at the END only; 0 = kit 14.3's (the trace with the seed, names, tables every 60 s) */
++static int sj_keep_names;                    /* SHEPHERD_JIT_NAMES: a method's full name kept per trace (default: only when not lean, in lockstep / count mode, or
++                                              * with periodic tables); without it the tables name a trace by its learning-cache key, "#<FNV-1a of the full name>" */
++static int sj_table_s;                       /* SHEPHERD_JIT_TABLE_S: seconds between the compiler thread's table writes (0 = at the END only; lean default 0, else 60) */
+ #define SJ_SEEN_MAX 1024                     /* the record covers at most this many IR slots from the entry point */
+ #define SJ_REC_STEPS 1024                    /* instructions one recorded run may walk (a long inner loop is cut there: the interpreter goes on) */
+ 
+@@ -167,6 +173,9 @@
+ 	 * was a GC root */
+ 	guint32 keep_full, keep_window, keep_off, mon_deferred;
+ 	guint64 lock_rooted;
++	/* kit 14.4: the tier's own side data in the C heap (what it asked malloc for; reports) */
++	guint64 side_bytes;
++	guint32 seed_chunks, bodies;
+ } sj_st;
+ 
+ static mono_mutex_t sj_lock;         /* the queue, the list of traces and the learning cache (every lookup and insert) */
+@@ -175,7 +184,12 @@
+ #define SJ_QCAP 1024
+ static SjTrace **sj_q;            /* (heap: allocated at init only when the tier is on -- no eboot space for a JIT that is off) */
+ static guint32 sj_qhead, sj_qtail, sj_order;
+-static SjTrace *sj_all;
++/* kit 14.4: every entry point's seed, in chunks (never freed, never moved: MINT_SJ_ENTRY / MINT_SJ_ENTER hold a seed's address). A chunk is
++ * linked at the head under sj_lock; n grows (after a barrier) once seeds [n] is filled in, so a walk without the lock reads only finished seeds */
++#define SJ_SEED_CHUNK 1024
++typedef struct SjSeedChunk SjSeedChunk;
++struct SjSeedChunk { SjSeedChunk *next; volatile gint32 n; SjSeed seeds [SJ_SEED_CHUNK]; };
++static SjSeedChunk *sj_seeds;
+ static volatile int sj_thread_started;
+ static volatile int sj_thread_failed;   /* (review fix) pthread_create's error: the tier switched itself off (nothing compiles) */
+ 
+@@ -365,6 +379,10 @@
+ 	sj_decay = sj_k9 ? sj_env_int ("SHEPHERD_JIT_DECAY", 1, 0, 1 << 20) : 0;
+ 	sj_lock_traps = sj_k9 ? sj_env_int ("SHEPHERD_JIT_LOCKSTEP_TRAPS", 1, 0, 1) : 0;
+ 	sj_count_mode = sj_k9 ? sj_env_int ("SHEPHERD_JIT_COUNT", 0, 0, 1) : 0;
++	/* kit 14.4 */
++	sj_lean = sj_env_int ("SHEPHERD_K144_JIT_LEAN", 1, 0, 1);
++	sj_table_s = sj_env_int ("SHEPHERD_JIT_TABLE_S", sj_lean ? 0 : 60, 0, 1 << 20);
++	sj_keep_names = sj_env_int ("SHEPHERD_JIT_NAMES", (!sj_lean || mono_shepjit_mode == 2 || sj_count_mode || sj_table_s > 0) ? 1 : 0, 0, 1);
+ 	{
+ 		char *w = g_getenv ("SHEPHERD_JIT_COUNT_WIN");
+ 		if (w && sj_count_mode && sscanf (w, "%d:%d", &sj_count_from, &sj_count_to) != 2)
+@@ -484,6 +502,7 @@
+ 		if (sscanf (line, "%c\t%x\t%d\t%u", &v, &key, &il, &order) != 4 || (v != 'H' && v != 'N'))
+ 			continue;
+ 		SjLearn *l = g_new0 (SjLearn, 1);
++		sj_st.side_bytes += sizeof (SjLearn);
+ 		l->key = key; l->il = il; l->verdict = v; l->order = order;
+ 		g_hash_table_replace (sj_learn, l, l);
+ 		sj_st.learn_loaded++;
+@@ -496,10 +515,11 @@
+ 	if (!sj_learn || !t->key)
+ 		return;
+ 	mono_os_mutex_lock (&sj_lock);
+-	SjLearn *l = sj_learn_find (t->key, t->il_offset);
++	SjLearn *l = sj_learn_find (t->key, t->s->il_offset);
+ 	if (!l) {
+ 		l = g_new0 (SjLearn, 1);
+-		l->key = t->key; l->il = t->il_offset;
++		sj_st.side_bytes += sizeof (SjLearn);
++		l->key = t->key; l->il = t->s->il_offset;
+ 		g_hash_table_replace (sj_learn, l, l);
+ 	}
+ 	if (l->verdict != verdict || l->order != t->order) {
+@@ -573,6 +593,45 @@
+ 	return n;
+ }
+ 
++/* kit 14.4: a seed out of the newest chunk (filled in under the lock, counted in after a barrier); the trace itself waits for the first
++ * queue / record (mono_shepjit_queue) unless SHEPHERD_K144_JIT_LEAN=0. (Verify round: its own function, so vita/jit/sjtest runs it) */
++static SjSeed *
++sj_seed_new (int kind, guint32 key, int il, char verdict)
++{
++	SjTrace *t0 = sj_lean ? NULL : g_new0 (SjTrace, 1);
++	mono_os_mutex_lock (&sj_lock);
++	SjSeedChunk *ch = sj_seeds;
++	if (!ch || ch->n >= SJ_SEED_CHUNK) {
++		ch = g_new0 (SjSeedChunk, 1);
++		ch->next = sj_seeds;
++		mono_memory_barrier ();
++		sj_seeds = ch;
++		sj_st.seed_chunks++;
++		sj_st.side_bytes += sizeof (SjSeedChunk);
++	}
++	SjSeed *sd = &ch->seeds [ch->n];
++	sd->fn = sj_skip;
++	sd->kind = (guint16) kind;
++	sd->il_offset = il;
++	sd->state = SJ_S_COUNTING;
++	sd->threshold = mono_shepjit_threshold;
++	if (verdict == 'H') {
++		sd->threshold = 1;   /* hot last time: compiled at its first hit (first-use order) */
++		sj_st.learned_hot++;
++	}
++	if (t0) {
++		t0->s = sd;
++		t0->key = key;
++		sd->t = t0;
++		sj_st.bodies++;
++		sj_st.side_bytes += sizeof (SjTrace);
++	}
++	mono_memory_barrier ();
++	ch->n++;
++	mono_os_mutex_unlock (&sj_lock);
++	return sd;
++}
++
+ /* one entry point before `before` (NULL = the start of bb) */
+ static void
+ sj_add_entry (InterpMethod *imethod, TransformData *td, InterpBasicBlock *bb, InterpInst *after, int kind, guint32 key, int il)
+@@ -582,24 +641,11 @@
+ 		sj_st.learned_off++;   /* a previous session found it does not pay: no entry point */
+ 		return;
+ 	}
+-	SjTrace *t = g_new0 (SjTrace, 1);
+-	t->fn = sj_skip;
+-	t->kind = (guint16) kind;
+-	t->il_offset = il;
+-	t->key = key;
+-	t->threshold = mono_shepjit_threshold;
+-	if (verdict == 'H') {
+-		t->threshold = 1;   /* hot last time: compiled at its first hit (first-use order) */
+-		sj_st.learned_hot++;
+-	}
++	SjSeed *sd = sj_seed_new (kind, key, il, verdict);
+ 	InterpInst *ins = mono_shepjit_insert_ins_bb (td, bb, after, MINT_SJ_ENTRY);
+-	guint32 p = (guint32) (gsize) t;
++	guint32 p = (guint32) (gsize) sd;
+ 	ins->data [0] = (guint16) p;
+ 	ins->data [1] = (guint16) (p >> 16);
+-	mono_os_mutex_lock (&sj_lock);
+-	t->next_all = sj_all;
+-	sj_all = t;
+-	mono_os_mutex_unlock (&sj_lock);
+ 	sj_st.entry_points [kind]++;
+ }
+ 
+@@ -949,63 +995,117 @@
+ 	return ok;
+ }
+ 
+-void
+-mono_shepjit_queue (SjTrace *t)
++/* kit 14.4: the opcode switch of an entry point that has no trace (a refusal before anything was allocated) */
++static void
++sj_set_opcode_at (guint16 *ip, guint16 op)
+ {
+-	/* called by MINT_SJ_ENTRY when the hit count reaches the threshold; the handler stored ip / imethod first */
++	mono_memory_barrier ();
++	*(volatile guint16 *) ip = op;
++	mono_memory_barrier ();
++}
++
++/* kit 14.4: the entry point's trace, made by the thread that just won its state (so by one thread at a time); published in the seed before
++ * anything can dispatch through it (MINT_SJ_ENTER is set later, after barriers). ip / imethod as MINT_SJ_ENTRY saw them. */
++static SjTrace *
++sj_body (SjSeed *sd, guint16 *ip, InterpMethod *imethod)
++{
++	SjTrace *t = sd->t;
++	if (!t) {
++		t = g_new0 (SjTrace, 1);
++		t->s = sd;
++		sj_st.bodies++;
++		sj_st.side_bytes += sizeof (SjTrace);
++	}
++	t->ip = ip;
++	t->imethod = imethod;
++	if (!sd->t) {
++		mono_memory_barrier ();
++		sd->t = t;
++	}
++	return t;
++}
++
++/* kit 14.4: the learning cache's key (and, where names are kept, the name) of a trace that is about to be queued or recorded -- on the
++ * interpreter thread (the compiler never calls into the runtime) */
++static void
++sj_name_key (SjTrace *t)
++{
++	if (t->name && t->key)
++		return;
++#ifdef SJ_HARNESS
++	char *nm = t->name ? t->name : g_strdup_printf ("sjtest-method-%p", (void *) t->imethod);   /* (vita/jit/sjtest: its methods have no metadata) */
++#else
++	char *nm = t->name ? t->name : mono_method_full_name (t->imethod->method, TRUE);
++#endif
++	if (!t->key)
++		t->key = sj_fnv (nm);
++	if (t->name)
++		return;
++	if (sj_keep_names) {
++		t->name = nm;   /* (once: a retry after a full queue finds it) */
++		sj_st.side_bytes += nm ? strlen (nm) + 1 : 0;
++	} else
++		g_free (nm);
++}
++
++void
++mono_shepjit_queue (SjSeed *sd, guint16 *ip, InterpMethod *imethod)
++{
++	/* called by MINT_SJ_ENTRY when the hit count reaches the threshold */
+ 	if (G_UNLIKELY (sj_thread_failed)) {
+-		if (mono_atomic_cas_i32 (&t->state, SJ_S_OFF_NOTHREAD, SJ_S_COUNTING) == SJ_S_COUNTING)
+-			sj_set_opcode (t, MINT_SJ_NOP);   /* (review fix) no compiler thread: this entry point stops counting */
++		if (mono_atomic_cas_i32 (&sd->state, SJ_S_OFF_NOTHREAD, SJ_S_COUNTING) == SJ_S_COUNTING)
++			sj_set_opcode_at (ip, MINT_SJ_NOP);   /* (review fix) no compiler thread: this entry point stops counting */
+ 		return;
+ 	}
+ 	if (sj_k9 && G_UNLIKELY (sj_block_used + 256 > sj_block_size)) {
+ 		/* (review 2) the code block is full: the compiler would refuse this trace (sj_compile_one's test, on the block's bump pointer, which
+ 		 * only grows) -- so no side struct, no record bitmap, no recorded runs for a trace that cannot be compiled. Kit #8's tier
+-		 * (SHEPHERD_JIT9=0) queues it and the compiler says so, as before. */
+-		if (mono_atomic_cas_i32 (&t->state, SJ_S_OFF_FULL, SJ_S_COUNTING) == SJ_S_COUNTING) {
++		 * (SHEPHERD_JIT9=0) queues it and the compiler says so, as before. (kit 14.4: and no trace struct either) */
++		if (mono_atomic_cas_i32 (&sd->state, SJ_S_OFF_FULL, SJ_S_COUNTING) == SJ_S_COUNTING) {
+ 			sj_st.full_off++;
+-			sj_set_opcode (t, MINT_SJ_NOP);
++			sj_set_opcode_at (ip, MINT_SJ_NOP);
+ 		}
+ 		return;
+ 	}
+ 	if (sj_record_runs > 0 && mono_shepjit_mode) {
+ 		/* kit #9: record first -- the walker runs this entry point the next SHEPHERD_JIT_RECORD times (sj_record), then it is queued */
+-		if (mono_atomic_cas_i32 (&t->state, SJ_S_RECORD, SJ_S_COUNTING) != SJ_S_COUNTING)
++		if (mono_atomic_cas_i32 (&sd->state, SJ_S_RECORD, SJ_S_COUNTING) != SJ_S_COUNTING)
+ 			return;
+-		if (!t->x)
++		SjTrace *t = sj_body (sd, ip, imethod);
++		if (!t->x) {
+ 			t->x = g_new0 (SjTraceK9, 1);
+-		if (!t->name)
+-			t->name = mono_method_full_name (t->imethod->method, TRUE);
+-		if (!t->key)
+-			t->key = sj_fnv (t->name);
++			sj_st.side_bytes += sizeof (SjTraceK9);
++		}
++		sj_name_key (t);
+ 		if (!t->x->seen) {
+ 			const guint16 *end = (const guint16 *) ((guint8 *) t->imethod->jinfo->code_start + t->imethod->jinfo->code_size);
+ 			guint32 span = (guint32) MIN (end - t->ip, SJ_SEEN_MAX);
+ 			t->x->seen = (guint8 *) g_malloc0 ((span + 7) / 8);
+ 			t->x->seen_span = (guint16) span;
++			sj_st.side_bytes += (span + 7) / 8;
+ 		}
+ 		t->x->rec_runs = 0;
+-		t->fn = sj_record;
++		sd->fn = sj_record;
+ 		sj_set_opcode (t, MINT_SJ_ENTER);
+ 		return;
+ 	}
+-	if (mono_atomic_cas_i32 (&t->state, SJ_S_QUEUED, SJ_S_COUNTING) != SJ_S_COUNTING)
++	if (mono_atomic_cas_i32 (&sd->state, SJ_S_QUEUED, SJ_S_COUNTING) != SJ_S_COUNTING)
+ 		return;
+-	if (!t->x && sj_k9)
++	SjTrace *t = sj_body (sd, ip, imethod);
++	if (!t->x && sj_k9) {
+ 		t->x = g_new0 (SjTraceK9, 1);   /* (kit #9: before the compiler can see the trace; review fix: SHEPHERD_JIT9=0 allocates none -- kit #8's
+ 		                                 * compile and publish then write t itself, as kit #8 did) */
+-	if (!t->name)   /* (review fix: once -- a retry after a full queue used to build and leak it again on every hit) */
+-		t->name = mono_method_full_name (t->imethod->method, TRUE);   /* (here, on the interpreter thread: the compiler never calls into the runtime) */
+-	if (!t->key)
+-		t->key = sj_fnv (t->name);
++		sj_st.side_bytes += sizeof (SjTraceK9);
++	}
++	sj_name_key (t);   /* (here, on the interpreter thread: the compiler never calls into the runtime) */
+ 	if (sj_k9)
+ 		sj_note_calls (t);
+ 	if (!sj_enqueue (t)) {
+ 		/* the queue is full: count on, and try again only after another SHEPHERD_JIT_THRESHOLD hits (review fix: not on every hit) */
+-		gint32 h = t->hits;
+-		t->threshold = h < G_MAXINT32 - mono_shepjit_threshold ? h + mono_shepjit_threshold : G_MAXINT32;
++		gint32 h = sd->hits;
++		sd->threshold = h < G_MAXINT32 - mono_shepjit_threshold ? h + mono_shepjit_threshold : G_MAXINT32;
+ 		mono_memory_barrier ();
+-		t->state = SJ_S_COUNTING;
++		sd->state = SJ_S_COUNTING;
+ 	}
+ }
+ 
+@@ -1069,7 +1169,7 @@
+ 	return off;
+ }
+ 
+-/* compile t into buf (its code will live at final address addr); returns the size, 0 = not compiled (t->state says why) -- KIT #8's
++/* compile t into buf (its code will live at final address addr); returns the size, 0 = not compiled (t->s->state says why) -- KIT #8's
+  * compiler, unchanged: the trace runs from the entry point in layout order up to the first instruction it does not compile */
+ static int
+ sj_compile (SjTrace *t, guint8 *buf, int cap, gsize addr)
+@@ -1134,7 +1234,7 @@
+ 	if (abort_op >= 0 && abort_op < MINT_LASTOP)
+ 		sj_st.abort_hist [abort_op]++;
+ 	if (nops < sj_min_ops) {
+-		t->state = SJ_S_OFF_SHORT;
++		t->s->state = SJ_S_OFF_SHORT;
+ 		return 0;
+ 	}
+ 	t->nops = (guint16) nops;
+@@ -1163,7 +1263,7 @@
+ 				for (s = 0; s < nstub; s++)
+ 					if (stubs [s].ip == tip) break;
+ 				if (s == nstub) {
+-					if (nstub >= SJ_W_MAP || off + 12 > cap) { t->state = SJ_S_OFF_SHORT; return 0; }
++					if (nstub >= SJ_W_MAP || off + 12 > cap) { t->s->state = SJ_S_OFF_SHORT; return 0; }
+ 					if (off & 2) { wr16 (buf + off, 0xbf00); off += 2; }
+ 					stubs [nstub].ip = tip; stubs [nstub++].off = (guint32) off;
+ 					off = sj_emit_exit (buf, off, (tip - t->ip) * (ptrdiff_t) sizeof (guint16));
+@@ -1172,7 +1272,7 @@
+ 			}
+ 		}
+ 		if (!sj_put_branch (buf + f->off, addr + f->off, addr + target_off, f->cond)) {
+-			t->state = SJ_S_OFF_SHORT;
++			t->s->state = SJ_S_OFF_SHORT;
+ 			return 0;
+ 		}
+ 	}
+@@ -1340,12 +1440,12 @@
+ 	if (t->abort_op < MINT_LASTOP)
+ 		sj_st.abort_hist [t->abort_op]++;
+ 	if (nemit < sj_min_ops) {
+-		t->state = SJ_S_OFF_SHORT;
++		t->s->state = SJ_S_OFF_SHORT;
+ 		return 0;
+ 	}
+ 	gboolean framed = ncall > 0;
+ 	if (framed && sj_veneer_off == 0xffffffffu)
+-		return t->state = SJ_S_OFF_SHORT, 0;   /* (no veneer island: cannot happen once the compiler thread runs) */
++		return t->s->state = SJ_S_OFF_SHORT, 0;   /* (no veneer island: cannot happen once the compiler thread runs) */
+ 	/* ---- the emission */
+ 	int nfix = 0, nstub = 0, off = 0, ntrap = 0;
+ 	if (framed) { wr16 (buf + off, 0xb50b); off += 2; }   /* push {r0, r1, r3, lr}: frame, locals, context, the return address */
+@@ -1365,7 +1465,7 @@
+ 		}
+ 		if (fall_pending && (!laid || p->ip != fall_succ)) {
+ 			/* the previous instruction falls through to an instruction that is not laid out next: a B.W to wherever that leads */
+-			if (nfix >= SJ_W_FIX || off + 4 > cap) return t->state = SJ_S_OFF_SHORT, 0;
++			if (nfix >= SJ_W_FIX || off + 4 > cap) return t->s->state = SJ_S_OFF_SHORT, 0;
+ 			wr16 (buf + off, 0xf000); wr16 (buf + off + 2, 0x9000);
+ 			SjFix *f = &fix [nfix++];
+ 			f->off = (guint32) off; f->kind = SJH_CONT; f->cond = 0; f->op = 0; f->target = fall_succ;
+@@ -1378,7 +1478,7 @@
+ 		if (p->disp == SJD_CODE || p->disp == SJD_INTR) {
+ 			int op = p->disp == SJD_CODE ? p->op : intr [i].op;
+ 			const SjStencil *st = &sj_stencils [sj_stencil_of [op]];
+-			if (off + st->len + 8 + 16 > cap) return t->state = SJ_S_OFF_SHORT, 0;
++			if (off + st->len + 8 + 16 > cap) return t->s->state = SJ_S_OFF_SHORT, 0;
+ 			if (st->align4 && (off & 2)) { wr16 (buf + off, 0xbf00); off += 2; }   /* nop: its literal pool stays 4-aligned */
+ 			p->off = (guint32) off;
+ 			memcpy (buf + off, st->code, st->len);
+@@ -1395,13 +1495,13 @@
+ 				else { v [2] = (guint16) (guint32) intr [i].k; v [3] = (guint16) ((guint32) intr [i].k >> 16); }
+ 				ok = sj_patch (buf, off, st, v, items, op, p->ip, succ, fix, &nfix);
+ 			}
+-			if (!ok) return t->state = SJ_S_OFF_SHORT, 0;
++			if (!ok) return t->s->state = SJ_S_OFF_SHORT, 0;
+ 			off += st->len;
+ 			stencil_bytes += st->len;
+ 			if (st->falls) { fall_pending = TRUE; fall_succ = succ; }
+ 		} else {
+ 			/* SJD_CALL: the call sequence (r0 = locals at every stencil boundary; [sp] frame, [sp+4] locals, [sp+8] context) */
+-			if (off + 26 + 16 > cap || nfix + 2 > SJ_W_FIX) return t->state = SJ_S_OFF_SHORT, 0;
++			if (off + 26 + 16 > cap || nfix + 2 > SJ_W_FIX) return t->s->state = SJ_S_OFF_SHORT, 0;
+ 			p->off = (guint32) off;
+ 			guint32 ipv = (guint32) (gsize) p->ip;
+ 			wr16 (buf + off, 0x9800); off += 2;                                                                     /* ldr r0, [sp] */
+@@ -1409,7 +1509,7 @@
+ 			wr16 (buf + off, 0xf240); wr16 (buf + off + 2, 0x0200); sj_put_imm16 (buf + off, ipv & 0xffff); off += 4;  /* movw r2, #lo(ip) */
+ 			wr16 (buf + off, 0xf2c0); wr16 (buf + off + 2, 0x0200); sj_put_imm16 (buf + off, ipv >> 16); off += 4;     /* movt r2, #hi(ip) */
+ 			wr16 (buf + off, 0x9b01); off += 2;                                                                     /* ldr r3, [sp, #4] */
+-			if (!sj_put_bl (buf + off, addr + off, (gsize) sj_block + sj_veneer_off)) return t->state = SJ_S_OFF_SHORT, 0;   /* bl <helper veneer> */
++			if (!sj_put_bl (buf + off, addr + off, (gsize) sj_block + sj_veneer_off)) return t->s->state = SJ_S_OFF_SHORT, 0;   /* bl <helper veneer> */
+ 			off += 4;
+ 			wr16 (buf + off, 0x2800); off += 2;                                                                     /* cmp r0, #0 */
+ 			wr16 (buf + off, 0xf040); wr16 (buf + off + 2, 0x8000);                                                 /* bne.w <odd exit at succ> */
+@@ -1431,7 +1531,7 @@
+ 		int k = sj_plan_find (plan, np, fall_succ);
+ 		if (k >= 0 && plan [k].disp == SJD_TRAP)
+ 			odd = TRUE;
+-		if (nstub >= SJ_W_MAP || off + 12 > cap) return t->state = SJ_S_OFF_SHORT, 0;
++		if (nstub >= SJ_W_MAP || off + 12 > cap) return t->s->state = SJ_S_OFF_SHORT, 0;
+ 		stubs [nstub].ip = (const guint16 *) ((gsize) fall_succ | (odd ? 1 : 0)); stubs [nstub++].off = (guint32) off;
+ 		off = sj_emit_exit9 (buf, off, (fall_succ - t->ip) * (ptrdiff_t) sizeof (guint16) | (odd ? 1 : 0), framed);
+ 		if (odd) ntrap++;
+@@ -1461,7 +1561,7 @@
+ 			for (s = 0; s < nstub; s++)
+ 				if (stubs [s].ip == key) break;
+ 			if (s == nstub) {
+-				if (nstub >= SJ_W_MAP || off + 14 > cap) return t->state = SJ_S_OFF_SHORT, 0;
++				if (nstub >= SJ_W_MAP || off + 14 > cap) return t->s->state = SJ_S_OFF_SHORT, 0;
+ 				if (off & 2) { wr16 (buf + off, 0xbf00); off += 2; }
+ 				stubs [nstub].ip = key; stubs [nstub++].off = (guint32) off;
+ 				off = sj_emit_exit9 (buf, off, (tip - t->ip) * (ptrdiff_t) sizeof (guint16) | (odd ? 1 : 0), framed);
+@@ -1471,7 +1571,7 @@
+ 			target_off = stubs [s].off;
+ 		}
+ 		if (!sj_put_branch (buf + f->off, addr + f->off, addr + target_off, f->cond))
+-			return t->state = SJ_S_OFF_SHORT, 0;
++			return t->s->state = SJ_S_OFF_SHORT, 0;
+ 	}
+ 	if (off & 2) { wr16 (buf + off, 0xbf00); off += 2; }
+ 	/* the trap sites: the odd stubs at instructions the record never reached (traps [0].slot = how many) */
+@@ -1493,6 +1593,7 @@
+ 			break;
+ 		if (!pass) {
+ 			traps = g_new0 (SjTrap, nt + 1);
++			sj_st.side_bytes += sizeof (SjTrap) * (nt + 1);
+ 			traps [0].slot = (guint16) nt;
+ 		}
+ 	}
+@@ -1553,7 +1654,7 @@
+ sj_keep_old (SjTrace *t)
+ {
+ 	mono_memory_barrier ();
+-	t->state = t->fn == sj_monitor ? SJ_S_MONITOR : SJ_S_LIVE;
++	t->s->state = t->s->fn == sj_monitor ? SJ_S_MONITOR : SJ_S_LIVE;
+ }
+ 
+ /* (review 2) a staged recompile that will not be published: its tables were never seen by anyone (the slow exit, the wrappers and lockstep
+@@ -1600,7 +1701,7 @@
+ 		SjTrace *t = sj_batch [i];
+ 		/* (review 2) a recompile: the trace's old code is in the block (an earlier window published it) and has run all along */
+ 		gboolean recompile = t->x && t->code != NULL;
+-		if (recompile && t->state != SJ_S_QUEUED) {
++		if (recompile && t->s->state != SJ_S_QUEUED) {
+ 			/* switched off while its recompile was staged (a lockstep mismatch on the old code): it stays off -- publishing would revive it */
+ 			sj_drop_pending (t);
+ 			sj_st.keep_off++;
+@@ -1614,7 +1715,7 @@
+ 				sj_keep_old (t);
+ 				continue;
+ 			}
+-			t->state = SJ_S_OFF_FULL;
++			t->s->state = SJ_S_OFF_FULL;
+ 			sj_set_opcode (t, MINT_SJ_NOP);
+ 			continue;
+ 		}
+@@ -1631,15 +1732,15 @@
+ 			mono_memory_barrier ();
+ 		}
+ 		if (mono_shepjit_mode == 2) {
+-			t->fn = sj_lockstep;
+-			t->state = SJ_S_LIVE;
++			t->s->fn = sj_lockstep;
++			t->s->state = SJ_S_LIVE;
+ 			sj_count_live (t);
+ 		} else if (sj_monitor_runs > 0) {
+-			t->fn = sj_monitor;
+-			t->state = SJ_S_MONITOR;
++			t->s->fn = sj_monitor;
++			t->s->state = SJ_S_MONITOR;
+ 		} else {
+-			t->fn = sj_live_fn (t);
+-			t->state = SJ_S_LIVE;
++			t->s->fn = sj_live_fn (t);
++			t->s->state = SJ_S_LIVE;
+ 			sj_count_live (t);
+ 			sj_learn_note (t, 'H');
+ 		}
+@@ -1668,7 +1769,7 @@
+ 	 * again only from LIVE / MONITOR, so a staged first compile is never requeued). (review 2) Worked out first: every way a recompile can
+ 	 * fail keeps that old code */
+ 	gboolean recompile = t->x && t->code != NULL;
+-	if (t->x && t->state != SJ_S_QUEUED) {
++	if (t->x && t->s->state != SJ_S_QUEUED) {
+ 		/* (review 2) switched off while it waited in the queue (a lockstep mismatch on its old code): nothing to compile, it stays off */
+ 		sj_st.keep_off++;
+ 		return;
+@@ -1685,7 +1786,7 @@
+ 				sj_keep_old (t);
+ 				return;
+ 			}
+-			t->state = SJ_S_OFF_FULL;
++			t->s->state = SJ_S_OFF_FULL;
+ 			sj_st.full_off++;
+ 			sj_set_opcode (t, MINT_SJ_NOP);
+ 			return;
+@@ -1704,7 +1805,7 @@
+ 			sj_keep_old (t);
+ 			return;
+ 		}
+-		if (t->state == SJ_S_OFF_SHORT) {
++		if (t->s->state == SJ_S_OFF_SHORT) {
+ 			sj_st.short_off++;
+ 			sj_learn_note (t, 'N');
+ 		}
+@@ -1748,18 +1849,24 @@
+ /* kit #9 counter decay: halve every COUNTING entry point's counter n times. (review fix) Off the main thread: the compiler thread runs it
+  * when the heartbeat asks (mono_shepjit_frame) -- it reads every entry point (6,000-8,400 of them, ~2-3 cache lines each), which cost the
+  * main thread an unmeasured few ms every heartbeat under sj_lock. The list's head is taken under the lock; the walk runs without it: an
+- * entry point is linked at the head under sj_lock and never unlinked or freed, so every node reachable from that head (and its next_all)
++ * entry point is linked at the head under sj_lock and never unlinked or freed, so every node reachable from that head (kit 14.4: every seed counted into a chunk)
+  * was written before it was linked. Racy with the interpreter's increments, as kit #8's counters always were (a heat estimate): a lost
+  * increment or a lost halving changes when a trace compiles, never what it runs. */
+ static void
+ sj_decay_walk (int n)
+ {
+ 	mono_os_mutex_lock (&sj_lock);
+-	SjTrace *head = sj_all;
++	SjSeedChunk *head = sj_seeds;
+ 	mono_os_mutex_unlock (&sj_lock);
+-	for (SjTrace *t = head; t; t = t->next_all)
+-		if (t->state == SJ_S_COUNTING && t->threshold > 1)
+-			t->hits >>= n;
++	/* (kit 14.4: the seeds' chunks -- 28 bytes an entry point, side by side) */
++	for (SjSeedChunk *ch = head; ch; ch = ch->next) {
++		gint32 cn = ch->n;
++		for (gint32 i = 0; i < cn; i++) {
++			SjSeed *sd = &ch->seeds [i];
++			if (sd->state == SJ_S_COUNTING && sd->threshold > 1)
++				sd->hits >>= n;
++		}
++	}
+ 	sj_st.decays += (guint32) n;
+ }
+ 
+@@ -1790,10 +1897,11 @@
+ 			sj_compile_one (t);
+ 		}
+ 		sj_publish ();
+-		if (sj_now_us () - last_dump > 60 * 1000 * 1000) {   /* (the tables and the learning cache, from this thread: never the main one) */
++		if (sj_now_us () - last_dump > (gint64) (sj_table_s > 0 ? sj_table_s : 60) * 1000 * 1000) {   /* (the tables and the learning cache, from this thread: never the main one) */
+ 			/* (review fix) one writer at a time: the end's dump (mono_shepjit_dump, the main thread) holds the lock -- skip this round */
+ 			if (mono_os_mutex_trylock (&sj_dump_lock) == 0) {
+-				sj_write_dump (FALSE);
++				if (sj_table_s > 0)   /* (kit 14.4: SHEPHERD_JIT_TABLE_S=0, the lean default -- the tables at the END only; the cache as before) */
++					sj_write_dump (FALSE);
+ 				sj_learn_save ();
+ 				mono_os_mutex_unlock (&sj_dump_lock);
+ 			}
+@@ -1847,18 +1955,18 @@
+ 	 * (mon_runs = 0), and a recompile that is not published gives the trace back in MONITOR, where the next run (>=) gives the verdict.
+ 	 * Kit #8's tier (SHEPHERD_JIT9=0) has no recompiles: the CAS always succeeds there, on the 32nd run as before. */
+ 	if (++t->mon_runs >= (guint32) sj_monitor_runs) {
+-		if (t->state != SJ_S_MONITOR) {
+-			if (t->mon_runs == (guint32) sj_monitor_runs && t->state == SJ_S_QUEUED)
++		if (t->s->state != SJ_S_MONITOR) {
++			if (t->mon_runs == (guint32) sj_monitor_runs && t->s->state == SJ_S_QUEUED)
+ 				sj_st.mon_deferred++;   /* (queued for a recompile: the verdict waits) */
+ 		} else if ((int) (t->mon_slots / t->mon_runs) < sj_min_slots) {
+-			if (mono_atomic_cas_i32 (&t->state, SJ_S_OFF_PENALTY, SJ_S_MONITOR) == SJ_S_MONITOR) {
+-				t->fn = sj_skip;
++			if (mono_atomic_cas_i32 (&t->s->state, SJ_S_OFF_PENALTY, SJ_S_MONITOR) == SJ_S_MONITOR) {
++				t->s->fn = sj_skip;
+ 				sj_set_opcode (t, MINT_SJ_NOP);
+ 				sj_st.penalty_off++;
+ 				sj_learn_note (t, 'N');
+ 			}
+-		} else if (mono_atomic_cas_i32 (&t->state, SJ_S_LIVE, SJ_S_MONITOR) == SJ_S_MONITOR) {
+-			t->fn = sj_live_fn (t);
++		} else if (mono_atomic_cas_i32 (&t->s->state, SJ_S_LIVE, SJ_S_MONITOR) == SJ_S_MONITOR) {
++			t->s->fn = sj_live_fn (t);
+ 			sj_count_live (t);
+ 			sj_learn_note (t, 'H');
+ 		}
+@@ -2013,15 +2121,15 @@
+ static ptrdiff_t
+ sj_record (InterpFrame *frame, unsigned char *locals, SjTrace *t, ThreadContext *context)
+ {
+-	if (t->state != SJ_S_RECORD)
++	if (t->s->state != SJ_S_RECORD)
+ 		return 3 * sizeof (guint16);   /* (another thread finished the record meanwhile: go on interpreting) */
+ 	int stop = 0;
+ 	const guint16 *nip = sj_walk_rec (frame, locals, context, t, t->ip + 3, &stop);
+ 	ptrdiff_t r = (nip - t->ip) * (ptrdiff_t) sizeof (guint16);
+ 	sj_st.rec_runs++;
+ 	sj_st.rec_ops += (guint64) (nip > t->ip ? nip - t->ip : 0);
+-	if (++t->x->rec_runs >= sj_record_runs && mono_atomic_cas_i32 (&t->state, SJ_S_QUEUED, SJ_S_RECORD) == SJ_S_RECORD) {
+-		t->fn = sj_skip;
++	if (++t->x->rec_runs >= sj_record_runs && mono_atomic_cas_i32 (&t->s->state, SJ_S_QUEUED, SJ_S_RECORD) == SJ_S_RECORD) {
++		t->s->fn = sj_skip;
+ 		sj_st.recorded++;
+ 		if (sj_intrinsics)
+ 			sj_note_calls (t);
+@@ -2029,8 +2137,8 @@
+ 			/* the queue is full: record a few more runs and try again */
+ 			t->x->rec_runs = (guint16) (sj_record_runs / 2);
+ 			mono_memory_barrier ();
+-			t->state = SJ_S_RECORD;
+-			t->fn = sj_record;
++			t->s->state = SJ_S_RECORD;
++			t->s->fn = sj_record;
+ 		}
+ 	}
+ 	return stop ? (r | 1) : r;   /* (odd: the walker's JIT call left a resume state -- MINT_SJ_ENTER's slow exit checks it) */
+@@ -2062,7 +2170,7 @@
+ 	}
+ 	t->x->trap_exits++;
+ 	sj_st.trap_exits++;
+-	int st = t->state;
++	int st = t->s->state;
+ 	gboolean live = st == SJ_S_LIVE || st == SJ_S_MONITOR;
+ 	if (live && t->x->seen && t->x->recompiles < sj_recompile_cap && slot > 0 && (guint32) slot < t->x->seen_span) {
+ 		/* record the path the trap took (the walker runs on from the trap instruction, for real: the interpreter goes on where it stops) */
+@@ -2071,12 +2179,12 @@
+ 		r = (nip - t->ip) * (ptrdiff_t) sizeof (guint16);
+ 		sj_st.trap_recs++;
+ 		if (++tr [i].exits >= (guint16) sj_trap_exits && !stop &&
+-		    mono_atomic_cas_i32 (&t->state, SJ_S_QUEUED, st) == st) {
++		    mono_atomic_cas_i32 (&t->s->state, SJ_S_QUEUED, st) == st) {
+ 			t->x->recompiles++;
+ 			if (!sj_enqueue (t)) {
+ 				t->x->recompiles--;
+ 				mono_memory_barrier ();
+-				t->state = st;   /* (the queue is full: the next exit tries again) */
++				t->s->state = st;   /* (the queue is full: the next exit tries again) */
+ 			}
+ 		}
+ 	} else if (live && t->x->recompiles >= sj_recompile_cap && tr [i].exits < 0xffff && ++tr [i].exits == (guint16) sj_trap_exits)
+@@ -2148,15 +2256,15 @@
+ 			sj_st.lock_first_races++;
+ 		if (nr <= 64)
+ 			g_print ("[shepjit] LOCKSTEP RACE %llu: %s entry +%d (kind %d, %d ops), run %u of this trace%s: try 1 trace exit +%d, interpreter exit +%d, frame byte %d; agreed on try %d\n",
+-				 (unsigned long long) nr, t->name ? t->name : "?", (int) (t->ip - (guint16 *) t->imethod->jinfo->code_start), t->kind, t->nops, run,
++				 (unsigned long long) nr, t->name ? t->name : "?", (int) (t->ip - (guint16 *) t->imethod->jinfo->code_start), t->s->kind, t->nops, run,
+ 				 run == 1 ? " (ITS FIRST RUN)" : "", (int) (r_trace0 / 2), (int) (r_interp0 / 2), diff_at0, attempt + 1);
+ 	} else if (attempt == 3) {
+ 		sj_st.lock_mismatch++;
+ 		g_print ("[shepjit] LOCKSTEP MISMATCH %s entry +%d (kind %d, %d ops): trace exit +%d, interpreter exit +%d, frame byte %d: trace %08x interpreter %08x (3 tries)\n",
+-			 t->name ? t->name : "?", (int) (t->ip - (guint16 *) t->imethod->jinfo->code_start), t->kind, t->nops,
++			 t->name ? t->name : "?", (int) (t->ip - (guint16 *) t->imethod->jinfo->code_start), t->s->kind, t->nops,
+ 			 (int) (r_trace / 2), (int) (r_interp / 2), diff_at, diff_at >= 0 ? *(guint32 *) (after + diff_at) : 0, diff_at >= 0 ? *(guint32 *) (locals + diff_at) : 0);
+-		t->state = SJ_S_OFF_LOCKSTEP;
+-		t->fn = sj_skip;
++		t->s->state = SJ_S_OFF_LOCKSTEP;
++		t->s->fn = sj_skip;
+ 		sj_set_opcode (t, MINT_SJ_NOP);
+ 		sj_st.lockstep_off++;
+ 	}
+@@ -2250,6 +2358,11 @@
+ 		if (sj_k9 && n > 0 && n < len)
+ 			n += g_snprintf (buf + n, (gulong) (len - n), "; old code kept: block full %u, window failed %u, off while queued %u; monitor verdicts put off %u",
+ 				sj_st.keep_full, sj_st.keep_window, sj_st.keep_off, sj_st.mon_deferred);
++		/* kit 14.4: the side data */
++		if (n > 0 && n < len)
++			n += g_snprintf (buf + n, (gulong) (len - n), "; kit 14.4 side data %s (SHEPHERD_K144_JIT_LEAN=%d): %u seeds in %u chunks, %u traces, %llu KiB asked of the C heap (names %s, tables every %d s)",
++				sj_lean ? "lean" : "as kit 14.3", sj_lean, sj_st.entry_points [0] + sj_st.entry_points [1] + sj_st.entry_points [2], sj_st.seed_chunks, sj_st.bodies,
++				(unsigned long long) (sj_st.side_bytes / 1024), sj_keep_names ? "kept" : "not kept", sj_table_s);
+ 	}
+ 	return n;
+ }
+@@ -2302,16 +2415,41 @@
+ 	if (sj_k9)
+ 		g_string_append (g, "\tcflags\tcalls\tintrinsics\ttraps\ttrap_exits\tslow_exits\trecompiles\truns\tavg_slots\tend_runs\twin_runs\twin_slots\tcallee\tcallee_il\tcallee_getter");
+ 	g_string_append (g, "\n");
+-	/* the text is built under the lock, the card is written without it */
+-	(void) end;
+-	mono_os_mutex_lock (&sj_lock);
+-	for (SjTrace *t = sj_all; t; t = t->next_all) {
+-		if (t->state == SJ_S_COUNTING)
++	/* the text is built under the lock, the card is written without it. Kit 14.4: the END's table (the host's thread, at the session's fullest
++	 * moment) goes to the card in 16 KiB slices -- kit 14.3 built all of it first, ~0.6 MB in a string that doubled up to 1 MiB -- and a trace
++	 * whose name is not kept is named by its learning-cache key (the END runs on the host's own thread, the periodic table on the compiler
++	 * thread: neither may ask the runtime for a name; SHEPHERD_JIT_NAMES=1 keeps the names). Verify round: the lock is let go for each slice's
++	 * card write (the game's threads still transform and queue while the END runs, and sj_lock is theirs too) and the walk goes on where it
++	 * stopped -- a chunk is never freed or moved, its n only grows and a seed's t is set once, so the position stays valid; a chunk linked
++	 * meanwhile sits before it (not in this table: rows are what each seed held when the walk reached it, as before) */
++	g_snprintf (path, sizeof (path), "%s/shepjit-traces.tsv", dir);
++	FILE *fe = end ? fopen (path, "w") : NULL;
++	mono_os_mutex_lock (&sj_lock);
++	SjSeedChunk *ch = sj_seeds;
++	gint32 ci = 0;
++	for (;;) {
++		while (ch && ci >= ch->n) {
++			ch = ch->next;
++			ci = 0;
++		}
++		if (!ch)
++			break;
++		SjSeed *sd = &ch->seeds [ci++];
++		if (sd->state == SJ_S_COUNTING)
+ 			continue;
+-		g_string_append_printf (g, "%u\t%d\t%s\t%d\t%u\t%u\t%u\t%u\t%llu\t%s\t%d\t%d\t%s", t->order, t->state, sj_kind_name (t->kind), t->hits, t->nops, t->code_bytes,
++		SjTrace *t = sd->t;
++		if (!t) {
++			/* (refused before it had a trace: no compiler thread / the block full) */
++			g_string_append_printf (g, "0\t%d\t%s\t%d\t0\t0\t0\t0\t0\t-\t-1\t%d\t?%s\n", sd->state, sj_kind_name (sd->kind), sd->hits, sd->il_offset,
++				sj_k9 ? "\t0\t0\t0\t0\t0\t0\t0\t0\t0.0\t0\t0\t0\t-\t-\t-" : "");
++			continue;
++		}
++		char nm_key [16];
++		g_snprintf (nm_key, sizeof (nm_key), "#%08x", t->key);
++		g_string_append_printf (g, "%u\t%d\t%s\t%d\t%u\t%u\t%u\t%u\t%llu\t%s\t%d\t%d\t%s", t->order, t->s->state, sj_kind_name (t->s->kind), t->s->hits, t->nops, t->code_bytes,
+ 			 t->full_slots, t->mon_runs, t->mon_runs ? (unsigned long long) (t->mon_slots / t->mon_runs) : 0ull,
+ 			 t->abort_op < MINT_LASTOP ? mono_interp_opname (t->abort_op) : "end",
+-			 t->imethod && t->imethod->jinfo ? (int) (t->ip - (guint16 *) t->imethod->jinfo->code_start) : -1, t->il_offset, t->name ? t->name : "?");
++			 t->imethod && t->imethod->jinfo ? (int) (t->ip - (guint16 *) t->imethod->jinfo->code_start) : -1, t->s->il_offset, t->name ? t->name : nm_key);
+ 		if (sj_k9 && t->x)
+ 			g_string_append_printf (g, "\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%llu\t%.1f\t%u\t%llu\t%llu%s\n", t->x->cflags, t->x->ncalls, t->x->nintrins, t->x->ntraps, t->x->trap_exits, t->x->call_stops,
+ 				t->x->recompiles, (unsigned long long) t->x->runs, t->x->runs ? (double) t->x->slots_run / (double) t->x->runs : 0.0, t->x->end_runs,
+@@ -2320,10 +2458,15 @@
+ 			g_string_append (g, "\t0\t0\t0\t0\t0\t0\t0\t0\t0.0\t0\t0\t0\t-\t-\t-\n");
+ 		else
+ 			g_string_append (g, "\n");
++		if (fe && g->len >= 16384) {
++			mono_os_mutex_unlock (&sj_lock);
++			fwrite (g->str, 1, g->len, fe);
++			g_string_truncate (g, 0);
++			mono_os_mutex_lock (&sj_lock);
++		}
+ 	}
+ 	mono_os_mutex_unlock (&sj_lock);
+-	g_snprintf (path, sizeof (path), "%s/shepjit-traces.tsv", dir);
+-	FILE *f = fopen (path, "w");
++	FILE *f = end ? fe : fopen (path, "w");
+ 	if (f) {
+ 		fwrite (g->str, 1, g->len, f);
+ 		fclose (f);
+--- a/src/mono/mono/mini/interp/shepjit.h
++++ b/src/mono/mono/mini/interp/shepjit.h
+@@ -48,6 +48,23 @@
+ 
+ enum { SJ_K_ENTRY = 0, SJ_K_LOOP, SJ_K_RESUME };
+ 
++/* KIT 14.4 (vita/notes/kit14-4-jit.md; vita/patches/k144-jit.patch): the tier's side data, leaner. An entry point is a 28-byte SEED (what
++ * MINT_SJ_ENTRY counts on and MINT_SJ_ENTER dispatches through), handed out of 1,024-seed chunks; everything else an entry point needs
++ * once it turns hot -- the SjTrace below -- is allocated when it is first queued or recorded (kit 14.3: every entry point was an 88-byte
++ * newlib block from the transform on; ~3 in 4 never turn hot). Which traces compile, when, and what they run is unchanged: only where the
++ * counters live. SHEPHERD_K144_JIT_LEAN=0 allocates the trace with the seed and keeps each method's name and the 60 s table write, as
++ * kit 14.3 did. */
++typedef struct SjSeed SjSeed;
++struct SjSeed {
++	SjFn fn;                     /* what MINT_SJ_ENTER calls (with t): sj_skip (go on interpreting) -> the record -> the monitor -> the code */
++	SjTrace *t;                  /* NULL until the entry point is first queued or recorded; set once (before MINT_SJ_ENTER is), never changed */
++	volatile gint32 hits;        /* counted by MINT_SJ_ENTRY (racy: a heat estimate, never exact) */
++	volatile gint32 state;
++	gint32 threshold;            /* hits before it is queued: SHEPHERD_JIT_THRESHOLD, or 1 for a trace the learning cache says is hot */
++	gint32 il_offset;            /* the entry point's basic block (IL offset: stable across runtime builds, unlike IR offsets) */
++	guint16 kind, pad;
++};
++
+ /* kit #9: the per-trace data kit #9 adds (SjTrace.x) */
+ typedef struct SjTraceK9 SjTraceK9;
+ struct SjTraceK9 {
+@@ -78,22 +95,17 @@
+ 
+ 
+ struct SjTrace {
+-	SjFn fn;                     /* what MINT_SJ_ENTER calls: sj_skip (go on interpreting) -> the monitor -> the code */
++	SjSeed *s;                   /* kit 14.4: the entry point's seed (fn, hits, state, threshold, kind, il_offset live there) */
+ 	InterpMethod *imethod;
+ 	guint16 *ip;                 /* the entry point opcode in imethod->code */
+-	volatile gint32 hits;        /* counted by MINT_SJ_ENTRY (racy: a heat estimate, never exact) */
+-	volatile gint32 state;
+-	guint16 kind, nops, abort_op, code_bytes;
++	guint16 nops, abort_op, code_bytes;
+ 	guint32 order;               /* first-use order: the queue position */
+ 	guint32 full_slots;          /* IR slots from the entry point to the trace's last instruction (a run that gets there 'pays in full') */
+ 	gpointer code;               /* in the ForVM block (Thumb: fn = code | 1) */
+ 	char *name;                  /* the method, taken when queued (interpreter thread) */
+ 	guint32 mon_runs;            /* monitored runs (lockstep mode: the lockstep runs of this trace) */
+ 	guint64 mon_slots;           /* IR slots advanced by the monitored runs (each run counted at most full_slots) */
+-	gint32 threshold;            /* hits before it is queued: SHEPHERD_JIT_THRESHOLD, or 1 for a trace the learning cache says is hot */
+ 	guint32 key;                 /* the learning cache's key: FNV-1a of the method's full name (0 = not computed) */
+-	gint32 il_offset;            /* the entry point's basic block (IL offset: stable across runtime builds, unlike IR offsets) */
+-	SjTrace *next_all;
+ 	/* kit #9 (vita/notes/kit9-jit.md): everything else kit #9 keeps per trace lives in x, allocated when the entry point is first queued or
+ 	 * recorded -- the ~2/3 of entry points that never get there cost 4 bytes, not ~100 (newlib) */
+ 	struct SjTraceK9 *x;
+@@ -105,7 +117,8 @@
+ 
+ void mono_shepjit_init (void);
+ void mono_shepjit_insert_entry_points (InterpMethod *imethod, void *td);
+-void mono_shepjit_queue (SjTrace *t);
++/* kit 14.4: called with the entry point's seed, its opcode and its method (the trace itself is made here, by the thread that wins the state) */
++void mono_shepjit_queue (SjSeed *s, guint16 *ip, InterpMethod *imethod);
+ /* the host: the ForVM block it allocated before the arena (vita/shepherd/host.c), and the call that pins a latency-tolerant worker */
+ MONO_API void mono_shepjit_set_block (int uid, void *base, guint32 size);
+ MONO_API void mono_shepjit_set_pin (void (*pin) (const char *who));

@@ -179,7 +179,7 @@ for r in a.forbid: forbid.update(tree_hashes(r))
 z = zipfile.ZipFile(a.vpk)
 names = z.namelist()
 allowed = re.compile(r"^(eboot\.bin|sce_sys/param\.sfo|sce_sys/icon0\.png|managed/[A-Za-z0-9_.\-]+\.dll" + (r"|module/shepherd\.suprx" if a.launcher else "") +
-                     (r"|managed-ilz/[A-Za-z0-9_.\-]+\.dll" if a.vpk_ilz else "") +
+                     (r"|managed-ilz/[A-Za-z0-9_.\-]+\.dll|managed-ilz/VERIFIED\.tsv" if a.vpk_ilz else "") +   # (kit 14.4 boot: the build's record of the pairs)
                      (r"|sce_sys/livearea/contents/(template\.xml|bg\.png|startup\.png)" if a.allow_livearea else "") +
                      r"|version-history\.txt" + r")$")   # kit #12 (menusb): Settings > PS Vita > Version History (our own text, checked below)
 strays = [x for x in names if not allowed.match(x)]
@@ -199,7 +199,7 @@ ok(not unknown, f"all {len(dlls)} managed DLLs ({total} bytes) are byte-identica
 # kit #12 walkb (--vpk-ilz): every managed-ilz/<name>.dll is the compressed-IL form of the VPK's own managed/<name>.dll -- k10_ilz.py's verify
 # (every method body identical, the metadata streams identical except the RVA columns, the MVID, field data, resources, the header's record of
 # the original); so its provenance and the derived-code scan below are the original's
-ilzs = [x for x in names if x.startswith("managed-ilz/")]
+ilzs = [x for x in names if x.startswith("managed-ilz/") and x.endswith(".dll")]
 if a.vpk_ilz or ilzs:
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
     import k10_ilz
@@ -214,6 +214,23 @@ if a.vpk_ilz or ilzs:
         if vbad: ilz_bad.append(f"{x}: {'; '.join(vbad)}")
     ok(a.vpk_ilz and ilzs and not ilz_bad, f"managed-ilz/: {len(ilzs)} DLL(s), each the verified compressed-IL form of its managed/ original (kit #12 vpkilz)"
        + (" -- none packaged" if not ilzs else "") + (" -- packaged without --vpk-ilz" if not a.vpk_ilz else "") + (f": {ilz_bad[:5]}" if ilz_bad else ""))
+    # kit 14.4 boot (row c, vita/notes/kit14-4-boot.md): managed-ilz/VERIFIED.tsv, the build's record the host takes instead of reading every byte of
+    # a pair at the first start after an install -- each row must be exactly what the VPK's own bytes give (k10_ilz.record_line: the sizes, the
+    # first-KiB and whole CRC-32s, each checked against the ILZ header's own record), one row per packaged form, nothing else
+    if "managed-ilz/VERIFIED.tsv" in names:
+        rec_bad = []
+        try:
+            got = [l for l in z.read("managed-ilz/VERIFIED.tsv").decode("ascii").splitlines() if l and not l.startswith("#")]
+        except Exception as e:
+            got = []; rec_bad.append(f"unreadable ({e})")
+        want = []
+        for x in sorted(ilzs):
+            try: want.append(k10_ilz.record_line(os.path.basename(x)[:-4], z.read("managed/" + os.path.basename(x)), z.read(x)))
+            except Exception as e: rec_bad.append(f"{x}: {e}")
+        if sorted(got) != sorted(want):
+            rec_bad.append(f"{len(set(got) - set(want))} row(s) not as the VPK's bytes give, {len(set(want) - set(got))} pair(s) without their row")
+        ok(not rec_bad, f"managed-ilz/VERIFIED.tsv: {len(got)} row(s), each = the values the VPK's own pair gives (kit 14.4 boot: the build's record the host takes)"
+           + (f": {rec_bad[:3]}" if rec_bad else ""))
 ok(not derived, f"no VPK file equals a file of the game's Managed / runtime/ManagedVita / the pack ({len(forbid)} files compared)" + (": " + "; ".join(derived) if derived else ""))
 eng = sorted(x for x in dlls if os.path.basename(x)[:-4] in ("Shepherd.Engine", "Shepherd.Assets", "Shepherd.Hooks", "Microsoft.Bcl.AsyncInterfaces"))
 print(f"       engine assemblies in the VPK: {' '.join(eng)}")

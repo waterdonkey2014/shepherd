@@ -1,0 +1,982 @@
+SHEPHERD-VITA kit 15, track cardstore (vita/notes/kit15-cardstore.md): THE CARD CODE STORE -- a trace's code pre-baked on the Mac, kept on
+the card per area, attached instead of recorded and compiled. BAKE (SHEPHERD_JIT_CARD_BAKE, a Mac / vlx arm): the compiler thread writes
+every compile as a record -- the code with its address-dependent fields cleared, the RELOCATIONS (a data item of the method by its index, a
+stencil helper by its number, the address of an instruction of the method's IR, the BL to the veneer island), the reached-instruction
+bitmap the compile used, the trap sites, and a hash of exactly the IR the compiler read. vita/tools/k15_cardstore.py makes per-area blobs
+(a sorted index + the records). LOAD (SHEPHERD_JIT_CARD): the host opens an area's blob at the area's scene note; an entry point that
+turns hot is looked up (key + IR offset + IR hash) and queued to be ATTACHED: the compiler thread reads its record, resolves the
+relocations against this process and hands the bytes to sj_compile_one's own placement and publish (a hole or the bump pointer, the
+batch's one window, the entry point switched after a barrier). From there it is a trace like any other: monitored, trapped, recompiled,
+evicted by k15-evict's pass, attached again when hot again. What the store does not hold -- or holds for another IR -- takes the JIT's own
+path. VERIFY (SHEPHERD_JIT_CARD_VERIFY, a test arm): each attach is compared byte for byte with the JIT's own compile from the blob's
+record. Everything is off until the host calls mono_shepjit_card_config (vita/shepherd/k15_card.inc.c; kit 15 ships it OFF: the Mac proof
+only). Applied after k15-evict.patch (build-runtime-k9.sh, kind jit; SHEPHERD_K15_CARD_PATCH=0 = without). Made by <work>/tools/
+mkpatch_card.py + card_section.c from the tree after k15-evict.patch; touches shepjit.c / shepjit.h only (no stencil, no interp.c hunk:
+the stencil table regenerates byte for byte).
+
+--- a/src/mono/mono/mini/interp/shepjit.c
++++ b/src/mono/mono/mini/interp/shepjit.c
+@@ -365,6 +365,7 @@
+ 
+ /* ------------------------------------------------------------------ init */
+ static void sj_learn_load (void);
++static void sj_card_init (void);
+ 
+ static int
+ sj_env_int (const char *name, int def, int lo, int hi)
+@@ -458,6 +459,7 @@
+ 	if (sj_ev_reheat <= 0)
+ 		sj_ev_reheat = mono_shepjit_threshold;
+ 	sj_room_now = sj_block_size;
++	sj_card_init ();   /* kit 15 cardstore: the store in force? the bake file */
+ 	mono_os_sem_init (&sj_sem, 0);
+ 	sj_q = g_new0 (SjTrace *, SJ_QCAP);
+ 	char *lp = g_getenv ("SHEPHERD_JIT_LEARN");
+@@ -1108,9 +1110,16 @@
+ 
+ /* kit 14.4: the learning cache's key (and, where names are kept, the name) of a trace that is about to be queued or recorded -- on the
+  * interpreter thread (the compiler never calls into the runtime) */
++#ifdef SJ_HARNESS
++static guint32 (*sj_harness_key) (InterpMethod *im);   /* (kit 15 cardstore, vita/jit/sjtest's card modes) */
++#endif
+ static void
+ sj_name_key (SjTrace *t)
+ {
++#ifdef SJ_HARNESS
++	if (sj_harness_key)
++		t->key = sj_harness_key (t->imethod);
++#endif
+ 	if (t->name && t->key)
+ 		return;
+ #ifdef SJ_HARNESS
+@@ -1129,6 +1138,9 @@
+ 		g_free (nm);
+ }
+ 
++static int sj_card_on;
++static volatile gint32 sj_card_open_n;
++static gboolean sj_card_find (SjTrace *t);
+ void
+ mono_shepjit_queue (SjSeed *sd, guint16 *ip, InterpMethod *imethod)
+ {
+@@ -1157,6 +1169,31 @@
+ 			sj_set_opcode_at (ip, MINT_SJ_NOP);
+ 		}
+ 		return;
++	}
++	if (sj_card_on && sj_card_open_n > 0) {
++		/* KIT 15 cardstore: the store first -- an entry whose IR hash is this method's IR is queued to be ATTACHED (no recorded runs, no
++		 * compile: the compiler thread relocates the pre-baked code and publishes it as its own). Not there: the JIT's own path below */
++		if (mono_atomic_cas_i32 (&sd->state, SJ_S_QUEUED, SJ_S_COUNTING) != SJ_S_COUNTING)
++			return;
++		SjTrace *t = sj_body (sd, ip, imethod);
++		if (!t->x) {
++			t->x = g_new0 (SjTraceK9, 1);
++			sj_st.side_bytes += sizeof (SjTraceK9);
++		}
++		sj_name_key (t);
++		t->x->card_gen = 0;
++		if (!t->x->card_bad && !t->code && sj_card_find (t)) {
++			if (sj_enqueue (t))
++				return;
++			t->x->card_gen = 0;   /* the queue is full: count on, as the JIT's path does */
++			gint32 h = sd->hits;
++			sd->threshold = h < G_MAXINT32 - mono_shepjit_threshold ? h + mono_shepjit_threshold : G_MAXINT32;
++			mono_memory_barrier ();
++			sd->state = SJ_S_COUNTING;
++			return;
++		}
++		mono_memory_barrier ();
++		sd->state = SJ_S_COUNTING;   /* (this thread held the state: given back, and taken again just below) */
+ 	}
+ 	if (sj_record_runs > 0 && mono_shepjit_mode) {
+ 		/* kit #9: record first -- the walker runs this entry point the next SHEPHERD_JIT_RECORD times (sj_record), then it is queued */
+@@ -1224,6 +1261,28 @@
+ static SjIntrinsic *sj_w_intr;
+ static guint32 *sj_w_bl;       /* kit 15: the offsets of the last compile's BLs (the only address-dependent bytes of a trace: re-aimed when it is placed into a hole) */
+ static int sj_w_nbl;
++/* KIT 15 cardstore (vita/notes/kit15-cardstore.md): the last compile's RELOCATIONS -- every field of its code that holds an address of this
++ * process (noted only while a bake is on: sj_w_rel is NULL otherwise) */
++enum { SJR_DATA_LO = 1, SJR_DATA_HI, SJR_HELPER_LO, SJR_HELPER_HI, SJR_IP_LO, SJR_IP_HI, SJR_BL, SJR_KINDS };
++typedef struct { guint16 off; guint8 kind; guint8 pad; guint32 arg; } SjRel;   /* arg: the data item's index / the helper's number / the IR slot from the entry opcode */
++#define SJ_W_REL 8192
++static SjRel *sj_w_rel;
++static int sj_w_nrel, sj_rel_bad;
++static guint8 *sj_w_seen;      /* (bake: the reached bits the last compile used; the card section) */
++static inline void
++sj_rel_note (guint32 off, int kind, guint32 arg)
++{
++	if (!sj_w_rel)
++		return;
++	if (sj_w_nrel >= SJ_W_REL || off > 0xffffu) {
++		sj_rel_bad = 1;
++		return;
++	}
++	SjRel *r = &sj_w_rel [sj_w_nrel++];
++	r->off = (guint16) off; r->kind = (guint8) kind; r->pad = 0; r->arg = arg;
++}
++static int sj_card_baking, sj_card_verify;
++static guint8 *sj_card_vbuf;
+ static void
+ sj_work_alloc (void)
+ {
+@@ -1238,6 +1297,13 @@
+ 	sj_w_plan = g_new0 (SjPlan, SJ_W_MAP);
+ 	sj_w_intr = g_new0 (SjIntrinsic, SJ_W_MAP);
+ 	sj_w_bl = g_new0 (guint32, SJ_W_MAP);
++	/* kit 15 cardstore: a bake's notes (64 KiB + 128 B), VERIFY's second compile buffer -- only in those test / Mac arms */
++	if (sj_card_baking && !sj_w_rel) {
++		sj_w_seen = (guint8 *) g_malloc0 ((SJ_SEEN_MAX + 7) / 8);
++		sj_w_rel = g_new0 (SjRel, SJ_W_REL);
++	}
++	if (sj_card_verify && !sj_card_vbuf)
++		sj_card_vbuf = (guint8 *) g_malloc (SJ_SCRATCH_CAP);
+ }
+ 
+ static int
+@@ -1438,10 +1504,10 @@
+ 		case SJH_A16: sj_put_imm16 (p, v [ho->arg]); break;
+ 		case SJH_W32_LO: sj_put_imm16 (p, (guint32) READ32 (v + ho->arg) & 0xffff); break;
+ 		case SJH_W32_HI: sj_put_imm16 (p, (guint32) READ32 (v + ho->arg) >> 16); break;
+-		case SJH_DATA_LO: sj_put_imm16 (p, (guint32) (gsize) items [v [ho->arg]] & 0xffff); break;
+-		case SJH_DATA_HI: sj_put_imm16 (p, (guint32) (gsize) items [v [ho->arg]] >> 16); break;
+-		case SJH_HELPER_LO: sj_put_imm16 (p, (guint32) (gsize) sj_helper_addr [ho->arg] & 0xffff); break;
+-		case SJH_HELPER_HI: sj_put_imm16 (p, (guint32) (gsize) sj_helper_addr [ho->arg] >> 16); break;
++		case SJH_DATA_LO: sj_put_imm16 (p, (guint32) (gsize) items [v [ho->arg]] & 0xffff); sj_rel_note ((guint32) (off + ho->off), SJR_DATA_LO, v [ho->arg]); break;
++		case SJH_DATA_HI: sj_put_imm16 (p, (guint32) (gsize) items [v [ho->arg]] >> 16); sj_rel_note ((guint32) (off + ho->off), SJR_DATA_HI, v [ho->arg]); break;
++		case SJH_HELPER_LO: sj_put_imm16 (p, (guint32) (gsize) sj_helper_addr [ho->arg] & 0xffff); sj_rel_note ((guint32) (off + ho->off), SJR_HELPER_LO, ho->arg); break;
++		case SJH_HELPER_HI: sj_put_imm16 (p, (guint32) (gsize) sj_helper_addr [ho->arg] >> 16); sj_rel_note ((guint32) (off + ho->off), SJR_HELPER_HI, ho->arg); break;
+ 		case SJH_CONT: case SJH_TAKEN: case SJH_EXIT: {
+ 			if (*nfix >= SJ_W_FIX)
+ 				return FALSE;
+@@ -1478,6 +1544,15 @@
+ 		for (guint32 s = 0; s < t->x->seen_span; s++)
+ 			if (sj_seen_bit (t, s))
+ 				max_seen = s;
++	/* kit 15 cardstore: a bake notes the relocations and the reached bits THIS compile used (the record may gain bits while it is read;
++	 * a compile from the noted bits alone makes the same plan: the same bits at every instruction it visits, the same last bit) */
++	sj_w_nrel = 0;
++	sj_rel_bad = 0;
++	if (sj_w_seen) {
++		memset (sj_w_seen, 0, (SJ_SEEN_MAX + 7) / 8);
++		if (rec && max_seen < SJ_SEEN_MAX)
++			sj_w_seen [max_seen >> 3] |= (guint8) (1 << (max_seen & 7));
++	}
+ 	/* ---- the plan */
+ 	int np = 0, nemit = 0, ncall = 0, nintr = 0;
+ 	const guint16 *ip = t->ip + 3;
+@@ -1493,6 +1568,8 @@
+ 		SjPlan *p = &plan [np];
+ 		p->ip = ip; p->op = (guint16) op; p->off = 0; p->odd = 0;
+ 		gboolean reached = !rec || sj_seen_bit (t, s);
++		if (rec && reached && sj_w_seen && s < SJ_SEEN_MAX)
++			sj_w_seen [s >> 3] |= (guint8) (1 << (s & 7));   /* (kit 15 cardstore) */
+ 		if (sj_marker (op)) {
+ 			p->disp = SJD_MARK;
+ 		} else if (!reached) {
+@@ -1589,6 +1666,7 @@
+ 				else if (intr [i].kind == SJI_LDSFLD) { v [2] = 0; v [3] = 1; }
+ 				else { v [2] = (guint16) (guint32) intr [i].k; v [3] = (guint16) ((guint32) intr [i].k >> 16); }
+ 				ok = sj_patch (buf, off, st, v, items, op, p->ip, succ, fix, &nfix);
++				sj_rel_bad = 1;   /* (kit 15 cardstore: a getter's vtable / field address is no data item -- not bakeable) */
+ 			}
+ 			if (!ok) return t->s->state = SJ_S_OFF_SHORT, 0;
+ 			off += st->len;
+@@ -1601,11 +1679,14 @@
+ 			guint32 ipv = (guint32) (gsize) p->ip;
+ 			wr16 (buf + off, 0x9800); off += 2;                                                                     /* ldr r0, [sp] */
+ 			wr16 (buf + off, 0x9902); off += 2;                                                                     /* ldr r1, [sp, #8] */
++			sj_rel_note ((guint32) off, SJR_IP_LO, (guint32) (p->ip - t->ip));       /* (kit 15 cardstore: the call's ip, the BL below) */
++			sj_rel_note ((guint32) off + 4, SJR_IP_HI, (guint32) (p->ip - t->ip));
+ 			wr16 (buf + off, 0xf240); wr16 (buf + off + 2, 0x0200); sj_put_imm16 (buf + off, ipv & 0xffff); off += 4;  /* movw r2, #lo(ip) */
+ 			wr16 (buf + off, 0xf2c0); wr16 (buf + off + 2, 0x0200); sj_put_imm16 (buf + off, ipv >> 16); off += 4;     /* movt r2, #hi(ip) */
+ 			wr16 (buf + off, 0x9b01); off += 2;                                                                     /* ldr r3, [sp, #4] */
+ 			if (!sj_put_bl (buf + off, addr + off, (gsize) sj_block + sj_veneer_off)) return t->s->state = SJ_S_OFF_SHORT, 0;   /* bl <helper veneer> */
+ 			sj_w_bl [sj_w_nbl++] = (guint32) off;   /* (kit 15: ncall <= nemit <= sj_max_ops < SJ_W_MAP) */
++			sj_rel_note ((guint32) off, SJR_BL, 0);
+ 			off += 4;
+ 			wr16 (buf + off, 0x2800); off += 2;                                                                     /* cmp r0, #0 */
+ 			wr16 (buf + off, 0xf040); wr16 (buf + off + 2, 0x8000);                                                 /* bne.w <odd exit at succ> */
+@@ -1730,8 +1811,669 @@
+ sj_now_us (void)
+ {
+ 	return mono_100ns_ticks () / 10;
++}
++
++/* ------------------------------------------------------------------ KIT 15: THE CARD CODE STORE (vita/notes/kit15-cardstore.md)
++ * See shepjit.h for the model. Here: the IR hash (exactly what the compiler reads of a method), the bake (the compiler thread writes each
++ * compile's record), the blobs (the host opens / closes them; the index in memory, the file open), the lookup (an interpreter thread, at
++ * the moment an entry point turns hot) and the attach (the compiler thread: read, relocate, then sj_compile_one places and publishes it as
++ * its own output). Nothing here knows a game; all of it is off until the host calls mono_shepjit_card_config.
++ *
++ * WHAT A TRACE'S CODE DEPENDS ON (sj_compile9, read from its source): the IR words from the entry opcode to the first instruction outside
++ * the plan (and that instruction's opcode), the record (which of them were reached), the tier's configuration (the stencil table, the
++ * mode, calls on / off, the op limits) -- all position-independent -- and four kinds of ADDRESS: a data item of the method (a MOVW / MOVT
++ * pair of imethod->data_items [k]), a stencil helper (a pair of its address), the address of a MINT_JIT_CALL instruction (a pair: the
++ * call helper's ip argument) and the BL to the veneer island. Those four are the relocations; everything else is copied as it is.
++ * A getter intrinsic holds a vtable / a field address that is no data item: a trace with one is not baked (they are off by default). */
++#define SJ_CARD_MAX 4
++/* a bake record / a blob's record (little endian, as the console and the Mac both are; 64 bytes, then seen [(seen_span + 7) / 8],
++ * trap slots [ntraps] (guint16), cmap [cmap_len], code [code_len], relocations [nrel] (SjRel), padded to 4) */
++typedef struct {
++	guint32 key, ipoff, code_size, span;   /* the method's name key; the entry opcode's byte offset in its IR; the IR's size; the slots the compiler read */
++	guint32 h1, h2;                        /* the hash of those slots (sj_card_hash) */
++	gint32 il, frame;
++	guint16 kind, area, nops, abort_op, abort_slot, ncalls, seen_span, ntraps, code_len, nrel, cmap_len;
++	guint8 recompiles, cflags;
++	guint32 full_slots, pad;
++} SjCardRec;
++typedef struct { guint32 key, ipoff, code_size, span, h1, h2, off, len; } SjCardEnt;   /* a blob's index entry (sorted by key, ipoff) */
++typedef struct { FILE *f; SjCardEnt *e; guint32 n; guint16 gen; guint32 attached; char name [64]; } SjCardBlob;
++
++static int sj_card_cfg_load, sj_card_cfg_verify, sj_card_cfg_bake, sj_card_nohash;
++static char *sj_card_bake_path, *sj_card_id, *sj_card_boot_path;
++static int sj_card_boot_slot, sj_card_boot_out [4];   /* the boot blob, opened at the tier's init (the host asks for it at its first heartbeat) */
++static FILE *sj_card_bake_f;
++static mono_mutex_t sj_card_io;   /* the blobs' files and the bake file (the compiler thread reads / writes; the host opens / closes) */
++static char sj_card_sig_s [320];
++static SjCardBlob sj_cards [SJ_CARD_MAX];   /* (the table and each index: under sj_lock) */
++static guint16 sj_card_gen_next;
++static int sj_card_frame, sj_card_area_n;
++static struct {
++	guint32 opened, refused, closed, lookups, not_found, hash_miss, found, attached, reattached, stale, io, nofit, verify_ok, verify_bad, verify_noroom, baked, bake_skipped, bake_failed, index_bytes, areas;
++	guint64 bytes, rec_bytes, rel [SJR_KINDS], read_us, reloc_us, bake_bytes, open_us;
++	guint32 bad_key, bad_ipoff; gint32 bad_at, bad_n, bad_m;   /* the first VERIFY difference */
++} sj_cs;
++
++static const char *
++sj_card_sig (void)
++{
++	if (!sj_card_sig_s [0])
++		g_snprintf (sj_card_sig_s, sizeof (sj_card_sig_s), "sjc1 %s ops %d-%d rec %d id %s", sj_learn_tag (), sj_min_ops, sj_max_ops, sj_record_runs > 0 ? 1 : 0,
++			sj_card_id ? sj_card_id : "-");
++	return sj_card_sig_s;
+ }
+ 
++/* the hash of what the compiler read: the instructions from the entry opcode over `span` slots (an entry-point marker -- whose opcode the
++ * tier itself rewrites and whose operand is a seed's address -- counts as one fixed word), the span, the distance to the end of the IR and
++ * the opcode of the first instruction outside. FALSE = the IR does not even decode over that span (not the method the record was made of). */
++static gboolean
++sj_card_hash (const guint16 *ip, guint32 span, const guint16 *code_end, guint32 *h1, guint32 *h2)
++{
++	guint32 a = 2166136261u, b = 0x9e3779b9u;
++#define SJ_MIX(w) do { guint32 w_ = (guint32) (w); a = (a ^ (w_ & 0xff)) * 16777619u; a = (a ^ ((w_ >> 8) & 0xff)) * 16777619u; a = (a ^ (w_ >> 16)) * 16777619u; \
++		b = (b ^ w_) * 0x85ebca6bu; b = (b << 13) | (b >> 19); } while (0)
++	const guint16 *p = ip, *end = ip + span;
++	if (span < 3 || span > 0x7fffffu || end > code_end)
++		return FALSE;
++	while (p < end) {
++		int op = *p;
++		if (op >= MINT_LASTOP)
++			return FALSE;
++		int len = sj_oplen (p);
++		if (len <= 0 || len > end - p)
++			return FALSE;
++		if (sj_marker (op))
++			SJ_MIX (MINT_SJ_ENTRY);
++		else
++			for (int i = 0; i < len; i++)
++				SJ_MIX (p [i]);
++		p += len;
++	}
++	SJ_MIX (span);
++	SJ_MIX ((guint32) (code_end - ip));
++	SJ_MIX (p < code_end ? (sj_marker (*p) ? MINT_SJ_ENTRY : *p) : 0xffffu);
++#undef SJ_MIX
++	*h1 = a;
++	*h2 = b;
++	return TRUE;
++}
++
++/* a relocation's field cleared (the bake) or set (the attach) */
++static gboolean
++sj_card_put (guint8 *code, gsize addr, const SjRel *r, guint32 v)
++{
++	guint8 *p = code + r->off;
++	switch (r->kind) {
++	case SJR_DATA_LO: case SJR_HELPER_LO: case SJR_IP_LO: sj_put_imm16 (p, v & 0xffff); return TRUE;
++	case SJR_DATA_HI: case SJR_HELPER_HI: case SJR_IP_HI: sj_put_imm16 (p, v >> 16); return TRUE;
++	case SJR_BL: return sj_put_bl (p, addr + r->off, (gsize) v);
++	}
++	return FALSE;
++}
++
++/* ---- the bake (the compiler thread, right after a compile of its own: the code is in its scratch buffer, the plan's results in t) */
++static void
++sj_card_bake (SjTrace *t, const guint8 *code, int n)
++{
++	SjTraceK9 *x = t->x;
++	if (!sj_card_bake_f || !x || n <= 0 || n > 65535)
++		return;
++	InterpMethod *im = t->imethod;
++	const guint16 *cs = (const guint16 *) im->jinfo->code_start, *ce = (const guint16 *) ((guint8 *) cs + im->jinfo->code_size);
++	SjCardRec r;
++	memset (&r, 0, sizeof (r));
++	r.span = x->pending_full_slots;
++	if (sj_rel_bad || x->nintrins || !t->key || !sj_card_hash (t->ip, r.span, ce, &r.h1, &r.h2)) {
++		sj_cs.bake_skipped++;   /* (a getter intrinsic's addresses are no data items; more relocations than the list holds) */
++		return;
++	}
++	r.key = t->key;
++	r.ipoff = (guint32) ((guint8 *) t->ip - (guint8 *) cs);
++	r.code_size = (guint32) im->jinfo->code_size;
++	r.il = t->s->il_offset;
++	r.frame = sj_card_frame;
++	r.kind = t->s->kind;
++	r.area = (guint16) sj_card_area_n;
++	r.nops = t->nops;
++	r.abort_op = (guint16) (sj_marker (t->abort_op) ? MINT_SJ_ENTRY : t->abort_op);   /* (another entry point's marker: the tier rewrites its opcode) */
++	r.abort_slot = x->abort_slot;
++	r.ncalls = x->ncalls;
++	r.seen_span = x->seen ? x->seen_span : 0;
++	SjTrap *tr = x->pending_traps;
++	r.ntraps = tr ? tr [0].slot : 0;
++	r.code_len = (guint16) n;
++	r.nrel = (guint16) sj_w_nrel;
++	gboolean cm = (mono_shepjit_mode == 2 || sj_want_cmap) && x->pending_cmap;
++	r.cmap_len = (guint16) (cm ? (r.span + 8) / 8 : 0);
++	r.recompiles = x->recompiles;
++	r.cflags = (guint8) (x->cflags & ~SJ_C_INTR_EVER);
++	r.full_slots = r.span;
++	guint32 sb = (guint32) (r.seen_span + 7) / 8;
++	guint32 len = (guint32) sizeof (r) + sb + 2u * r.ntraps + r.cmap_len + (guint32) n + (guint32) sizeof (SjRel) * r.nrel;
++	guint32 padded = (len + 3u) & ~3u;
++	guint8 *buf = (guint8 *) g_try_malloc (padded + 8);
++	if (!buf) {
++		sj_cs.bake_failed++;
++		return;
++	}
++	memset (buf, 0, padded + 8);
++	guint8 *p = buf;
++	guint32 magic = 0x31524a53u;   /* "SJR1" */
++	memcpy (p, &magic, 4); memcpy (p + 4, &padded, 4); p += 8;
++	memcpy (p, &r, sizeof (r)); p += sizeof (r);
++	if (sb) { memcpy (p, sj_w_seen, sb); p += sb; }
++	for (int i = 1; i <= r.ntraps; i++) { memcpy (p, &tr [i].slot, 2); p += 2; }
++	if (r.cmap_len) { memcpy (p, x->pending_cmap, r.cmap_len); p += r.cmap_len; }
++	guint8 *c = p;
++	memcpy (c, code, (size_t) n); p += n;
++	for (int i = 0; i < sj_w_nrel; i++) {
++		/* every address-dependent field cleared: two bakes of the same trace are the same bytes wherever the process put things */
++		SjRel *rl = &sj_w_rel [i];
++		if (rl->kind == SJR_BL) { wr16 (c + rl->off, 0xf000); wr16 (c + rl->off + 2, 0xd000); }
++		else sj_card_put (c, 0, rl, 0);
++	}
++	memcpy (p, sj_w_rel, sizeof (SjRel) * (size_t) sj_w_nrel);
++	mono_os_mutex_lock (&sj_card_io);
++	if (sj_card_bake_f && fwrite (buf, 1, padded + 8, sj_card_bake_f) == padded + 8) {
++		sj_cs.baked++;
++		sj_cs.bake_bytes += padded + 8;
++	} else
++		sj_cs.bake_failed++;
++	mono_os_mutex_unlock (&sj_card_io);
++	g_free (buf);
++}
++
++/* ---- the lookup (an interpreter thread: the entry point just turned hot and this thread holds its state) */
++static gboolean
++sj_card_find (SjTrace *t)
++{
++	SjTraceK9 *x = t->x;
++	InterpMethod *im = t->imethod;
++	const guint16 *cs = (const guint16 *) im->jinfo->code_start, *ce = (const guint16 *) ((guint8 *) cs + im->jinfo->code_size);
++	guint32 ipoff = (guint32) ((guint8 *) t->ip - (guint8 *) cs), key = t->key;
++	enum { NC = 6 };
++	SjCardEnt cand [NC];
++	guint8 cslot [NC];
++	guint16 cgen [NC];
++	int nc = 0;
++	sj_cs.lookups++;
++	mono_os_mutex_lock (&sj_lock);
++	for (int s = 0; s < SJ_CARD_MAX; s++) {
++		SjCardBlob *b = &sj_cards [s];
++		if (!b->f || !b->n)
++			continue;
++		guint32 lo = 0, hi = b->n;
++		while (lo < hi) {   /* the first entry not below (key, ipoff) */
++			guint32 mid = lo + (hi - lo) / 2;
++			const SjCardEnt *e = &b->e [mid];
++			if (e->key < key || (e->key == key && e->ipoff < ipoff)) lo = mid + 1; else hi = mid;
++		}
++		for (; lo < b->n && b->e [lo].key == key && b->e [lo].ipoff == ipoff && nc < NC; lo++) {
++			cand [nc] = b->e [lo]; cslot [nc] = (guint8) s; cgen [nc] = b->gen; nc++;
++		}
++	}
++	mono_os_mutex_unlock (&sj_lock);
++	if (!nc) {
++		sj_cs.not_found++;
++		return FALSE;
++	}
++	/* the newest blob's entry whose IR hash is this method's IR now */
++	int best = -1;
++	for (int i = 0; i < nc; i++) {
++		guint32 h1, h2;
++		if (cand [i].code_size != (guint32) im->jinfo->code_size || !sj_card_hash (t->ip, cand [i].span, ce, &h1, &h2))
++			continue;
++		if ((h1 != cand [i].h1 || h2 != cand [i].h2) && !sj_card_nohash)
++			continue;
++		if (best < 0 || (guint16) (cgen [i] - cgen [best]) < 0x8000u)
++			best = i;
++	}
++	if (best < 0) {
++		sj_cs.hash_miss++;
++		return FALSE;
++	}
++	x->card_slot = cslot [best];
++	x->card_off = cand [best].off;
++	x->card_len = cand [best].len;
++	mono_memory_barrier ();
++	x->card_gen = cgen [best];
++	sj_cs.found++;
++	return TRUE;
++}
++
++/* ---- the attach (the compiler thread). The record's code into buf (its place will be addr), every relocation resolved against this
++ * process; the record's bitmap becomes the trace's. set: the plan's results go into t as sj_compile9 would leave them (VERIFY lets the
++ * JIT's own compile set them, then compares). Returns the code's size; 0 = the record cannot be used; -1 = no room for it now. */
++static int
++sj_card_emit (SjTrace *t, guint8 *buf, int cap, gsize addr, const SjCardRec *r, const guint8 *var, guint32 var_len, gboolean set)
++{
++	SjTraceK9 *x = t->x;
++	InterpMethod *im = t->imethod;
++	const guint16 *ce = (const guint16 *) ((guint8 *) im->jinfo->code_start + im->jinfo->code_size);
++	guint32 sb = (guint32) (r->seen_span + 7) / 8;
++	guint64 need = (guint64) sb + 2u * r->ntraps + r->cmap_len + r->code_len + (guint64) sizeof (SjRel) * r->nrel;
++	gboolean want_cm = mono_shepjit_mode == 2 || sj_want_cmap;
++	if (need > var_len || r->code_len < 4 || (r->code_len & 1) || r->nrel > SJ_W_REL || r->full_slots != r->span || r->span < 3 || (guint32) (ce - t->ip) < r->span ||
++	    (want_cm && r->cmap_len != (r->span + 8) / 8) || r->nops == 0)
++		return 0;
++	if ((int) r->code_len > cap)
++		return -1;
++	const guint8 *seen = var, *traps = seen + sb, *cmap = traps + 2u * r->ntraps, *code = cmap + r->cmap_len;
++	const guint8 *rels = code + r->code_len;
++	/* the record (the reached instructions): the trace's own from here on -- a trap exit records into it, a recompile reads it */
++	guint32 span = (guint32) MIN (ce - t->ip, SJ_SEEN_MAX);
++	if (r->seen_span) {
++		if (r->seen_span != span || sj_record_runs <= 0)
++			return 0;
++		if (!x->seen) {
++			x->seen = (guint8 *) g_malloc0 (sb);
++			x->seen_span = (guint16) span;
++			sj_st.side_bytes += sb;
++		}
++		memcpy (x->seen, seen, sb);
++	} else if (x->seen || sj_record_runs > 0)
++		return 0;
++	memcpy (buf, code, r->code_len);
++	gboolean framed = (r->cflags & SJ_C_FRAMED) != 0;
++	int nbl = 0;
++	guint64 nrel [SJR_KINDS] = { 0 };
++	for (int i = 0; i < r->nrel; i++) {
++		SjRel rl;
++		memcpy (&rl, rels + (size_t) i * sizeof (SjRel), sizeof (SjRel));
++		guint32 v;
++		if ((guint32) rl.off + 4 > r->code_len || (rl.off & 1))
++			return 0;
++		switch (rl.kind) {
++		case SJR_DATA_LO: case SJR_DATA_HI: v = (guint32) (gsize) im->data_items [rl.arg]; break;
++		case SJR_HELPER_LO: case SJR_HELPER_HI:
++			if (rl.arg >= SJ_HELPER_COUNT)
++				return 0;
++			v = (guint32) (gsize) sj_helper_addr [rl.arg];
++			break;
++		case SJR_IP_LO: case SJR_IP_HI:
++			if (rl.arg >= r->span)
++				return 0;
++			v = (guint32) (gsize) (t->ip + rl.arg);
++			break;
++		case SJR_BL:
++			if (!framed || sj_veneer_off == 0xffffffffu || nbl >= SJ_W_MAP)
++				return 0;
++			v = (guint32) ((gsize) sj_block + sj_veneer_off);
++			sj_w_bl [nbl++] = rl.off;
++			break;
++		default:
++			return 0;
++		}
++		if (!sj_card_put (buf, addr, &rl, v))
++			return 0;
++		nrel [rl.kind]++;
++	}
++	if (framed != (r->ncalls > 0) || (r->ncalls && nbl != r->ncalls))
++		return 0;
++	sj_w_nbl = nbl;   /* (sj_compile_one re-aims them when the trace goes into a hole) */
++	for (int k = 1; k < SJR_KINDS; k++)
++		sj_cs.rel [k] += nrel [k];
++	if (!set)
++		return r->code_len;
++	SjTrap *tr = NULL;
++	if (r->ntraps) {
++		tr = g_new0 (SjTrap, r->ntraps + 1);
++		sj_st.side_bytes += sizeof (SjTrap) * ((gsize) r->ntraps + 1);
++		tr [0].slot = r->ntraps;
++		for (int i = 1; i <= r->ntraps; i++)
++			memcpy (&tr [i].slot, traps + 2 * (i - 1), 2);
++	}
++	if (want_cm) {
++		guint8 *cm = (guint8 *) g_malloc0 (r->cmap_len);
++		memcpy (cm, cmap, r->cmap_len);
++		x->pending_cmap = cm;
++	}
++	t->nops = r->nops;
++	t->abort_op = r->abort_op;
++	x->abort_slot = r->abort_slot;
++	x->pending_full_slots = r->full_slots;
++	x->ncalls = r->ncalls;
++	x->nintrins = 0;
++	x->cflags = (guint8) ((x->cflags & SJ_C_INTR_EVER) | r->cflags);
++	x->pending_traps = tr;
++	x->ntraps = r->ntraps;
++	t->code_bytes = r->code_len;
++	if (t->abort_op < MINT_LASTOP)
++		sj_st.abort_hist [t->abort_op]++;   /* (the reports' abort table counts an attached trace as a compiled one) */
++	return r->code_len;
++}
++
++static int sj_compile9 (SjTrace *t, guint8 *buf, int cap, gsize addr);
++
++static int
++sj_card_compile (SjTrace *t, guint16 gen, guint8 *buf, int cap, gsize addr)
++{
++	SjTraceK9 *x = t->x;
++	gint64 t0 = sj_now_us ();
++	guint8 *rec = NULL;
++	int n = 0, why = 0;
++	guint32 len = x->card_len;
++	mono_os_mutex_lock (&sj_card_io);
++	mono_os_mutex_lock (&sj_lock);
++	SjCardBlob *b = x->card_slot < SJ_CARD_MAX ? &sj_cards [x->card_slot] : NULL;
++	FILE *f = b && b->f && b->gen == gen ? b->f : NULL;
++	mono_os_mutex_unlock (&sj_lock);
++	if (!f)
++		why = 1;   /* the blob was closed while the trace waited in the queue */
++	else if (len < sizeof (SjCardRec) || len > 512u * 1024u || !(rec = (guint8 *) g_try_malloc (len)))
++		why = 2;
++	else if (fseek (f, (long) x->card_off, SEEK_SET) != 0 || fread (rec, 1, len, f) != len)
++		why = 2;
++	mono_os_mutex_unlock (&sj_card_io);
++	gint64 t1 = sj_now_us ();
++	sj_cs.read_us += (guint64) (t1 - t0);
++	if (!why)
++		sj_cs.rec_bytes += len;
++	SjCardRec r;
++	if (!why) {
++		memcpy (&r, rec, sizeof (r));
++		if (r.key != t->key || r.ipoff != (guint32) ((guint8 *) t->ip - (guint8 *) t->imethod->jinfo->code_start))
++			why = 2;   /* (not the record the index promised) */
++	}
++	if (!why) {
++		n = sj_card_emit (t, buf, cap, addr, &r, rec + sizeof (r), len - (guint32) sizeof (r), !sj_card_verify);
++		if (n <= 0)
++			why = n < 0 ? 4 : 3;
++		else if (sj_card_verify) {
++			/* the JIT's own compile from the same record, at the same address: the attached bytes and everything the plan leaves in the
++			 * trace must be the same -- else the JIT's are used and the difference is counted (a test arm: its gate is 0 different) */
++			int m = sj_compile9 (t, sj_card_vbuf, cap, addr);
++			SjTrap *pt = x->pending_traps;
++			int nt = pt ? pt [0].slot : 0;
++			guint32 sbv = (guint32) (r.seen_span + 7) / 8;
++			const guint8 *vtr = rec + sizeof (r) + sbv, *vcm = vtr + 2u * r.ntraps;
++			int at = -1;
++			gboolean same = m == n && nt == r.ntraps && t->nops == r.nops && x->pending_full_slots == r.full_slots && x->ncalls == r.ncalls &&
++				(sj_marker (t->abort_op) ? MINT_SJ_ENTRY : t->abort_op) == r.abort_op &&
++				x->abort_slot == r.abort_slot && (guint8) (x->cflags & ~SJ_C_INTR_EVER) == r.cflags;
++			for (int i = 0; same && i < n; i++)
++				if (buf [i] != sj_card_vbuf [i]) { same = FALSE; at = i; }
++			for (int i = 1; same && i <= nt; i++)
++				if (memcmp (&pt [i].slot, vtr + 2 * (i - 1), 2)) same = FALSE;
++			if (same && r.cmap_len && x->pending_cmap && memcmp (x->pending_cmap, vcm, r.cmap_len))
++				same = FALSE;
++			if (same)
++				sj_cs.verify_ok++;
++			else if (m <= 0 && cap < SJ_SCRATCH_CAP) {
++				/* the JIT's own compile gave up for ROOM (it wants slack beyond the code's size; the record's exact size fitted): nothing to
++				 * compare -- not attached now, tried again when there is room */
++				sj_cs.verify_noroom++;
++				n = -1;
++				why = 4;
++			} else {
++				if (!sj_cs.verify_bad++) {
++					sj_cs.bad_key = t->key; sj_cs.bad_ipoff = r.ipoff; sj_cs.bad_at = at; sj_cs.bad_n = n; sj_cs.bad_m = m;
++				}
++				if (m > 0)
++					memcpy (buf, sj_card_vbuf, (size_t) m);
++				n = m > 0 ? m : 0;
++				if (n <= 0)
++					why = 3;
++			}
++		}
++	}
++	g_free (rec);
++	sj_cs.reloc_us += (guint64) (sj_now_us () - t1);
++	if (why) {
++		if (why == 1) sj_cs.stale++; else if (why == 2) sj_cs.io++; else sj_cs.nofit++;
++		return why == 4 ? -1 : 0;
++	}
++	x->recompiles = r.recompiles;
++	x->from_card = 1;
++	sj_cs.attached++;
++	if (t->s->evictions)
++		sj_cs.reattached++;   /* (dropped through eviction, hot again, attached again) */
++	sj_cs.bytes += (guint64) n;
++	mono_os_mutex_lock (&sj_lock);
++	if (b->f && b->gen == gen)
++		b->attached++;
++	mono_os_mutex_unlock (&sj_lock);
++	return n;
++}
++
++/* the entry could not be attached: the entry point goes back to counting and takes the JIT's own path at its next hit (the opcode is
++ * still MINT_SJ_ENTRY: a trace queued for an attach never ran anything). stay: the store may be tried again (no room now) */
++static void
++sj_card_miss (SjTrace *t, gboolean again)
++{
++	SjSeed *sd = t->s;
++	if (!again)
++		t->x->card_bad = 1;
++	gint32 h = sd->hits;
++	sd->threshold = again ? (h < G_MAXINT32 - mono_shepjit_threshold ? h + mono_shepjit_threshold : G_MAXINT32) : (h < G_MAXINT32 - 1 ? h + 1 : G_MAXINT32);
++	sd->fn = sj_skip;
++	mono_memory_barrier ();
++	sd->state = SJ_S_COUNTING;
++	if (again)
++		sj_pressure_req = sj_evict_on;
++}
++
++/* ---- the host's calls */
++void
++mono_shepjit_card_config (const int *cfg, int n, const char *bake_path, const char *id, const char *boot_path)
++{
++	sj_card_cfg_load = n > 0 && cfg [0];
++	sj_card_cfg_verify = n > 1 && cfg [1];
++	sj_card_cfg_bake = n > 2 && cfg [2];
++	sj_card_nohash = n > 3 && cfg [3];
++	g_free (sj_card_bake_path);
++	g_free (sj_card_id);
++	g_free (sj_card_boot_path);
++	sj_card_boot_path = boot_path && *boot_path ? g_strdup (boot_path) : NULL;
++	sj_card_bake_path = bake_path && *bake_path ? g_strdup (bake_path) : NULL;
++	sj_card_id = id && *id ? g_strdup (id) : NULL;
++}
++
++/* mono_shepjit_init, the tier on */
++static void
++sj_card_init (void)
++{
++	mono_os_mutex_init (&sj_card_io);
++	gboolean can = sj_k9 && !sj_intrinsics && !sj_count_mode;
++	sj_card_on = sj_card_cfg_load && can && sj_evict_on;   /* (an attached trace leaves through eviction: no store without it) */
++	sj_card_verify = sj_card_on && sj_card_cfg_verify;
++	sj_card_baking = 0;
++	if (sj_card_cfg_bake && can && sj_card_bake_path) {
++		FILE *f = fopen (sj_card_bake_path, "wb");
++		if (f) {
++			const char *sig = sj_card_sig ();
++			guint32 magic = 0x31424a53u, sl = (guint32) strlen (sig), pl = (sl + 4u) & ~3u;   /* "SJB1" */
++			char pad [4] = { 0 };
++			fwrite (&magic, 1, 4, f); fwrite (&pl, 1, 4, f); fwrite (sig, 1, sl, f); fwrite (pad, 1, pl - sl, f);
++			sj_card_bake_f = f;
++			sj_card_baking = 1;
++		} else
++			sj_cs.bake_failed++;
++	}
++	/* the boot area's blob: open before the first method is transformed (the host's first heartbeat is 50 frames in) */
++	sj_card_boot_slot = 0;
++	sj_card_boot_out [3] = 6;
++	if (sj_card_on && sj_card_boot_path)
++		sj_card_boot_slot = mono_shepjit_card_open (sj_card_boot_path, sj_card_boot_out);
++}
++
++/* the boot blob the tier opened at its init: its slot + 1 (0 = none), out as mono_shepjit_card_open's */
++int
++mono_shepjit_card_boot (int *out)
++{
++	if (out)
++		memcpy (out, sj_card_boot_out, sizeof (sj_card_boot_out));
++	return sj_card_boot_slot;
++}
++
++int
++mono_shepjit_card_open (const char *path, int *out)
++{
++	int why = 0, slot = -1;
++	gint64 t0 = sj_now_us ();
++	FILE *f = NULL;
++	SjCardEnt *e = NULL;
++	guint32 n = 0;
++	char name [64] = "";
++	if (out)
++		memset (out, 0, 4 * sizeof (int));
++	if (!sj_card_on || !mono_shepjit_mode)
++		why = 6;
++	else if (!(f = fopen (path, "rb")))
++		why = 1;
++	else {
++		guint32 hd [2] = { 0, 0 }, nl = 0;
++		char sig [320];
++		const char *mine = sj_card_sig ();
++		if (fread (hd, 4, 2, f) != 2 || hd [0] != 0x31434a53u || hd [1] >= sizeof (sig) || fread (sig, 1, hd [1], f) != hd [1])   /* "SJC1" */
++			why = 2;
++		else if (strlen (mine) > hd [1] || strncmp (sig, mine, hd [1]) || (strlen (mine) < hd [1] && sig [strlen (mine)]))
++			why = 3;
++		else if (fread (&n, 4, 1, f) != 1 || fread (&nl, 4, 1, f) != 1 || nl >= sizeof (name) || fread (name, 1, nl, f) != nl || n > (1u << 20))
++			why = 2;
++		else if (n && !(e = (SjCardEnt *) g_try_malloc ((gsize) n * sizeof (SjCardEnt))))
++			why = 4;
++		else if (n && fread (e, sizeof (SjCardEnt), n, f) != n)
++			why = 2;
++		name [sizeof (name) - 1] = 0;
++		for (guint32 i = 1; !why && i < n; i++)
++			if (e [i].key < e [i - 1].key || (e [i].key == e [i - 1].key && e [i].ipoff < e [i - 1].ipoff))
++				why = 2;   /* (the index is not sorted: the lookup's search would miss) */
++	}
++	if (!why) {
++		mono_os_mutex_lock (&sj_lock);
++		for (int s = 0; s < SJ_CARD_MAX && slot < 0; s++)
++			if (!sj_cards [s].f)
++				slot = s;
++		if (slot >= 0) {
++			SjCardBlob *b = &sj_cards [slot];
++			if (!++sj_card_gen_next)
++				sj_card_gen_next = 1;
++			b->e = e; b->n = n; b->gen = sj_card_gen_next; b->attached = 0;
++			memcpy (b->name, name, sizeof (b->name));
++			mono_memory_barrier ();
++			b->f = f;
++			sj_card_open_n++;
++			sj_cs.opened++;
++			sj_cs.index_bytes += n * (guint32) sizeof (SjCardEnt);
++		}
++		mono_os_mutex_unlock (&sj_lock);
++		if (slot < 0)
++			why = 5;
++	}
++	if (why) {
++		if (f)
++			fclose (f);
++		g_free (e);
++		if (why != 6)
++			sj_cs.refused++;
++	}
++	gint64 dt = sj_now_us () - t0;
++	sj_cs.open_us += (guint64) dt;
++	if (out) {
++		out [0] = (int) n; out [1] = (int) (n * sizeof (SjCardEnt)); out [2] = (int) dt; out [3] = why;
++	}
++	return why ? 0 : slot + 1;
++}
++
++void
++mono_shepjit_card_close (int slot1, int *out)
++{
++	if (out)
++		out [0] = 0;
++	if (slot1 < 1 || slot1 > SJ_CARD_MAX || !mono_shepjit_mode)
++		return;
++	SjCardBlob *b = &sj_cards [slot1 - 1];
++	mono_os_mutex_lock (&sj_lock);
++	FILE *f = b->f;
++	SjCardEnt *e = b->e;
++	guint32 n = b->n;
++	if (f) {
++		b->f = NULL; b->e = NULL; b->n = 0; b->gen = 0;   /* (an attach still queued finds no such generation: it takes the JIT's path) */
++		sj_card_open_n--;
++		sj_cs.closed++;
++		sj_cs.index_bytes -= n * (guint32) sizeof (SjCardEnt);
++		if (out)
++			out [0] = (int) b->attached;
++	}
++	mono_os_mutex_unlock (&sj_lock);
++	if (!f)
++		return;
++	mono_os_mutex_lock (&sj_card_io);   /* (the compiler thread may be reading a record: it holds this for the read) */
++	fclose (f);
++	mono_os_mutex_unlock (&sj_card_io);
++	g_free (e);
++}
++
++void
++mono_shepjit_card_area (int frame, const char *name)
++{
++	if (!mono_shepjit_mode)
++		return;
++	sj_card_frame = frame;
++	sj_card_area_n++;
++	sj_cs.areas++;
++	if (!sj_card_baking)
++		return;
++	guint32 nl = name ? (guint32) strlen (name) : 0;
++	if (nl > 200)
++		nl = 200;
++	guint32 pl = 8u + ((nl + 4u) & ~3u), magic = 0x31414a53u, ord = (guint32) sj_card_area_n;   /* "SJA1" */
++	guint8 buf [8 + 8 + 204];
++	memset (buf, 0, sizeof (buf));
++	gint32 fr = frame;
++	memcpy (buf, &magic, 4); memcpy (buf + 4, &pl, 4); memcpy (buf + 8, &fr, 4); memcpy (buf + 12, &ord, 4);
++	if (nl)
++		memcpy (buf + 16, name, nl);
++	mono_os_mutex_lock (&sj_card_io);
++	if (sj_card_bake_f) {
++		fwrite (buf, 1, 8 + pl, sj_card_bake_f);
++		fflush (sj_card_bake_f);
++	}
++	mono_os_mutex_unlock (&sj_card_io);
++}
++
++void
++mono_shepjit_card_end (void)
++{
++	if (!mono_shepjit_mode || !sj_card_baking)
++		return;
++	mono_os_mutex_lock (&sj_card_io);
++	if (sj_card_bake_f) {
++		fclose (sj_card_bake_f);
++		sj_card_bake_f = NULL;
++	}
++	mono_os_mutex_unlock (&sj_card_io);
++}
++
++int
++mono_shepjit_card_report (char *buf, int len)
++{
++	if (!mono_shepjit_mode)
++		return g_snprintf (buf, (gulong) len, "kit 15 card off (the JIT is off)");
++	if (!sj_card_on && !sj_card_baking)
++		return g_snprintf (buf, (gulong) len, "kit 15 card off (%s)", sj_card_cfg_load && !sj_evict_on ? "the store needs JIT eviction" :
++			(sj_card_cfg_load || sj_card_cfg_bake) ? "not with getter intrinsics / count mode / SHEPHERD_JIT9=0" : "not asked for");
++	int n = g_snprintf (buf, (gulong) len,
++		"kit 15 card %s%s: blobs open %d (opened %u, closed %u, refused %u; index %u B in memory); lookups %u (not in a blob %u, IR hash differs %u, found %u); "
++		"ATTACHED %u traces (%u of them again after an eviction; %llu B of code from %llu B of records; relocations: data %llu, helper %llu, ip %llu, bl %llu); not attached: blob closed meanwhile %u, record unreadable %u, "
++		"does not fit %u; verify: %u identical, %u not compared (no room for the JIT's own compile), %u DIFFERENT",
++		sj_card_on ? "ON" : "load off", sj_card_verify ? " + VERIFY" : "", (int) sj_card_open_n, sj_cs.opened, sj_cs.closed, sj_cs.refused, sj_cs.index_bytes,
++		sj_cs.lookups, sj_cs.not_found, sj_cs.hash_miss, sj_cs.found, sj_cs.attached, sj_cs.reattached, (unsigned long long) sj_cs.bytes, (unsigned long long) sj_cs.rec_bytes,
++		(unsigned long long) (sj_cs.rel [SJR_DATA_LO] + sj_cs.rel [SJR_DATA_HI]), (unsigned long long) (sj_cs.rel [SJR_HELPER_LO] + sj_cs.rel [SJR_HELPER_HI]),
++		(unsigned long long) (sj_cs.rel [SJR_IP_LO] + sj_cs.rel [SJR_IP_HI]), (unsigned long long) sj_cs.rel [SJR_BL], sj_cs.stale, sj_cs.io, sj_cs.nofit,
++		sj_cs.verify_ok, sj_cs.verify_noroom, sj_cs.verify_bad);
++	if (sj_cs.verify_bad && n > 0 && n < len)
++		n += g_snprintf (buf + n, (gulong) (len - n), " (the first: key #%08x ir+%u, card %d B / jit %d B, first byte %d)", sj_cs.bad_key, sj_cs.bad_ipoff, sj_cs.bad_n,
++			sj_cs.bad_m, sj_cs.bad_at);
++	if (n > 0 && n < len)
++		n += g_snprintf (buf + n, (gulong) (len - n), "; opens %llu us, record reads %llu us, relocate%s %llu us; bake %s: %u records (%llu B), %u not bakeable, %u write errors, %u areas%s",
++			(unsigned long long) sj_cs.open_us, (unsigned long long) sj_cs.read_us, sj_card_verify ? " + verify compile" : "", (unsigned long long) sj_cs.reloc_us,
++			sj_card_baking ? "ON" : "off", sj_cs.baked, (unsigned long long) sj_cs.bake_bytes, sj_cs.bake_skipped, sj_cs.bake_failed, sj_cs.areas,
++			sj_card_nohash ? "; NEGATIVE CONTROL: the IR hash is not compared" : "");
++	return n;
++}
++
+ /* ------------------------------------------------------------------ KIT 15: the block's free space (all of it under sj_cc_lock)
+  * Three sorted lists of [off, len) ranges of the block: FREE (poisoned, may be handed out), DIRTY (evicted or never published: waits for
+  * the compiler thread's poison window), RETIRED (the old code of a recompiled trace: threads may still be inside it, so it becomes a
+@@ -2063,6 +2805,9 @@
+ 	 * again only from LIVE / MONITOR, so a staged first compile is never requeued). (review 2) Worked out first: every way a recompile can
+ 	 * fail keeps that old code */
+ 	gboolean recompile = t->x && t->code != NULL;
++	guint16 card_gen = t->x ? t->x->card_gen : 0;   /* kit 15 cardstore: queued to be attached from the store (taken here: every way out below leaves none) */
++	if (t->x)
++		t->x->card_gen = 0;
+ 	if (t->x && t->s->state != SJ_S_QUEUED) {
+ 		/* (review 2) switched off while it waited in the queue (a lockstep mismatch on its old code): nothing to compile, it stays off */
+ 		sj_st.keep_off++;
+@@ -2112,8 +2857,23 @@
+ 		caddr = (gsize) sj_block + sj_block_size - SJ_SCRATCH_CAP;
+ 	guint64 c_ops = sj_st.ops, c_sb = sj_st.stencil_bytes, c_xb = sj_st.stub_bytes;
+ 	guint32 c_calls = sj_st.calls, c_intr = sj_st.intrins, c_traps = sj_st.traps, c_framed = sj_st.traces_framed;
+-	int n = sj_k9 ? sj_compile9 (t, sj_scratch, (int) room, caddr) : sj_compile (t, sj_scratch, (int) room, addr);
+-	sj_st.compile_us += (guint64) (sj_now_us () - t0);
++	int n;
++	if (card_gen && !recompile) {
++		/* KIT 15 cardstore: the pre-baked code, relocated for this process, in the scratch buffer -- placed and published below exactly as a
++		 * compile's output. It cannot be used (the blob closed meanwhile, the record unreadable, no room now): the JIT's own path */
++		n = sj_card_compile (t, card_gen, sj_scratch, (int) room, caddr);
++		if (n <= 0) {
++			sj_card_miss (t, n < 0);
++			return;
++		}
++	} else {
++		n = sj_k9 ? sj_compile9 (t, sj_scratch, (int) room, caddr) : sj_compile (t, sj_scratch, (int) room, addr);
++		sj_st.compile_us += (guint64) (sj_now_us () - t0);
++		if (n > 0 && sj_card_baking)
++			sj_card_bake (t, sj_scratch, n);   /* kit 15 cardstore: the bake (a Mac / vlx arm) */
++		if (t->x)
++			t->x->from_card = 0;
++	}
+ 	if (n <= 0) {
+ 		if (recompile) {
+ 			/* kit #9: a recompile that came out short (cannot happen with more reached instructions; defensive): the old code stays
+@@ -2284,6 +3044,12 @@
+ 			sj_reclaim ();   /* (kit 15: what the passes evicted is poisoned and becomes free space) */
+ 		sj_room_update ();
+ 		mono_os_mutex_unlock (&sj_cc_lock);
++		if (sj_card_baking) {   /* (kit 15 cardstore: a run that ends badly keeps its bake up to the last batch) */
++			mono_os_mutex_lock (&sj_card_io);
++			if (sj_card_bake_f)
++				fflush (sj_card_bake_f);
++			mono_os_mutex_unlock (&sj_card_io);
++		}
+ 		if (sj_now_us () - last_dump > (gint64) (sj_table_s > 0 ? sj_table_s : 60) * 1000 * 1000) {   /* (the tables and the learning cache, from this thread: never the main one) */
+ 			/* (review fix) one writer at a time: the end's dump (mono_shepjit_dump, the main thread) holds the lock -- skip this round */
+ 			if (mono_os_mutex_trylock (&sj_dump_lock) == 0) {
+@@ -3392,6 +4158,7 @@
+ {
+ 	if (!mono_shepjit_mode)
+ 		return;
++	sj_card_frame = frame;   /* (kit 15 cardstore) */
+ 	if (sj_count_from >= 0)
+ 		sj_count_win_on = frame >= sj_count_from && frame < sj_count_to;
+ 	static int beats;
+--- a/src/mono/mono/mini/interp/shepjit.h
++++ b/src/mono/mono/mini/interp/shepjit.h
+@@ -98,6 +98,12 @@
+ 	gint32 arm_frame;            /* the frame of the clock sweep that armed this trace (fn = sj_touch) and has not seen it run since */
+ 	SjFn arm_fn;                 /* (verify round) the fn that sweep replaced with sj_touch -- the code, a wrapper or the monitor: what the first run puts back */
+ 	guint8 evmark;               /* an eviction pass's mark: the trace sits in the compiler's queue (world stopped; cleared by the pass) */
++	/* KIT 15 (vita/notes/kit15-cardstore.md; vita/patches/k15-cardstore.patch): the card code store */
++	guint8 card_bad;             /* this trace's entry in the store could not be used (read error, a stale blob): the JIT's own path from here on */
++	guint16 card_gen;            /* != 0: queued to be ATTACHED from the store, not compiled -- the blob's generation (a closed blob's entries are stale) */
++	guint32 card_off, card_len;  /* the entry's record in the blob's file */
++	guint8 card_slot;            /* which open blob */
++	guint8 from_card;            /* the PUBLISHED code came from the store (reports; cleared by a recompile) */
+ };
+ 
+ 
+@@ -146,6 +152,40 @@
+ /* one pass now (tests; the card code store drops an area's blob through it) */
+ MONO_API int mono_shepjit_evict_now (int mode, int *out);
+ 
++/* KIT 15 (vita/notes/kit15-cardstore.md; vita/patches/k15-cardstore.patch): THE CARD CODE STORE -- a trace's code PRE-BAKED and kept on
++ * the card instead of being recorded and compiled on the console. BAKE (a Mac / vlx run): every trace the compiler makes is also written
++ * to a bake file -- its code with every address-dependent field cleared, a RELOCATION table for those fields (a data item of the method by
++ * its index, a stencil helper by its number, the address of an instruction of the method's IR, the BL to the veneer island), the record it
++ * was compiled from (the reached-instruction bitmap, the trap sites) and a hash of the IR it read. A Mac tool (vita/tools/k15_cardstore.py)
++ * turns bake files into per-area BLOBS (an index sorted by method key + IR offset, then the records). LOAD: the host opens an area's blob
++ * when the area's load starts (the index goes to memory, the file stays open); an entry point that turns hot is looked up there (an
++ * interpreter thread: key + IR offset + the IR hash over exactly what the compiler read) and, when found, queued to be ATTACHED: the
++ * compiler thread reads its record, copies the code into its work buffer, resolves the relocations against THIS process (the method's
++ * data items now, the helpers' addresses now, the IR's address now, the block's veneer) and then places and publishes it exactly as it
++ * does its own output -- a hole or the bump pointer, the batch's one window, the entry point switched after a barrier. From there it IS a
++ * trace: monitored, trapped, recompiled, armed, evicted by the same code (an evicted one that turns hot again is attached again). Anything
++ * the store does not hold, or whose IR hash differs, takes the JIT's own path. VERIFY (a test switch): each attach also compiles the trace
++ * from the blob's record and compares the two byte for byte. Off unless the host calls mono_shepjit_card_config. */
++#define SJ_CARD_CFG_N 4
++/* cfg: [0] load (attach from open blobs), [1] VERIFY (every attach compared with the JIT's own compile from the same record), [2] bake
++ * (write every compile to bake_path), [3] TEST: 1 = the IR hash is not compared (a negative control: must be caught by VERIFY / lockstep).
++ * id: the build's identity (a blob made by another build is refused). boot_path: the blob of the code compiled before the first scene
++ * load (NULL = none). Before the runtime starts. */
++MONO_API void mono_shepjit_card_config (const int *cfg, int n, const char *bake_path, const char *id, const char *boot_path);
++/* the boot area's blob (boot_path above), which the tier opens itself at its init -- before the first method is transformed: its slot + 1
++ * (0 = none) and out as mono_shepjit_card_open's, for the host's line and its later close */
++MONO_API int mono_shepjit_card_boot (int *out);
++/* open a blob (any thread that may wait a moment; not the compiler's): returns its slot + 1, 0 = refused; out [0] entries, [1] index bytes,
++ * [2] microseconds, [3] why refused (1 no file, 2 not a blob, 3 another build / tier, 4 no memory, 5 no free slot, 6 the store is off) */
++MONO_API int mono_shepjit_card_open (const char *path, int *out);
++/* close it: its entries are no longer looked up; traces already attached from it stay (their code is in the block). out [0] attached from it */
++MONO_API void mono_shepjit_card_close (int slot1, int *out);
++/* an area starts (the host's scene note): the bake file gets an area mark */
++MONO_API void mono_shepjit_card_area (int frame, const char *name);
++MONO_API int mono_shepjit_card_report (char *buf, int len);
++/* the end of the run: the bake file is flushed and closed */
++MONO_API void mono_shepjit_card_end (void);
++
+ /* SHEPHERD_JIT mode: 0 off, 1 on, 2 lockstep */
+ extern int mono_shepjit_mode;
+ extern gint32 mono_shepjit_threshold;

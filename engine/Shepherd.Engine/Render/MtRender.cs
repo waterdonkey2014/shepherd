@@ -100,10 +100,19 @@ public static class MtRender
         internal MtBackend B; internal CmdList L; internal int I; internal bool Direct;
         /// <summary>SHEPHERD_MT_CHECK=1: the single-threaded reference build of a captured draw, recorded into L.Ref with this texture handle.</summary>
         internal bool Capture; internal IntPtr CapTex;
+        /// <summary>Kit 14.2 world (K142World): the draw being built is a lit capture -- the lit model, this sink's own scratch for it (one context
+        /// per sink: the render thread's, or the check's on the main thread), the capture's camera-pass floats and its draw floats (L's colour
+        /// arena at LitAt), the emitter whose clip positions it shades from. LitFog: the counts Shade returned (SceneRenderer.ShadingStats).</summary>
+        internal bool LitOn; internal ILitShadingMt LitM; internal object LitCtx; internal float[] LitPass; internal int LitAt; internal WorldEmitter Em; internal long LitFog, LitShaded;
+        FColor[] _add = new FColor[64], _addEnc = new FColor[64]; float[] _litDraw = new float[8]; bool _fpSaid;
+        // kit 14.3 lit (K143Lit): the lit model's GPU form -- a draw's per-vertex stream followed by its tail (the draw's vec4, the camera pass's
+        // uniforms); LitGpu = the draws this sink handed the lit program
+        FColor[] _gps = new FColor[64], _gpu = new FColor[K143Lit.MaxTail]; internal long LitGpu;
         public void Draw(Vertex[] v, int nv, int[] ib, int ni, uint blend, bool sdf)
         {
             if (ni - ni % 3 < 3) return;   // SubmitIdx's early-out (whole triangles only)
             ni -= ni % 3;
+            if (LitOn && !sdf) { DrawLit(v, nv, ib, ni, blend, null); return; }   // kit 14.2 world: SubmitIdx's lit branch (LitDraw)
             var vs = new Span<Vertex>(v, 0, nv); var ix = new Span<int>(ib, 0, ni);
             if (Capture) { L.Ref.Add(MtCheck.Draw, CapTex, blend, sdf, v: vs, idx: ix); return; }
             ref var c = ref L[I];
@@ -116,6 +125,7 @@ public static class MtRender
         /// (SHEPHERD_MT_CHECK) records it as a plain draw, as the executed side does (the w is not compared there).</summary>
         public void DrawW(Vertex[] v, int nv, int[] ib, int ni, uint blend, float[] w)
         {
+            if (LitOn) { if (ni - ni % 3 < 3) return; ni -= ni % 3; DrawLit(v, nv, ib, ni, blend, w); return; }   // kit 14.2 world: SubmitIdxW's lit branch
             if (Capture || B.R is not IK13Persp) { K13Looks.PerspFallback++; Draw(v, nv, ib, ni, blend, false); return; }
             if (ni - ni % 3 < 3) return;
             ni -= ni % 3;
@@ -129,9 +139,82 @@ public static class MtRender
             if (c.Live >= 0) { L.Live.Fill(c.Live, c.Tex, blend, false, vs, ix); L.Live.Persp(new ReadOnlySpan<float>(w, 0, nv), c.Live); }
         }
         FColor[] _enc = new FColor[64];
+        /// <summary>Kit 14.2 world: a lit capture's draw (whole triangles, ni a multiple of 3, at least 3) -- what SubmitIdx / SubmitIdxW's lit branch
+        /// did on the main thread: the lit model shades v[0..nv) in place (ILitShading.Draw's arithmetic, from the captured floats) and the draw goes
+        /// to the backend as its DrawAdd did -- the perspective form when the draw has clip w (w != null; MtBackendGpu.DrawAdd's rule: K13Looks.Persp,
+        /// an IK13Persp backend, EncAddW accepting the stream), else DrawAdd with the added colours; the counters and the stream record (kind 6, then
+        /// the added colours under SHEPHERD_STREAM_HASH_ADD, then the w) as LitDraw and SubmitIdxW left them.</summary>
+        void DrawLit(Vertex[] v, int nv, int[] ib, int ni, uint blend, float[] w)
+        {
+            var vs = new Span<Vertex>(v, 0, nv); var ix = new Span<int>(ib, 0, ni);
+            if (_add.Length < nv) _add = new FColor[Math.Max(nv, _add.Length * 2)];
+            var add = new Span<FColor>(_add, 0, nv);
+            if (!_fpSaid && !Capture && B.OnRenderThread) { _fpSaid = true; K142World.FloatLine("its first lit draw"); }   // (verify round: the float rules where the shading runs; once, on the render thread -- submit=main also builds at sync points on the main thread)
+            int nd = LitM.DrawFloats; if (_litDraw.Length < nd) _litDraw = new float[nd];
+            L.GetFloats(LitAt, _litDraw, nd);
+            if (K143Lit.Model is { } gm && ReferenceEquals(gm, LitM)) { DrawLitGpu(gm, v, nv, ib, ni, blend, w); return; }   // kit 14.3 lit: shaded by the lit program (off / refused: null)
+            int fog = LitM.Shade(LitCtx ??= LitM.NewContext(), LitPass, _litDraw, v, nv, Em.CBuf, blend, _add);
+            if (!Capture) { LitFog += fog; LitShaded++; }
+#if !SHEPHERD_EBOOT
+            if (K142World.TestAdd && !Capture && (LitShaded & 63) == 1) add[0].r = BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits(add[0].r) ^ 1);   // (Mac negative control only)
+#endif
+            Span<FColor> enc = default; bool persp = false;
+            if (w != null && K13Looks.Persp && B?.R is IK13Persp && w.Length >= nv)
+            {
+                if (_addEnc.Length < nv) _addEnc = new FColor[Math.Max(nv, _addEnc.Length * 2)];
+                enc = new Span<FColor>(_addEnc, 0, nv); persp = K13Looks.EncAddW(add, new ReadOnlySpan<float>(w, 0, nv), enc);
+            }
+            if (Capture) { L.Ref.Add(MtCheck.DrawAdd, CapTex, blend, false, v: vs, idx: ix, add: persp ? enc : add); return; }   // (as DrawAddRec / DrawEncRec record it)
+            ref var c = ref L[I];
+            if (Direct) { if (persp) B.CallEnc(L, c.Tex, blend, vs, ix, enc, true); else B.CallAdd(L, c.Tex, blend, vs, ix, add); }
+            else { c.Out = true; c.A = L.PutV(vs); c.B = nv; c.C = L.PutI(ix); c.D = ni; c.E = persp ? -(L.PutF(enc) + 1) : L.PutF(add) + 1; }   // (E: the added colours' / the folded stream's offset + 1)
+            SceneRenderer.LastDraws++; SceneRenderer.LastTris += ni / 3;
+            if (c.Live >= 0)
+            {
+                L.Live.FillLit(c.Live, c.Tex, blend, vs, ix);
+                if (K142World.HashAdd) L.Live.PerspF(add, c.Live);
+                if (w != null) L.Live.Persp(new ReadOnlySpan<float>(w, 0, nv), c.Live);
+            }
+        }
+        /// <summary>Kit 14.3 lit (K143Lit, vita/notes/kit14-3-lit.md): DrawLit's GPU form. The lit model prepares the vertices and fills one vec4 a
+        /// vertex + the draw's vec4 (ILitShadingGpu.GpuDraw) -- with the draw's clip w where DrawLit takes the perspective form, else w = 1 --, the
+        /// camera pass's uniforms follow, and the draw goes to the backend's lit program (ILitGpuDraw) in DrawLit's place of the call sequence:
+        /// the same counters, the same stream record (kind 6; under SHEPHERD_STREAM_HASH_ADD the stream + tail instead of the added colours; the w).
+        /// (verify round) <c>persp</c> goes to the backend with the draw: where its perspective programs are refused it draws the lit program
+        /// without w, as DrawEnc's lit form falls back on the CPU path (GlBackend.DrawLitGpu). EncAddW's own refusal (a vertex's premultiplied mark
+        /// neither 0 nor 1) has no counterpart here: the GPU form carries the mark once a draw, in its tail, not per vertex.</summary>
+        void DrawLitGpu(ILitShadingGpu gm, Vertex[] v, int nv, int[] ib, int ni, uint blend, float[] w)
+        {
+            int np = gm.GpuPassVec4, n = nv + 1 + np;
+            if (_gps.Length < n) _gps = new FColor[Math.Max(n, _gps.Length * 2)];
+            bool persp = w != null && K13Looks.Persp && B?.R is IK13Persp && w.Length >= nv;
+            gm.GpuDraw(LitCtx ??= LitM.NewContext(), LitPass, _litDraw, v, nv, Em.CBuf, blend, persp ? w : null, _gps);
+            gm.GpuPass(LitPass, _gpu);
+            for (int k = 0; k < np; k++) _gps[nv + 1 + k] = _gpu[k];
+            var vs = new Span<Vertex>(v, 0, nv); var ix = new Span<int>(ib, 0, ni); var s = new Span<FColor>(_gps, 0, n);
+            if (!Capture) { LitShaded++; LitGpu++; }
+#if !SHEPHERD_EBOOT
+            if (K142World.TestAdd && !Capture && (LitGpu & 63) == 1)
+            {   // (Mac negative control only, verify round: kit 14.2's testadd for the GPU form -- one bit of the first vertex's vec4 on the odd 64ths, of the draw's own tail vec4 on the even ones)
+                ref var f = ref ((LitGpu & 64) == 0 ? ref _gps[0] : ref _gps[nv]);
+                f.r = BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits(f.r) ^ 1);
+            }
+#endif
+            if (Capture) { L.Ref.Add(MtCheck.DrawAdd, CapTex, blend, false, v: vs, idx: ix, add: s); return; }
+            ref var c = ref L[I];
+            if (Direct) B.CallLitGpu(L, c.Tex, blend, vs, ix, s, persp);
+            else { c.Out = true; c.Sdf = true; c.A = L.PutV(vs); c.B = nv; c.C = L.PutI(ix); c.D = ni; c.E = persp ? -(L.PutF(s) + 1) : L.PutF(s) + 1; }   // (Sdf on a lit Out draw: the GPU form; E: the stream's offset + 1, negative = the stream carries the clip w)
+            SceneRenderer.LastDraws++; SceneRenderer.LastTris += ni / 3;
+            if (c.Live >= 0)
+            {
+                L.Live.FillLit(c.Live, c.Tex, blend, vs, ix);
+                if (K142World.HashAdd) L.Live.PerspF(s, c.Live);
+                if (w != null) L.Live.Persp(new ReadOnlySpan<float>(w, 0, nv), c.Live);
+            }
+        }
     }
 
-    internal enum K : byte { Begin, Clear, Clip, NoClip, Target, Draw, Destroy, EndWorld, Stylize, EndFrame, Present, Sprite, Mesh, Glow, Dropped, DrawAdd, Lut, GpuMesh, GpuRelease, Stencil /* kit #12 boot: last, the others keep their values */, DrawW, DrawAddW /* kit #13 looks: perspective draws (X / E: the folded w stream in the colour arena) */, DrawSdfX /* kit #13 looks: a TMP text's exact draw (X / E: its parameters) */ }
+    internal enum K : byte { Begin, Clear, Clip, NoClip, Target, Draw, Destroy, EndWorld, Stylize, EndFrame, Present, Sprite, Mesh, Glow, Dropped, DrawAdd, Lut, GpuMesh, GpuRelease, Stencil /* kit #12 boot: last, the others keep their values */, DrawW, DrawAddW /* kit #13 looks: perspective draws (X / E: the folded w stream in the colour arena) */, DrawSdfX /* kit #13 looks: a TMP text's exact draw (X / E: its parameters) */, Shape /* kit 14.2 world: a sprite shape segment (A / B: its copied geometry in the colour arena, vertices; C: indices) */ }
 
     /// <summary>One recorded backend call or captured world draw (48 bytes, native). No references: a captured draw's inputs are in
     /// <see cref="Cap"/> and its arrays in <see cref="CmdList.Refs"/>.</summary>
@@ -155,12 +238,23 @@ public static class MtRender
     internal struct Cap
     {
         public Matrix4x4 Lw; public Color Tint; public Vector3 Cam, CMin, CMax; public bool Fx, Fy, SkipZero; public int Pass;   // (SkipZero: kit #7 spine, a mesh draw's colour-0 triangles may leave it)
+        /// <summary>Kit 14.2 world: 0 = an unlit capture; else a lit one, its draw floats (ILitShadingMt.CaptureDraw) at Lit - 1 in the colour arena.</summary>
+        public int Lit;
+        /// <summary>Kit 14.2 world (K142World.NativeMesh): 0 = a mesh capture's channels are the managed snapshot arrays (Refs); else they were copied
+        /// into the colour arena at Geo - 1 (CmdList.PutMesh): Np positions, Nc colours (-1 = none), Nu uvs (-1 = none), Ni indices.</summary>
+        public int Geo, Np, Nc, Nu, Ni;
     }
     /// <summary>A capture's arrays (sprite verts, uvs, tris / mesh pos, col, uv, idx / glow pos, nrm, idx), in the order the capture methods
     /// store them (the replay reads them back as those types).</summary>
     internal struct Ref4 { public object A, B, C, D; }
     /// <summary>A camera pass's view-projection, pixel rect and target height (its captured draws hold its index).</summary>
-    internal struct PassData { public Matrix4x4 Vp; public RectF Pr; public float Gh; }
+    internal struct PassData
+    {
+        public Matrix4x4 Vp; public RectF Pr; public float Gh;
+        /// <summary>Kit 14.2 world: the lit model's camera-pass floats (ILitShadingMt.CapturePass), taken at the pass's first lit capture (LitOk);
+        /// the array is the slot's own, reused from frame to frame.</summary>
+        public float[] LitP; public bool LitOk;
+    }
 
     /// <summary>A frame's command list (two of them alternate: one recorded, one replayed) with its arena of copied vertices / indices and
     /// the snapshot arrays it holds.
@@ -280,6 +374,43 @@ public static class MtRender
             if (NI + v.Length > ILen) ResizeI(Grow(ILen, NI + v.Length));
             v.CopyTo(new Span<int>(I + NI, v.Length)); int o = NI; NI += v.Length; return o;
         }
+        /// <summary>Kit 14.2 world (K142World.NativeMesh): a lit mesh capture's channels into the colour arena -- positions (12 B a vertex), colours
+        /// (4 B), uvs (16 B), indices (4 B), copied as their bits; returns the first colour's offset (MtBackend.ReplayMesh reads them back in that layout).</summary>
+        public int PutMesh(Vector3[] pos, Color32[] col, Vector4[] uv, int[] idx)
+        {
+            int np = pos.Length, nc = col?.Length ?? 0, nu = uv?.Length ?? 0, ni = idx.Length;
+            long words = np * 3L + nc + nu * 4L + ni; int ncol = (int)((words + 3) >> 2);
+            if (NF + ncol > FLen) ResizeF(Grow(FLen, NF + ncol));
+            uint* d = (uint*)(F + NF);
+            fixed (Vector3* p = pos) { uint* s = (uint*)p; for (long i = 0, n = np * 3L; i < n; i++) *d++ = s[i]; }
+            if (nc > 0) fixed (Color32* p = col) { uint* s = (uint*)p; for (int i = 0; i < nc; i++) *d++ = s[i]; }
+            if (nu > 0) fixed (Vector4* p = uv) { uint* s = (uint*)p; for (long i = 0, n = nu * 4L; i < n; i++) *d++ = s[i]; }
+            fixed (int* p = idx) { uint* s = (uint*)p; for (int i = 0; i < ni; i++) *d++ = s[i]; }
+            int o = NF; NF += ncol; return o;
+        }
+        /// <summary>Kit 14.2 world: a sprite shape segment's geometry into the colour arena -- positions (12 B a vertex), uvs (8 B), indices (2 B) --
+        /// returns the first colour's offset (MtBackend.ReplayShape reads it back in that layout).</summary>
+        public int PutShape(Vector3* pos, Vector2* uv, ushort* ix, int nv, int ni)
+        {
+            long bytes = nv * 20L + ni * 2L; int nc = (int)((bytes + 15) >> 4);
+            if (NF + nc > FLen) ResizeF(Grow(FLen, NF + nc));
+            byte* d = (byte*)(F + NF);
+            uint* fp = (uint*)pos, fu = (uint*)uv, df = (uint*)d; ushort* di = (ushort*)(d + nv * 20);   // (plain loops, the floats as their bits: no CoreLib call the trimmed image may lack)
+            for (int i = 0, n3 = nv * 3; i < n3; i++) df[i] = fp[i];
+            for (int i = 0, n2 = nv * 2; i < n2; i++) df[nv * 3 + i] = fu[i];
+            for (int i = 0; i < ni; i++) di[i] = ix[i];
+            int o = NF; NF += nc; return o;
+        }
+        /// <summary>Kit 14.2 world: src[0..n) into the colour arena as floats (four a colour); returns the first colour's offset.</summary>
+        public int PutFloats(float[] src, int n)
+        {
+            int nc = (n + 3) >> 2;
+            if (NF + nc > FLen) ResizeF(Grow(FLen, NF + nc));
+            float* d = (float*)(F + NF); for (int i = 0; i < n; i++) d[i] = src[i];
+            int o = NF; NF += nc; return o;
+        }
+        /// <summary>Kit 14.2 world: n floats from colour offset <paramref name="at"/> (PutFloats) into dst.</summary>
+        public void GetFloats(int at, float[] dst, int n) { float* s = (float*)(F + at); for (int i = 0; i < n; i++) dst[i] = s[i]; }
         public int PutF(ReadOnlySpan<FColor> v)
         {
             if (NF + v.Length > FLen) ResizeF(Grow(FLen, NF + v.Length));
@@ -346,6 +477,10 @@ internal class MtBackend : IRenderBackend, IK12Stencil
     int _pass, _scope, _scopes;
     // window counters (main thread; the worker's are written before _done is set and read after the wait)
     long _waitTicks, _waitCount, _syncs, _workerTicks, _workerCpuNs, _jobs, _deferred, _declined, _copiedSprites, _spills, _copiedV, _copiedI, _arenaHigh;
+    readonly bool _k142Fp;   // kit 14.2 world (verify round): the row on (read on the main thread, at construction)
+    /// <summary>Kit 14.2 world (verify round): the caller is the render thread (the float rules' line).</summary>
+    internal bool OnRenderThread => Thread.CurrentThread == _thread;
+    long _litCaps, _litKept, _w0LitCaps, _w0LitKept, _w0Shapes, _w0LitGpu;   // kit 14.2 world: lit draws captured / kept on the main thread by the capture's own tests; shape segments
     /// <summary>Kit #7 (Render/K7Overlay.cs): the render thread's busy time and the main thread's waits for it so far, Stopwatch ticks.</summary>
     internal long WorkerTicksK7 => _workerTicks; internal long WaitTicksK7 => _waitTicks;
     long _w0Wait, _w0Count, _w0Syncs, _w0WorkerTicks, _w0WorkerCpu, _w0Jobs, _w0Deferred, _w0Declined, _w0Copied, _w0Spills, _w0CopiedV, _w0CopiedI, _w0Growth, _w0Snap;
@@ -363,7 +498,8 @@ internal class MtBackend : IRenderBackend, IK12Stencil
     {
         R = r; WorkerSubmits = workerSubmits; _split = r as IWorldPassSplit;
         _lutProg = r is GlBackend gl ? gl.HasLutProgram : r is IGpuPost;
-        _sink = new MtRender.Sink { B = this };
+        _sink = new MtRender.Sink { B = this, Em = _rep };
+        _k142Fp = K142World.LitMt; if (_k142Fp) K142World.MainFloat = K142World.FloatBits();   // kit 14.2 world (verify round): the main thread's float self-test, for the render thread's line
         _rep.Rx = _sink;
         if (MtRender.CheckOn) { _rec.Ref = new(); _rec.Exec = new(); _spare.Ref = new(); _spare.Exec = new(); }
         _thread = new Thread(Loop, RenderStackBytes()) { IsBackground = true, Name = "shepherd-render" };
@@ -389,8 +525,7 @@ internal class MtBackend : IRenderBackend, IK12Stencil
         if (!Diag.VitaHost.On) return 0;
         var e = Environment.GetEnvironmentVariable("SHEPHERD_RENDER_STACK_KB");
         if (e is { Length: > 0 } && int.TryParse(e, out var kb) && (kb == 0 || kb is >= 64 and <= 8192)) return kb * 1024;
-        var st = Environment.GetEnvironmentVariable("SHEPHERD_STACKS");
-        return st == "kit5" || st == "kit4" ? 1 << 20 : 512 << 10;
+        return Runtime.ThreadStacks.RenderDefault;   // kit 14.3 mem (c): 512 KiB (kit 14.2's), kit5 / kit4 = 1 MiB; the test set SHEPHERD_STACKS=k143 = 128 (not ready)
     }
 
     // ---------------- IRenderBackend: recorded calls ----------------
@@ -505,7 +640,7 @@ internal class MtBackend : IRenderBackend, IK12Stencil
         return Handed(WorkerSubmits ? ApiCreateAlpha8(w, h, a8, linear) : ((IAlphaUpload)R).CreateSdfAlpha8Texture(w, h, a8, linear));
     }
     IntPtr ApiCreateAlpha8(int w, int h, byte[] a8, bool linear) { IntPtr r = default; OnApi(() => r = ((IAlphaUpload)R).CreateSdfAlpha8Texture(w, h, a8, linear)); return r; }
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
     /// <summary>Kit #8 (IVideoTexture): the video texture, in order like the other creations (SHEPHERD_MT_CHECK=1 records it as a creation
     /// with no pixels).</summary>
     protected IntPtr CreateVideoRec(int w, int h, out IntPtr data)
@@ -584,30 +719,117 @@ internal class MtBackend : IRenderBackend, IK12Stencil
 
     // ---------------- the world draws (SceneRenderer's emit loop, main thread) ----------------
     /// <summary>Capture a sprite draw (EmitSprite's inputs). False: build it now (its texture handle needs work with side effects).</summary>
-    internal bool Sprite(Vector2[] verts, Vector2[] uvs, ushort[] tris, bool fx, bool fy, in Matrix4x4 lw, in Matrix4x4 vp, in RectF pr, float gh, NTexture tex, Color tint, uint blend, bool shared)
+    /// <summary>Capture a sprite draw (EmitSprite's inputs). False: build it now (its texture handle needs work with side effects). Kit 14.2 world:
+    /// <paramref name="lit"/> = the lit model of a lit draw (its Begin returned true): the capture also keeps the model's state for it (LitCapture),
+    /// or declines where the black-frame watch could see the draw (LitKeep).</summary>
+    internal bool Sprite(Vector2[] verts, Vector2[] uvs, ushort[] tris, bool fx, bool fy, in Matrix4x4 lw, in Matrix4x4 vp, in RectF pr, float gh, NTexture tex, Color tint, uint blend, bool shared, ILitShadingMt lit = null)
     {
         if (verts == null || uvs == null || tris == null) return false;   // (EmitSprite would throw: let it, in order)
         if (verts.Length == 0 || tris.Length < 3) return true;            // EmitSprite draws nothing
-        if (!SceneRenderer.TryHandle(tex, false, out var h)) { _declined++; return false; }
+        if (lit != null && LitKeep(tex)) return false;
+        if (!SceneRenderer.TryHandle(tex, false, out var h)) { if (lit != null) _litKept++; else _declined++; return false; }
         ref var c = ref Rec(MtRender.K.Sprite); var L = _rec;
         Vector2[] sv = verts, su = uvs; ushort[] st = tris;
         if (shared) { sv = MtRender.Take(verts, L); su = MtRender.Take(uvs, L); st = MtRender.Take(tris, L); _copiedSprites++; }
         ref var w = ref L.AddCap(out c.X, sv, su, st, null);
-        w.Fx = fx; w.Fy = fy; w.Lw = lw; c.Tex = h; w.Tint = tint; c.Blend = blend; w.Pass = _pass;   // (vp, pr, gh: the pass's, NextPass)
+        w.Fx = fx; w.Fy = fy; w.Lw = lw; c.Tex = h; w.Tint = tint; c.Blend = blend; w.Pass = _pass; w.Geo = 0;   // (vp, pr, gh: the pass's, NextPass)
+        w.Lit = lit != null ? LitCapture(L, lit) : 0;
         Captured(L, L.N - 1);
-        if (L.Ref != null) { MtCheck.HandleAgrees(tex, h); RefSprite(L, h, verts, uvs, tris, fx, fy, lw, vp, pr, gh, tint, blend); }
+        if (L.Ref != null) { MtCheck.HandleAgrees(tex, h); RefSprite(L, h, verts, uvs, tris, fx, fy, lw, vp, pr, gh, tint, blend, w.Lit, w.Lit != 0 ? L.P[_pass].LitP : null); }
         return true;
     }
+    /// <summary>Kit 14.2 world (K142World.ShapeMt): may a sprite shape segment drawn with <paramref name="tex"/> be captured -- the black-frame watch
+    /// would not see it (the lit draws' rule: every shape draw goes through SubmitIdx) and its texture handle is ready without side effects.</summary>
+    internal bool ShapeOk(NTexture tex) => !BlackFrame.CoveredSoFar && !BlackFrame.CoverTexture(tex) && SceneRenderer.TryHandle(tex, false, out _);
+    /// <summary>Kit 14.2 world: capture one shape segment (after ShapeOk; SceneRenderer.SpriteShapes.Draw, its Normal draws): the segment's vertices
+    /// (positions, uvs) and indices copied from the controller's native buffers into the colour arena (the controller rebakes them in place when
+    /// game code changes the shape), its world matrix, tint and blend, the texture handle and, for a lit one, the lit model's floats.</summary>
+    internal unsafe void Shape(IntPtr pos, IntPtr uvs, IntPtr ix, int v0, int nv, int i0, int ni, in Matrix4x4 lw, in Matrix4x4 vp, in RectF pr, float gh, NTexture tex, Color tint, uint blend, ILitShadingMt lit)
+    {
+        SceneRenderer.TryHandle(tex, false, out var h);   // (ShapeOk said ready: the same answer, no side effect but the texture's drawn frame)
+        ref var c = ref Rec(MtRender.K.Shape); var L = _rec;
+        c.A = L.PutShape((Vector3*)pos + v0, (Vector2*)uvs + v0, (ushort*)ix + i0, nv, ni); c.B = nv; c.D = ni; c.Tex = h; c.Blend = blend;
+        ref var w = ref L.AddCap(out c.X, null, null, null, null);
+        w.Lw = lw; w.Tint = tint; w.Pass = _pass; w.Geo = 0;
+        w.Lit = lit != null ? LitCapture(L, lit) : 0;
+        Captured(L, L.N - 1); _shapes++;
+        if (L.Ref != null) { MtCheck.HandleAgrees(tex, h); RefShape(L, h, pos, uvs, ix, v0, nv, i0, ni, lw, vp, pr, gh, tint, blend, w.Lit, w.Lit != 0 ? L.P[_pass].LitP : null); }
+    }
+    static unsafe void RefShape(MtRender.CmdList L, IntPtr h, IntPtr pos, IntPtr uvs, IntPtr ix, int v0, int nv, int i0, int ni, Matrix4x4 lw, Matrix4x4 vp, RectF pr, float gh, Color tint, uint blend, int lit, float[] litPass)
+        => MtCheck.Reference(L, h, e => ShapeFrom(e, pos, uvs, ix, v0, nv, i0, ni, lw, vp, pr, gh, tint, blend), lit, litPass);
+    static unsafe void ShapeFrom(WorldEmitter e, IntPtr pos, IntPtr uvs, IntPtr ix, int v0, int nv, int i0, int ni, Matrix4x4 lw, Matrix4x4 vp, RectF pr, float gh, Color tint, uint blend)
+        => e.EmitShape((Vector3*)pos + v0, (Vector2*)uvs + v0, (ushort*)ix + i0, nv, ni, in lw, in vp, in pr, gh, tint, blend);
+    /// <summary>The render thread (or a sync point): a captured shape segment built from the list's copy of its geometry.</summary>
+    unsafe void ReplayShape(MtRender.CmdList L, ref MtRender.Cmd c, ref MtRender.Cap w, ref MtRender.PassData p)
+    {
+        int nv = c.B, ni = c.D; byte* b = (byte*)(L.F + c.A);
+        _rep.EmitShape((Vector3*)b, (Vector2*)(b + nv * 12), (ushort*)(b + nv * 20), nv, ni, in w.Lw, in p.Vp, in p.Pr, p.Gh, w.Tint, c.Blend);
+    }
+    long _shapes, _litNative;
+    /// <summary>The render thread (or a sync point): a lit mesh capture built from the list's native copy of its channels (CmdList.PutMesh's layout).</summary>
+    unsafe void ReplayMesh(MtRender.CmdList L, ref MtRender.Cmd c, ref MtRender.Cap w, ref MtRender.PassData p)
+    {
+        uint* b = (uint*)(L.F + (w.Geo - 1)); int np = w.Np, nc = w.Nc, nu = w.Nu;
+        var pos = (Vector3*)b; b += np * 3;
+        var col = nc >= 0 ? (Color32*)b : null; if (nc > 0) b += nc;
+        var uv = nu >= 0 ? (Vector4*)b : null; if (nu > 0) b += nu * 4;
+        _rep.EmitMeshNative(pos, np, col, nc, uv, nu, (int*)b, w.Ni, in w.Lw, in p.Vp, in p.Pr, p.Gh, w.Tint, c.Blend, w.SkipZero);
+    }
+    /// <summary>Kit 14.2 world: a lit draw stays on the main thread when the black-frame watch could see it there -- a cover was seen earlier this
+    /// frame (every later screen draw adds its box), or its texture is one a cover is drawn with (none, or a solid colour: BlackFrame.Draw's own
+    /// test). Otherwise BlackFrame.Draw returns at once for it, so leaving it out of the main thread's draws changes nothing there.</summary>
+    bool LitKeep(NTexture tex)
+    {
+        if (!BlackFrame.CoveredSoFar && !BlackFrame.CoverTexture(tex)) return false;
+        _litKept++; return true;
+    }
+    /// <summary>Kit 14.2 world: the lit model's floats for this capture -- the camera pass's once per pass (PassData.LitP), the draw's into the
+    /// colour arena; returns Cap.Lit (1 + the draw floats' offset).</summary>
+    int LitCapture(MtRender.CmdList L, ILitShadingMt lit)
+    {
+        LitModel ??= lit; _litCaps++;
+        ref var p = ref L.P[_pass];
+        if (!p.LitOk) { int np = lit.PassFloats; if (p.LitP == null || p.LitP.Length != np) p.LitP = new float[np]; lit.CapturePass(p.LitP); p.LitOk = true; }
+        int nd = lit.DrawFloats; if (_litScratch.Length < nd) _litScratch = new float[nd];
+        lit.CaptureDraw(_litScratch);
+        return L.PutFloats(_litScratch, nd) + 1;
+    }
+    float[] _litScratch = new float[8];
+    /// <summary>Kit 14.2 world: the lit model whose captures the render thread shades (the provider's one Lighting object; set at the first lit capture).</summary>
+    internal ILitShadingMt LitModel;
+    /// <summary>Kit 14.2 world: SceneRenderer.Frame, after FrameStart (the render thread is idle): the counts the render thread's shading returned
+    /// for the frame before (the lit model's second LastStats number), taken.</summary>
+    internal long TakeLitFog() { long f = _sink.LitFog; _sink.LitFog = 0; return f; }
+    long _litGpuProf;
+    /// <summary>Kit 14.3 lit (the profiler's count row; main thread, after a join): the draws the render thread handed the lit program since the last call.</summary>
+    internal long TakeLitGpu() { long t = _sink.LitGpu, d = t - _litGpuProf; _litGpuProf = t; return d; }
+    long _rtProf;
+    /// <summary>Kit 14.2 world (the profiler's count row; main thread, after a join): the render thread's frame-job time since the last call, us.</summary>
+    internal long RtBusyUs() { long t = _workerTicks, d = t - _rtProf; _rtProf = t; return d * 1000000 / Stopwatch.Frequency; }
     /// <summary>Capture a mesh draw (EmitMesh's inputs; the channel arrays are copied: Spine rewrites them in place).</summary>
-    internal bool Mesh(Vector3[] pos, Color32[] col, Vector4[] uv, int[] idx, in Matrix4x4 lw, in Matrix4x4 vp, in RectF pr, float gh, NTexture tex, Color tint, uint blend, bool skipZero = false)
+    internal bool Mesh(Vector3[] pos, Color32[] col, Vector4[] uv, int[] idx, in Matrix4x4 lw, in Matrix4x4 vp, in RectF pr, float gh, NTexture tex, Color tint, uint blend, bool skipZero = false, ILitShadingMt lit = null)
     {
         if (pos == null || idx == null || pos.Length == 0 || idx.Length < 3) return true;   // EmitMesh draws nothing
-        if (!SceneRenderer.TryHandle(tex, false, out var h)) { _declined++; return false; }
+        if (lit != null && LitKeep(tex)) return false;
+        if (!SceneRenderer.TryHandle(tex, false, out var h)) { if (lit != null) _litKept++; else _declined++; return false; }
         ref var c = ref Rec(MtRender.K.Mesh); var L = _rec;
+        if (lit != null && K142World.NativeMesh)
+        {   // kit 14.2 world: a lit mesh's channels copied into the native arena (no managed snapshot arrays: no large-object churn when a mesh's
+            // length changes, nothing held in the GC heap between frames); the render thread builds it with WorldEmitter.EmitMeshNative
+            int at = L.PutMesh(pos, col, uv, idx);
+            ref var wn = ref L.AddCap(out c.X, null, null, null, null);
+            wn.Geo = at + 1; wn.Np = pos.Length; wn.Nc = col == null ? -1 : col.Length; wn.Nu = uv == null ? -1 : uv.Length; wn.Ni = idx.Length;
+            wn.Lw = lw; c.Tex = h; wn.Tint = tint; c.Blend = blend; wn.Pass = _pass; wn.SkipZero = skipZero;
+            wn.Lit = LitCapture(L, lit); _litNative++;
+            Captured(L, L.N - 1);
+            if (L.Ref != null) { MtCheck.HandleAgrees(tex, h); RefMesh(L, h, pos, col, uv, idx, lw, vp, pr, gh, tint, blend, skipZero, wn.Lit, L.P[_pass].LitP); }
+            return true;
+        }
         ref var w = ref L.AddCap(out c.X, MtRender.Take(pos, L), col == null ? null : MtRender.Take(col, L), uv == null ? null : MtRender.Take(uv, L), MtRender.Take(idx, L));
-        w.Lw = lw; c.Tex = h; w.Tint = tint; c.Blend = blend; w.Pass = _pass; w.SkipZero = skipZero;
+        w.Lw = lw; c.Tex = h; w.Tint = tint; c.Blend = blend; w.Pass = _pass; w.SkipZero = skipZero; w.Geo = 0;
+        w.Lit = lit != null ? LitCapture(L, lit) : 0;
         Captured(L, L.N - 1);
-        if (L.Ref != null) { MtCheck.HandleAgrees(tex, h); RefMesh(L, h, pos, col, uv, idx, lw, vp, pr, gh, tint, blend, skipZero); }
+        if (L.Ref != null) { MtCheck.HandleAgrees(tex, h); RefMesh(L, h, pos, col, uv, idx, lw, vp, pr, gh, tint, blend, skipZero, w.Lit, w.Lit != 0 ? L.P[_pass].LitP : null); }
         return true;
     }
     /// <summary>Capture a glow draw (EmitGlow's inputs; pos / nrm / idx copied).</summary>
@@ -616,17 +838,17 @@ internal class MtBackend : IRenderBackend, IK12Stencil
         if (!SceneRenderer.TryHandle(white, false, out var h)) { _declined++; return false; }
         ref var c = ref Rec(MtRender.K.Glow); var L = _rec;
         ref var w = ref L.AddCap(out c.X, MtRender.Take(pos, L), nrm == null ? null : MtRender.Take(nrm, L), MtRender.Take(idx, L), null); w.CMin = cmn; w.CMax = cmx;
-        w.Lw = lw; c.Tex = h; w.Tint = tint; w.Cam = cam; c.Blend = blend; w.Pass = _pass;
+        w.Lw = lw; c.Tex = h; w.Tint = tint; w.Cam = cam; c.Blend = blend; w.Pass = _pass; w.Lit = 0; w.Geo = 0;
         Captured(L, L.N - 1);
         if (L.Ref != null) { MtCheck.HandleAgrees(white, h); RefGlow(L, h, pos, nrm, cmn, cmx, idx, lw, vp, pr, gh, tint, cam, blend); }
         return true;
     }
     // SHEPHERD_MT_CHECK=1: the single-threaded builds from the original inputs (own methods: a lambda in the capture methods would allocate
     // its closure on every call, check or not)
-    static void RefSprite(MtRender.CmdList L, IntPtr h, Vector2[] verts, Vector2[] uvs, ushort[] tris, bool fx, bool fy, Matrix4x4 lw, Matrix4x4 vp, RectF pr, float gh, Color tint, uint blend)
-        => MtCheck.Reference(L, h, e => e.EmitSprite(verts, uvs, tris, fx, fy, in lw, in vp, in pr, gh, null, tint, blend));
-    static void RefMesh(MtRender.CmdList L, IntPtr h, Vector3[] pos, Color32[] col, Vector4[] uv, int[] idx, Matrix4x4 lw, Matrix4x4 vp, RectF pr, float gh, Color tint, uint blend, bool skipZero)
-        => MtCheck.Reference(L, h, e => e.EmitMesh(pos, col, uv, idx, in lw, in vp, in pr, gh, null, tint, blend, skipZero));
+    static void RefSprite(MtRender.CmdList L, IntPtr h, Vector2[] verts, Vector2[] uvs, ushort[] tris, bool fx, bool fy, Matrix4x4 lw, Matrix4x4 vp, RectF pr, float gh, Color tint, uint blend, int lit, float[] litPass)
+        => MtCheck.Reference(L, h, e => e.EmitSprite(verts, uvs, tris, fx, fy, in lw, in vp, in pr, gh, null, tint, blend), lit, litPass);
+    static void RefMesh(MtRender.CmdList L, IntPtr h, Vector3[] pos, Color32[] col, Vector4[] uv, int[] idx, Matrix4x4 lw, Matrix4x4 vp, RectF pr, float gh, Color tint, uint blend, bool skipZero, int lit, float[] litPass)
+        => MtCheck.Reference(L, h, e => e.EmitMesh(pos, col, uv, idx, in lw, in vp, in pr, gh, null, tint, blend, skipZero), lit, litPass);
     static void RefGlow(MtRender.CmdList L, IntPtr h, Vector3[] pos, Vector3[] nrm, Vector3 cmn, Vector3 cmx, int[] idx, Matrix4x4 lw, Matrix4x4 vp, RectF pr, float gh, Color tint, Vector3 cam, uint blend)
         => MtCheck.Reference(L, h, e => e.EmitGlow(pos, nrm, cmn, cmx, idx, in lw, in vp, in pr, gh, tint, cam, blend, null));
     /// <summary>A captured draw: its stream-hash slot.</summary>
@@ -639,7 +861,7 @@ internal class MtBackend : IRenderBackend, IK12Stencil
     internal void NextPass(in Matrix4x4 vp, in RectF pr, float gh)
     {
         var L = _rec; if (L.NP == L.P.Length) Array.Resize(ref L.P, L.NP * 2);
-        ref var p = ref L.P[L.NP]; p.Vp = vp; p.Pr = pr; p.Gh = gh; _pass = L.NP++;
+        ref var p = ref L.P[L.NP]; p.Vp = vp; p.Pr = pr; p.Gh = gh; p.LitOk = false; _pass = L.NP++;
     }
     /// <summary>SceneRenderer.Frame: the calls recorded until <see cref="EndScope"/> belong to one of its try blocks (a screen camera's DrawWorld,
     /// the Stylizer, the UI pass). An exception when one of them runs (a captured build on the render thread, or the backend) drops the rest
@@ -668,7 +890,18 @@ internal class MtBackend : IRenderBackend, IK12Stencil
 
     /// <summary>A sync point (a call that needs the backend now): the render thread is done, and everything recorded before has reached the
     /// backend, in order.</summary>
-    internal void Sync() { _syncs++; Join(); RunPending(); }
+    internal void Sync()
+    {
+        _syncs++;
+        if (!Diag.K7Prof.Sub) { Join(); RunPending(); return; }
+        // kit 14.2 world (verify round; the profiler only): a sync point's cost, counted where it happens -- the main thread's wait for the frame job in
+        // flight (FrameStart's join has its own zone; this one falls inside whatever zone is open: a lit draw's upload, the pass's texture creations)
+        // and the commands recorded before it, run now (submit=worker: by the render thread while the main thread waits; not in its busy time)
+        long w0 = _waitTicks; Join(); long t1 = Stopwatch.GetTimestamp(); RunPending(); long t2 = Stopwatch.GetTimestamp();
+        Diag.K7Prof.Count(Diag.K7Prof.CSyncs, 1);
+        Diag.K7Prof.Count(Diag.K7Prof.CSyncWaitUs, (_waitTicks - w0) * 1000000 / Stopwatch.Frequency);
+        Diag.K7Prof.Count(Diag.K7Prof.CSyncRunUs, (t2 - t1) * 1000000 / Stopwatch.Frequency);
+    }
     /// <summary>A new command in the list being recorded (a full list spills first: CmdList.CCap).</summary>
     ref MtRender.Cmd Rec(MtRender.K k)
     {
@@ -757,6 +990,7 @@ internal class MtBackend : IRenderBackend, IK12Stencil
     {
         var L = _busy;
         long t0 = Stopwatch.GetTimestamp(), c0 = MtRender.ThreadCpuNs();
+        if (_jobs == 0 && _k142Fp) K142World.FloatLine("its first frame job");   // kit 14.2 world (verify round): the float rules on the render thread, once
         Diag.K7Prof.RtBegin();   // kit #7: the render thread's zone (the sampler / the Chrome trace); off: one bool test
         try { Run(L, L.JobFrom, L.N, backend: WorkerSubmits, build: true); }
         catch (Exception e) { _jobError = e; }
@@ -783,16 +1017,33 @@ internal class MtBackend : IRenderBackend, IK12Stencil
             {
                 switch (c.K)
                 {
-                    case MtRender.K.Sprite: case MtRender.K.Mesh: case MtRender.K.Glow:
+                    case MtRender.K.Sprite: case MtRender.K.Mesh: case MtRender.K.Glow: case MtRender.K.Shape:
                         if (build)
                         {
                             _sink.L = L; _sink.I = i; _sink.Direct = backend;
                             ref var w = ref L.Cap(c.X); ref var p = ref L.P[w.Pass]; ref var r = ref L.Refs(c.X);   // (the types the capture methods stored)
-                            if (c.K == MtRender.K.Sprite) _rep.EmitSprite(Unsafe.As<Vector2[]>(r.A), Unsafe.As<Vector2[]>(r.B), Unsafe.As<ushort[]>(r.C), w.Fx, w.Fy, in w.Lw, in p.Vp, in p.Pr, p.Gh, null, w.Tint, c.Blend);
-                            else if (c.K == MtRender.K.Mesh) _rep.EmitMesh(Unsafe.As<Vector3[]>(r.A), Unsafe.As<Color32[]>(r.B), Unsafe.As<Vector4[]>(r.C), Unsafe.As<int[]>(r.D), in w.Lw, in p.Vp, in p.Pr, p.Gh, null, w.Tint, c.Blend, w.SkipZero);
-                            else _rep.EmitGlow(Unsafe.As<Vector3[]>(r.A), Unsafe.As<Vector3[]>(r.B), w.CMin, w.CMax, Unsafe.As<int[]>(r.C), in w.Lw, in p.Vp, in p.Pr, p.Gh, w.Tint, w.Cam, c.Blend, null);
+                            if (w.Lit != 0) { _sink.LitOn = true; _sink.LitM = LitModel; _sink.LitPass = p.LitP; _sink.LitAt = w.Lit - 1; }   // kit 14.2 world: a lit capture
+                            try
+                            {
+                                if (c.K == MtRender.K.Sprite) _rep.EmitSprite(Unsafe.As<Vector2[]>(r.A), Unsafe.As<Vector2[]>(r.B), Unsafe.As<ushort[]>(r.C), w.Fx, w.Fy, in w.Lw, in p.Vp, in p.Pr, p.Gh, null, w.Tint, c.Blend);
+                                else if (c.K == MtRender.K.Mesh && w.Geo != 0) ReplayMesh(L, ref c, ref w, ref p);   // kit 14.2 world: a lit mesh's native copy
+                                else if (c.K == MtRender.K.Mesh) _rep.EmitMesh(Unsafe.As<Vector3[]>(r.A), Unsafe.As<Color32[]>(r.B), Unsafe.As<Vector4[]>(r.C), Unsafe.As<int[]>(r.D), in w.Lw, in p.Vp, in p.Pr, p.Gh, null, w.Tint, c.Blend, w.SkipZero);
+                                else if (c.K == MtRender.K.Shape) ReplayShape(L, ref c, ref w, ref p);
+                                else _rep.EmitGlow(Unsafe.As<Vector3[]>(r.A), Unsafe.As<Vector3[]>(r.B), w.CMin, w.CMax, Unsafe.As<int[]>(r.C), in w.Lw, in p.Vp, in p.Pr, p.Gh, w.Tint, w.Cam, c.Blend, null);
+                            }
+                            finally { _sink.LitOn = false; _sink.LitPass = null; }
                         }
-                        else if (backend && c.Out) { if (c.E > 0) CallEnc(L, c.Tex, c.Blend, L.Vs(c.A, c.B), L.Is(c.C, c.D), L.Fs(c.E - 1, c.B), false); else Call(L, MtCheck.Draw, c.Tex, c.Blend, c.Sdf, L.Vs(c.A, c.B), L.Is(c.C, c.D)); }   // (kit #13 looks: E = a perspective draw's w)
+                        else if (backend && c.Out)
+                        {
+                            if (L.Cap(c.X).Lit != 0)
+                            {   // kit 14.2 world: a lit capture the render thread built and shaded (E > 0: DrawAdd with the added colours at E - 1; E < 0: the
+                                // perspective form, the folded stream at -E - 1) -- the calls the main thread's DrawAdd / DrawAddW recorded before
+                                if (c.Sdf) CallLitGpu(L, c.Tex, c.Blend, L.Vs(c.A, c.B), L.Is(c.C, c.D), L.Fs((c.E < 0 ? -c.E : c.E) - 1, c.B + 1 + K143Lit.Model.GpuPassVec4), c.E < 0);   // kit 14.3 lit: the GPU form (the stream + its tail; E < 0: it carries the clip w)
+                                else if (c.E > 0) CallAdd(L, c.Tex, c.Blend, L.Vs(c.A, c.B), L.Is(c.C, c.D), L.Fs(c.E - 1, c.B));
+                                else CallEnc(L, c.Tex, c.Blend, L.Vs(c.A, c.B), L.Is(c.C, c.D), L.Fs(-c.E - 1, c.B), true);
+                            }
+                            else if (c.E > 0) CallEnc(L, c.Tex, c.Blend, L.Vs(c.A, c.B), L.Is(c.C, c.D), L.Fs(c.E - 1, c.B), false); else Call(L, MtCheck.Draw, c.Tex, c.Blend, c.Sdf, L.Vs(c.A, c.B), L.Is(c.C, c.D));   // (kit #13 looks: E = a perspective draw's w)
+                        }
                         break;
                     default:
                         if (backend) Do(L, ref c);
@@ -801,7 +1052,7 @@ internal class MtBackend : IRenderBackend, IK12Stencil
             }
             catch (Exception e)
             {
-                bool built = build && c.K is MtRender.K.Sprite or MtRender.K.Mesh or MtRender.K.Glow;
+                bool built = build && c.K is MtRender.K.Sprite or MtRender.K.Mesh or MtRender.K.Glow or MtRender.K.Shape;
                 Log.Exception(e, built ? "DrawWorld (render thread)" : $"render backend ({c.K}, {(build ? "build + submit" : "submit")})");
                 if (c.Scope != 0) { if (build) L.BuildFailed = c.Scope; else L.BackFailed = c.Scope; }
             }
@@ -866,6 +1117,7 @@ internal class MtBackend : IRenderBackend, IK12Stencil
                 if (c.A >= 0)
                 {   // SceneRenderer.Frame's end, completed: the counters it left for the replay (single-threaded: set after G.EndFrame)
                     SceneRenderer.LastClipTris = c.B + _rep.ClipTris; SceneRenderer.LastDropTris = c.C + _rep.DropTris; _rep.ClipTris = _rep.DropTris = 0;
+                    if (_rep.GuardDraws != 0) { K15Guard.Note(c.A, _rep.GuardTris, _rep.GuardDraws); _rep.GuardTris = _rep.GuardDraws = 0; }   // kit 15 fixes: the guard band's census (the replayed draws)
                 }
                 break;
         }
@@ -875,10 +1127,24 @@ internal class MtBackend : IRenderBackend, IK12Stencil
         L.Exec?.Add(kind, tex, blend, sdf, v: v, idx: idx);
         R.Draw(tex, blend, sdf, v, idx);
     }
+    /// <summary>Kit 14.2 world: a lit draw the render thread shaded -- the K.DrawAdd replay's call (the backend is an IAddDraw: lit draws exist only
+    /// when it supports them, ILitShading's rule).</summary>
+    internal void CallAdd(MtRender.CmdList L, IntPtr tex, uint blend, Span<Vertex> v, Span<int> idx, Span<FColor> add)
+    {
+        L.Exec?.Add(MtCheck.DrawAdd, tex, blend, false, v: v, idx: idx, add: add);
+        ((IAddDraw)R).DrawAdd(tex, blend, v, idx, add);
+    }
+    /// <summary>Kit 14.3 lit: a lit draw for the backend's lit program (the check mode records the stream + tail as the added colours' slot;
+    /// <paramref name="persp"/>: the stream carries the clip w, not compared there, as CallEnc's w is not).</summary>
+    internal void CallLitGpu(MtRender.CmdList L, IntPtr tex, uint blend, Span<Vertex> v, Span<int> idx, Span<FColor> s, bool persp)
+    {
+        L.Exec?.Add(MtCheck.DrawAdd, tex, blend, false, v: v, idx: idx, add: s);
+        ((ILitGpuDraw)R).DrawLitGpu(tex, blend, v, idx, s, persp);
+    }
     /// <summary>Kit #13 looks: a perspective draw with its folded w stream (the check mode's executed stream records it as a plain draw / lit draw).</summary>
     internal void CallEnc(MtRender.CmdList L, IntPtr tex, uint blend, Span<Vertex> v, Span<int> idx, Span<FColor> enc, bool add)
     {
-        L.Exec?.Add(add ? MtCheck.DrawAdd : MtCheck.Draw, tex, blend, false, v: v, idx: idx);
+        L.Exec?.Add(add ? MtCheck.DrawAdd : MtCheck.Draw, tex, blend, false, v: v, idx: idx, add: add ? enc : default);   // (kit 14.2 world: a lit one's folded stream compared too)
         if (R is IK13Persp p) p.DrawEnc(tex, blend, v, idx, enc, add); else R.Draw(tex, blend, false, v, idx);
     }
     /// <summary>Kit #13 looks (IK13Persp, MtBackendGpu): a perspective draw recorded with copies of its vertices, indices and folded w stream.</summary>
@@ -888,7 +1154,7 @@ internal class MtBackend : IRenderBackend, IK12Stencil
         ref var c = ref Rec(add ? MtRender.K.DrawAddW : MtRender.K.DrawW); var L = _rec; c.Tex = tex; c.Blend = blend;
         c.A = L.PutV(v); c.B = v.Length; c.C = L.PutI(idx); c.D = idx.Length; c.X = L.PutF(enc); c.E = enc.Length;
         _copiedV += v.Length; _copiedI += idx.Length;
-        if (L.Ref != null) L.Ref.Add(add ? MtCheck.DrawAdd : MtCheck.Draw, tex, blend, false, v: v, idx: idx);
+        if (L.Ref != null) L.Ref.Add(add ? MtCheck.DrawAdd : MtCheck.Draw, tex, blend, false, v: v, idx: idx, add: add ? enc : default);   // (kit 14.2 world: + a lit draw's folded stream)
     }
     protected bool SdfRec(IntPtr tex, uint blend, Span<Vertex> v, Span<int> idx, Span<FColor> param, Span<Vertex> before, uint beforeBlend)
     {
@@ -915,7 +1181,7 @@ internal class MtBackend : IRenderBackend, IK12Stencil
     {
         _w0Wait = _waitTicks; _w0Count = _waitCount; _w0Syncs = _syncs; _w0WorkerTicks = _workerTicks; _w0WorkerCpu = _workerCpuNs; _w0Jobs = _jobs;
         _w0Deferred = _deferred; _w0Declined = _declined; _w0Copied = _copiedSprites; _w0Spills = _spills;
-        _w0CopiedV = _copiedV; _w0CopiedI = _copiedI; _w0Growth = MtRender.ManagedGrowth; _w0Snap = MtRender.SnapBytes;
+        _w0CopiedV = _copiedV; _w0CopiedI = _copiedI; _w0Growth = MtRender.ManagedGrowth; _w0Snap = MtRender.SnapBytes; _w0LitCaps = _litCaps; _w0LitKept = _litKept; _w0Shapes = _shapes; _w0LitGpu = _sink.LitGpu;
         _arenaHigh = Math.Max(_rec.ArenaBytes, _spare?.ArenaBytes ?? 0);
     }
     internal void WindowEnd(long n, double mainCpu)
@@ -923,7 +1189,8 @@ internal class MtBackend : IRenderBackend, IK12Stencil
         // the worker's counters are complete for every job joined so far (the window's last frame is still in flight: it is not counted)
         double ms(long t) => t * 1000.0 / Stopwatch.Frequency / n;
         Log.Info($"[mt] window ({n} frames): backend {R.Name}, {(WorkerSubmits ? "render thread builds + submits" : "render thread builds, main thread submits")}; " +
-                 $"captured world draws {(double)(_deferred - _w0Deferred) / n:F1}/frame (built on the main thread: {(double)(_declined - _w0Declined) / n:F1}, sprites copied {(double)(_copiedSprites - _w0Copied) / n:F1}); " +
+                 $"captured world draws {(double)(_deferred - _w0Deferred) / n:F1}/frame (built on the main thread: {(double)(_declined - _w0Declined) / n:F1}, sprites copied {(double)(_copiedSprites - _w0Copied) / n:F1}; " +
+                 $"kit 14.2 lit draws among them {(double)(_litCaps - _w0LitCaps) / n:F1}/frame, lit draws kept on the main thread by the capture's tests {(double)(_litKept - _w0LitKept) / n:F1}/frame, sprite shape segments {(double)(_shapes - _w0Shapes) / n:F1}/frame; kit 14.3 lit draws shaded by the GPU {(double)(_sink.LitGpu - _w0LitGpu) / n:F1}/frame); " +
                  $"render thread busy {ms(_workerTicks - _w0WorkerTicks):F3} ms/frame over {_jobs - _w0Jobs} jobs; main thread waited {ms(_waitTicks - _w0Wait):F3} ms/frame ({_waitCount - _w0Count} waits, {_syncs - _w0Syncs} sync points, {_spills - _w0Spills} arena spills)");
         Log.Info($"[mt] window memory: copied into the arena {(double)(_copiedV - _w0CopiedV) / n:F0} vertices + {(double)(_copiedI - _w0CopiedI) / n:F0} indices/frame " +
                  $"({((_copiedV - _w0CopiedV) * 32.0 + (_copiedI - _w0CopiedI) * 4.0) / 1024 / n:F1} KiB/frame; the UI pass and the draws built on the main thread), world snapshots {(MtRender.SnapBytes - _w0Snap) / 1024.0 / n:F1} KiB/frame; " +
@@ -938,11 +1205,11 @@ internal class MtBackend : IRenderBackend, IK12Stencil
 /// <summary>The proxy for the backends with the GPU Stylizer and the compressed / alpha8 uploads (null, GL).</summary>
 [ProfileOnly]
 internal sealed class MtBackendGpu : MtBackend, ICompressedUpload, ICompressedUploadPtr, IGpuStylizer, IAlphaUpload, IAlphaUploadPtr, IGpuPost, IAddDraw, IGpuMesh, IK13Persp, IK13Sdf
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
     , IVideoTexture
 #endif
 {
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
     /// <summary>Kit #8 (Runtime/K8Video.cs): made where the backend runs, at a sync point like every texture creation (the decoder then
     /// writes the texture's memory from the main thread, a ring of textures apart from what the render thread draws).</summary>
     public IntPtr CreateVideoTexture(int w, int h, out IntPtr data) { data = IntPtr.Zero; return R is IVideoTexture ? CreateVideoRec(w, h, out data) : IntPtr.Zero; }
@@ -952,6 +1219,7 @@ internal sealed class MtBackendGpu : MtBackend, ICompressedUpload, ICompressedUp
     public bool SupportsAdd => R is IAddDraw a && a.SupportsAdd;
     public void DrawAdd(IntPtr tex, uint blend, Span<Vertex> v, Span<int> idx, Span<FColor> add)
     {
+        if (K142World.HashAdd) { if (SceneRenderer.HashAddBuf.Length < add.Length) SceneRenderer.HashAddBuf = new FColor[add.Length * 2]; add.CopyTo(SceneRenderer.HashAddBuf); SceneRenderer.HashAddN = add.Length; }   // (kit 14.2 world, Mac tests)
         if (SceneRenderer.LitW is { } lw && K13Looks.Persp && R is IK13Persp) { DrawAddW(tex, blend, v, idx, add, lw); return; }   // kit #13 looks (null: as before)
         DrawAddRec(tex, blend, v, idx, add);
     }

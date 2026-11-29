@@ -13,8 +13,13 @@ namespace Shepherd.Engine.Runtime;
 /// without a refresh rate, windowed, every value stored as set). The Mac default (1280x720 window) is never capped: unchanged.</summary>
 public static class NativeDisplay
 {
-    /// <summary>The panel: OLED PCH-1000 and LCD PCH-2000 are both 960x544 at 60 Hz.</summary>
-    public const int Width = Profile.VitaWidth, Height = Profile.VitaHeight, RefreshHz = 60;
+    /// <summary>The panel: OLED PCH-1000 and LCD PCH-2000 are both 960x544 at 60 Hz (kit 14.1 looks, Mac only: or SHEPHERD_K141_SCREEN's test size).</summary>
+#if SHEPHERD_EBOOT
+    public const int Width = Profile.VitaWidth, Height = Profile.VitaHeight;
+#else
+    public static readonly int Width = Render.K141Looks.TestScreen.w ?? Profile.VitaWidth, Height = Render.K141Looks.TestScreen.h ?? Profile.VitaHeight;
+#endif
+    public const int RefreshHz = 60;
     public static readonly bool Capped = Profile.Vita && Environment.GetEnvironmentVariable("SHEPHERD_DISPLAY_CAP") != "0";
     /// <summary>The engine's frame lock in Hz (0 = none: frames are paced by the panel's vblank only). The planned locked 30 / 20
     /// (vita/PLAN.md frame pacing) sets it; Application.targetFrameRate and vSyncCount then report it.</summary>

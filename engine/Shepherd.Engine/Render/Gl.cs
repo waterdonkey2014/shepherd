@@ -128,12 +128,29 @@ public static unsafe class Gl
     public static delegate* unmanaged<uint, void> BindVertexArray;
     // kit #12 boot: the stencil entry points (GLES2 core; uGUI's stencil Masks, Render/K12Stencil.cs). Resolved with the others, called only while
     // SHEPHERD_K12_STENCIL=1 draws a mask: with the switch off no call is made and every GL record is kit #11's.
-    public static delegate* unmanaged<uint, int, uint, void> StencilFunc;
-    public static delegate* unmanaged<uint, uint, uint, void> StencilOp;
-    public static delegate* unmanaged<uint, void> StencilMask;
-    public static delegate* unmanaged<byte, byte, byte, byte, void> ColorMask;
+    /// <summary>Kit 15 interp (row "More quick engine calls skip the safety handshake", vita/notes/kit15-interp.md): five more leaf state setters
+    /// join kit #5's seventeen -- the stencil function / operation / write mask, the colour write mask and the renderbuffer bind. Proven the same
+    /// way (the linked libvitaGL.a's call graph, work dir tools/vglreach.py): glColorMask and glBindRenderbuffer reach nothing; glStencilFunc /
+    /// glStencilOp (through glStencilOpSeparate) / glStencilMask reach only sceGxmSet{Front,Back}Stencil{Func,Ref}, the state writes glEnable /
+    /// glDisable (kit #5's set) already reach: no wait, lock, allocation, scene or display call. <see cref="NoTrans15"/> = <see cref="NoTrans"/>
+    /// and SHEPHERD_K15_NOTRANS != 0 (0 = these five with the transition, as kit 14.4). The calls and their arguments are the same either way.</summary>
+    public static bool NoTrans15;
+    static delegate* unmanaged<uint, int, uint, void> _stencilFunc;
+    static delegate* unmanaged[SuppressGCTransition]<uint, int, uint, void> _stencilFuncS;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)] public static void StencilFunc(uint func, int reference, uint mask) { if (NoTrans15) _stencilFuncS(func, reference, mask); else _stencilFunc(func, reference, mask); }
+    static delegate* unmanaged<uint, uint, uint, void> _stencilOp;
+    static delegate* unmanaged[SuppressGCTransition]<uint, uint, uint, void> _stencilOpS;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)] public static void StencilOp(uint sfail, uint zfail, uint zpass) { if (NoTrans15) _stencilOpS(sfail, zfail, zpass); else _stencilOp(sfail, zfail, zpass); }
+    static delegate* unmanaged<uint, void> _stencilMask;
+    static delegate* unmanaged[SuppressGCTransition]<uint, void> _stencilMaskS;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)] public static void StencilMask(uint mask) { if (NoTrans15) _stencilMaskS(mask); else _stencilMask(mask); }
+    static delegate* unmanaged<byte, byte, byte, byte, void> _colorMask;
+    static delegate* unmanaged[SuppressGCTransition]<byte, byte, byte, byte, void> _colorMaskS;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)] public static void ColorMask(byte r, byte g, byte b, byte a) { if (NoTrans15) _colorMaskS(r, g, b, a); else _colorMask(r, g, b, a); }
     public static delegate* unmanaged<int, uint*, void> GenRenderbuffers;
-    public static delegate* unmanaged<uint, uint, void> BindRenderbuffer;
+    static delegate* unmanaged<uint, uint, void> _bindRenderbuffer;
+    static delegate* unmanaged[SuppressGCTransition]<uint, uint, void> _bindRenderbufferS;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)] public static void BindRenderbuffer(uint target, uint renderbuffer) { if (NoTrans15) _bindRenderbufferS(target, renderbuffer); else _bindRenderbuffer(target, renderbuffer); }
     public static delegate* unmanaged<uint, uint, int, int, void> RenderbufferStorage;
     public static delegate* unmanaged<uint, uint, uint, uint, void> FramebufferRenderbuffer;
 
@@ -142,6 +159,7 @@ public static unsafe class Gl
     public static List<string> Load(Func<string, IntPtr> getProc, bool core)
     {
         NoTrans = Environment.GetEnvironmentVariable("SHEPHERD_GL_NOTRANS") is { Length: > 0 } nt ? nt.Trim() == "1" : ShepGl.On;
+        NoTrans15 = NoTrans && !(Environment.GetEnvironmentVariable("SHEPHERD_K15_NOTRANS") is { } n15 && n15.Trim() == "0");   // kit 15 interp: the five more leaf setters
         var missing = new List<string>();
         IntPtr P(string name, bool required = true)
         {
@@ -201,12 +219,12 @@ public static unsafe class Gl
         Flush = (delegate* unmanaged<void>)P("glFlush");
         GenVertexArrays = (delegate* unmanaged<int, uint*, void>)P("glGenVertexArrays", required: core);
         BindVertexArray = (delegate* unmanaged<uint, void>)P("glBindVertexArray", required: core);
-        StencilFunc = (delegate* unmanaged<uint, int, uint, void>)P("glStencilFunc");
-        StencilOp = (delegate* unmanaged<uint, uint, uint, void>)P("glStencilOp");
-        StencilMask = (delegate* unmanaged<uint, void>)P("glStencilMask");
-        ColorMask = (delegate* unmanaged<byte, byte, byte, byte, void>)P("glColorMask");
+        _stencilFunc = (delegate* unmanaged<uint, int, uint, void>)P("glStencilFunc"); _stencilFuncS = (delegate* unmanaged[SuppressGCTransition]<uint, int, uint, void>)_stencilFunc;
+        _stencilOp = (delegate* unmanaged<uint, uint, uint, void>)P("glStencilOp"); _stencilOpS = (delegate* unmanaged[SuppressGCTransition]<uint, uint, uint, void>)_stencilOp;
+        _stencilMask = (delegate* unmanaged<uint, void>)P("glStencilMask"); _stencilMaskS = (delegate* unmanaged[SuppressGCTransition]<uint, void>)_stencilMask;
+        _colorMask = (delegate* unmanaged<byte, byte, byte, byte, void>)P("glColorMask"); _colorMaskS = (delegate* unmanaged[SuppressGCTransition]<byte, byte, byte, byte, void>)_colorMask;
         GenRenderbuffers = (delegate* unmanaged<int, uint*, void>)P("glGenRenderbuffers");
-        BindRenderbuffer = (delegate* unmanaged<uint, uint, void>)P("glBindRenderbuffer");
+        _bindRenderbuffer = (delegate* unmanaged<uint, uint, void>)P("glBindRenderbuffer"); _bindRenderbufferS = (delegate* unmanaged[SuppressGCTransition]<uint, uint, void>)_bindRenderbuffer;
         RenderbufferStorage = (delegate* unmanaged<uint, uint, int, int, void>)P("glRenderbufferStorage");
         FramebufferRenderbuffer = (delegate* unmanaged<uint, uint, uint, uint, void>)P("glFramebufferRenderbuffer");
         return missing;

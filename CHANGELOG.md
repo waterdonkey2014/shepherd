@@ -4,6 +4,19 @@ Numbers measured on one game are not listed here: they belong to that game's por
 the number of the test build ("kit") a change arrived in (`K10Store`, `SHEPHERD_K13_...`); see the glossary.
 
 ## Unreleased (after 0.4.0)
+**New since the last export (test builds 15 and 15.1)**
+- The game's own product and company names and the window title come from its Data/app.info (no names built into the engine;
+  "Shepherd" when there is none); the Vita pack builder carries app.info.
+- JIT eviction: compiled code an area no longer runs is dropped at area changes (scene loads and the game's one-way exits), so the
+  code block keeps room; a lockstep check and an off switch.
+- Rendering: triangles crossing the near / far plane clipped to a guard band in clip space; shape pieces whose depth spans a lot drawn
+  with perspective-correct texturing (no smeared near-camera strips).
+- Memory: the scene-change asset release on by default where a big scene unloads, and a render cache that kept a left scene alive is
+  emptied; a census tool that charges kept assets to their holders.
+- Script execution order applied to a whole scene's load (opt-in for now).
+- Interpreter and runtime rows (no stack snapshot on interpreter entry, small zero fills inline, a compact exit record), an optional
+  extra-RAM plugin probe, loading-quote zoom on small screens.
+
 **Runtime**
 - Fast thread-local storage, typed internal-call stubs, AOT de-duplication, shared generic code, trimmed library code (smaller
   executables), no IL sequence points.

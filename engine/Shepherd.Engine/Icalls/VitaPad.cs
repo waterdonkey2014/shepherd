@@ -176,8 +176,10 @@ public static class VitaPad
     public static string LatchSummary()
     {
         if (!LateLatch || _latchedAtQuery + _latchedNext == 0) return null;
-        var a = _latchUs.ToArray(); Array.Sort(a);
-        return "[k8] late input latch: " + _latchedAtQuery + " reads at the first input query, median " + (a.Length > 0 ? a[a.Length / 2] : 0) + " us after the frame's start; " + _latchedNext + " at the next frame's start (no input query in the frame)";
+        // (kit 15 memdive verify round, SHEPHERD_K15_REPORTS=0 = the copy: sorted in place -- the same values, the same median -- not copied: up to
+        // 4,096 ints = 16 KB, a large object a full heap refused at the end of a walk, VLX vj-walk-fill8k)
+        IList<int> a; if (Diag.SimStats.K15) { _latchUs.Sort(); a = _latchUs; } else { var c = _latchUs.ToArray(); Array.Sort(c); a = c; }
+        return "[k8] late input latch: " + _latchedAtQuery + " reads at the first input query, median " + (a.Count > 0 ? a[a.Count / 2] : 0) + " us after the frame's start; " + _latchedNext + " at the next frame's start (no input query in the frame)";
     }
     static void TickNow(int frame)
     {
@@ -201,7 +203,7 @@ public static class VitaPad
         bool k12hold = Runtime.K12PressX.On && Runtime.K12PressX.Waiting;   // kit #12 boot: "Press X to Start" -- while the title waits, only Cross (and no stick) reaches the game
         if (k12hold && (want.Count > (want.Contains(B.Cross) ? 1 : 0) || Math.Abs(_lx) > 0.2f || Math.Abs(_ly) > 0.2f || Math.Abs(_rx) > 0.2f || Math.Abs(_ry) > 0.2f))
         { bool x = want.Contains(B.Cross); want.Clear(); if (x) want.Add(B.Cross); Runtime.K12PressX.Held(); }
-        foreach (var b in want) if (!PrevWant.Contains(b)) { PressFrame = frame; PressButton = b; }
+        foreach (var b in want) if (!PrevWant.Contains(b)) { PressFrame = frame; PressButton = b; if (Diag.K7Prof.WantsPresses) Diag.K7Prof.OnPress(b.ToString()); }   // (kit 14.2 menu: the profiler's press: windows; none: one bool test)
         PrevWant.Clear(); PrevWant.UnionWith(want);
         HashSet<int> keys;
         if (AsKeys) keys = new HashSet<int>(want.SelectMany(b => Map[b]));
@@ -307,6 +309,7 @@ public static class VitaPad
                 if (f == null) { Log.Warn("[pad] Rewired ConfigVars.alwaysUseUnityInput not found: Rewired will try its native OSX input"); return; }
                 f.SetValue(cv, true);
                 Log.Info($"[pad] Rewired '{mb.GetType().FullName}': ConfigVars.alwaysUseUnityInput = true (Unity-input path: keyboard via Input.GetKey, no Rewired_OSX native input)");
+                Runtime.K142Rewired.Configure(cv);   // kit 14.2 logic: no keyboard on a Vita (PlatformVars.disableKeyboard; SHEPHERD_K142_REWIRED=0: kit 14.1)
             }
             catch (Exception e) { Log.Exception(e, "[pad] Rewired config"); }
             return;

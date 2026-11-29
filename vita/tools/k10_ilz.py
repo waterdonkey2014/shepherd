@@ -673,6 +673,40 @@ def verify(orig, ilz):
                 bad.append('no / a wrong file CRC-32 in the header (word 56, flag word 60)')
     return bad, len(bo)
 
+# ---------------------------------------------------------------- kit 14.4 boot (row c): the build's record of the VPK's verified pairs
+RECORD_NAME = 'VERIFIED.tsv'
+RECORD_TAG = 'k144v1'
+
+def record_header():
+    return ('# kit 14.4 boot (vita/notes/kit14-4-boot.md, row c): every pair below was verified by the build (k10_ilz.py verify: every body, the '
+            'metadata, the MVID; the header\'s record of its original) -- columns: tag, name, the original\'s size, the CRC-32 of its first 1 KiB, '
+            'its CRC-32, the ILZ form\'s size, its file CRC-32 (the 4 bytes at its SHPILZ1 header\'s word 56 read as zero). The host takes a pair '
+            'whose sizes, first KiB and header match its row (no full read); SHEPHERD_K144_VPKSTAMP=0 = the full check (kit 14.3), =check = both')
+
+def ilz_header_offset(ilz):
+    """The file offset of the SHPILZ1 header (the .ilz section's PointerToRawData), as the host's k10a_ilz_hdr finds it."""
+    img = Image(ilz)
+    for k in range(u16(ilz, img.coff + 2)):
+        o = img.sect_off + 40 * k
+        if ilz[o:o + 8] == b'.ilz\0\0\0\0':
+            hp = u32(ilz, o + 20)
+            if ilz[hp:hp + 8] != MAGIC:
+                raise BadImage('the .ilz section does not point at a SHPILZ1 header')
+            return hp
+    raise BadImage('no .ilz section')
+
+def record_line(name, orig, ilz):
+    """One row: the values the host computes from the two files (the original's size, first-KiB CRC-32 and CRC-32; the ILZ form's size and
+    file CRC-32), each checked against the ILZ header's own record (size word 32, CRC-32 word 36, file CRC-32 word 56) -- a pair whose header
+    does not record them is no pair (BadImage)."""
+    hp = ilz_header_offset(ilz)
+    ocrc = zlib.crc32(orig) & 0xffffffff
+    z = bytearray(ilz); z[hp + 56:hp + 60] = b'\0\0\0\0'
+    zcrc = zlib.crc32(bytes(z)) & 0xffffffff
+    if u32(ilz, hp + 32) != len(orig) or u32(ilz, hp + 36) != ocrc or u32(ilz, hp + 56) != zcrc or u32(ilz, hp + 60) != 1:
+        raise BadImage('%s: its header does not record this original / its own CRC-32' % name)
+    return '%s\t%s\t%d\t%08x\t%08x\t%d\t%08x' % (RECORD_TAG, name, len(orig), zlib.crc32(orig[:1024]) & 0xffffffff, ocrc, len(ilz), zcrc)
+
 def census(path, hotf=None):
     data = open(path, 'rb').read()
     img = Image(data)
@@ -768,6 +802,15 @@ def main(argv):
         lines.append('TOTAL %d -> %d B (-%d B, %.1f %%), %d FAIL; block %d level %d; hot list %s' % (tin, tout, tin - tout, 100.0 * (tin - tout) / max(tin, 1), nfail,
                      opts['--block'], opts['--level'], hotf or 'none (every body cold)'))
         open(os.path.join(dst, 'ILZ-MANIFEST.txt'), 'w').write('\n'.join(lines) + '\n')
+        if cmd == 'stagevpk' and not nfail:
+            # kit 14.4 boot (row c, vita/notes/kit14-4-boot.md): the build's record of every pair it verified above, in the values the host's own
+            # first-reuse check computes (k12_walkb.inc.c / k10_aot.inc.c) -- packed as the VPK's managed-ilz/VERIFIED.tsv, so the first start after
+            # an install takes the build's verdict instead of reading every byte of each pair again (~5 s on the device)
+            vlines = [record_header()]
+            for fn in sorted(os.listdir(dst)):
+                if fn.endswith('.dll'):
+                    vlines.append(record_line(fn[:-4], open(os.path.join(src, fn), 'rb').read(), open(os.path.join(dst, fn), 'rb').read()))
+            open(os.path.join(dst, RECORD_NAME), 'w').write('\n'.join(vlines) + '\n')
         print('\n'.join(lines[-3:]))
         return 1 if nfail else 0
     elif cmd == 'hot':

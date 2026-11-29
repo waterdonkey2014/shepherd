@@ -183,6 +183,32 @@ VERSIONS = [
     # SHEPHERD_K14_DEDUP_SHARED=1 SHEPHERD_K14_LIBTRIM=1, 2026-11-10 09:15-09:22 UTC stamps; the same seven title ids (APP_VER 00.14)
     dict(v="0.14", kit="kit #14", date="2026-11-10", commit="e935733", since="20261110-091500",
          stamps={"20261110-091526", "20261110-091826", "20261110-092131", "20261110-091600", "20261110-091534", "20261110-091911", "20261110-091759"}),
+    # kit 14.1: kit #14 + the six kit 14.1 tracks (boot, render, looks, texmem, rtmem, spine), VERSION stays 0.14 (kit 13.1's form), the same seven title ids: k141-integ a9941ab
+    # in a frozen tree on the rtmem track's runtimes r3, recipe k12K + SHEPHERD_K14_DEDUP_SHARED=1 SHEPHERD_K14_LIBTRIM=1, 2026-11-11 19:05-19:14 UTC stamps
+    dict(v="0.14.1", kit="kit 14.1", date="2026-11-11", commit="a9941ab", since="20261111-190500",
+         stamps={"20261111-190548", "20261111-190857", "20261111-191325", "20261111-190623", "20261111-190602", "20261111-190943", "20261111-190826"}),
+    # kit 14.2: kit 14.1 + the nine kit 14.2 tracks (pics, gate, spine, menu, gpu, world, logic, apps, boot) + the integration's sliced prof.tsv write, VERSION stays 0.14
+    # (kit 13.1's / 14.1's form), the same seven title ids: k142-integ 6a52aa7 in a frozen tree on the rtmem track's runtimes r3, recipe k12K + SHEPHERD_K14_DEDUP_SHARED=1
+    # SHEPHERD_K14_LIBTRIM=1, 2026-11-12 21:33-21:48 UTC stamps (the probe apps SHPP00007 / SHPP00008 carry their own stamps: not perf apps)
+    dict(v="0.14.2", kit="kit 14.2", date="2026-11-12", commit="6a52aa7", since="20261112-213300",
+         stamps={"20261112-213338", "20261112-214013", "20261112-214749", "20261112-213443", "20261112-213425", "20261112-214219", "20261112-214047"}),
+    # kit 14.3: kit 14.2 + the ten kit 14.3 tracks' ready rows (pics, vram, ui, mem, ilmem, jit, lit, prep, spine, boot), VERSION stays 0.14 (kit 14.2's form), the same
+    # seven title ids: k143-integ 136d8e5 in a frozen tree on ilmem's runtimes r4d (r3 + k143-ilbody.patch), recipe k12K + SHEPHERD_K14_DEDUP_SHARED=1
+    # SHEPHERD_K14_LIBTRIM=1, 2026-11-14 02:50-02:58 UTC stamps (13 Nov 20:50-20:58 CST); the probes are kit 14.2's (unchanged)
+    dict(v="0.14.3", kit="kit 14.3", date="2026-11-13", commit="136d8e5", since="20261114-025000",
+         stamps={"20261114-025034", "20261114-025336", "20261114-025800", "20261114-025103", "20261114-025445", "20261114-025314"}),
+    # kit 14.4: kit 14.3 + the twelve kit 14.4 tracks' ready rows (cprep, cdispatch, logic, render, spine, jit, mem, runonce, boot, ahead, fixes, clip), VERSION stays 0.14
+    # (kit 14.3's form), the same seven title ids: k144-integ acc12d1 in a frozen tree on the one runtime set r144 (r4d + k144-runonce.patch; the kind jit + k144-jit.patch),
+    # recipe k12K + SHEPHERD_K14_DEDUP_SHARED=1 SHEPHERD_K14_LIBTRIM=1, the apps built one after another 2026-11-15 11:01-15:22 UTC stamps; the JIT in Play MT (00098) and
+    # the MT launcher (00193) (the jit track's gate GO on the merged build); the game-AOT apps without jit's Settings list (it cost them a MiB step); the probes are kit 14.2's
+    dict(v="0.14.4", kit="kit 14.4", date="2026-11-15", commit="acc12d1", since="20261115-110100",
+         stamps={"20261115-110140", "20261115-110611", "20261115-111106", "20261115-151856", "20261115-121405", "20261115-152232", "20261115-123154"}),
+    # kit 15: kit 14.4 + the thirteen kit 15 tracks' ready rows (evict, cardstore, interp, mem, memdive, engine, boot, aot, fixes, tools, route, headers, studies), VERSION 0.15,
+    # the same seven title ids and VPK names: k15-integ 4965904 in a frozen tree on the one runtime set r15 (r144 + k15-interp.patch; the kind jit + k15-evict.patch), recipe
+    # k12K + SHEPHERD_K14_DEDUP_SHARED=1 SHEPHERD_K14_LIBTRIM=1 + the aot track's lists, the apps built one after another 2026-11-24 03:56-04:19 UTC stamps; the JIT (with eviction)
+    # in Play MT (00098) and the MT launcher (00193); the DMR probe v1.1 (fixes) beside kit 14.2's probes
+    dict(v="0.15", kit="kit 15", date="2026-11-24", commit="4965904", since="20261124-035600",
+         stamps={"20261124-040405", "20261124-040733", "20261124-041114", "20261124-035620", "20261124-041451", "20261124-040046", "20261124-041839"}),
 ]
 
 # the probe logs no build stamp; its header names the probe's revision, and each revision shipped in one kit only

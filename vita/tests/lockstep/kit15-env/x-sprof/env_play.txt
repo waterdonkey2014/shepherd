@@ -1,0 +1,7 @@
+# device kit 15, THE PROFILER WALK on Cult of the Lamb (play MT): STEP 1's walk with the sampling profiler on (where the CPU really goes, method by method, to aim the native rewrites). Play it as STEP 1 (New Game on the FIRST slot, the intro, the fight, on into the small dungeon); it ends by itself, green, when the game announces 'Base Biome 1' (or START + SELECT wherever the step's README says).
+# VitaShell: copy this file from ux0:data/shepherd/kit15-env/x-sprof/ into the TOP of ux0:data/shepherd/ (replace: yes); DELETE it after the step.
+# (The JIT's learning cache: with the profiler on the app reads a COPY of ux0:data/shepherd/cache/jit-learn.tsv in this step's log folder and writes this run's verdicts there -- the profiler's stops would otherwise switch a few JIT traces off for every later session. Nothing to do.)
+SHEPHERD_STOP_SCENE=Base Biome 1
+SHEPHERD_K15_SPROF=1
+SHEPHERD_LOG_DIR=/ux0:data/shepherd/runtime/logs/k15-x-sprof
+# END

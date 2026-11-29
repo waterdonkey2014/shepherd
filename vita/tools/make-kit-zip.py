@@ -9,11 +9,13 @@ in zips (everything that is needed and or optional) so that I just need to copy 
                                                   in ux0:data/shepherd/ with the paste), so pressing X on the zip shows only 'shepherd'
   make-kit-zip.py --update-from <older kit> --out FILE <kit folder>
                                                   AN UPDATE ZIP (kit 13.1): only what differs from the older kit -- see below.
+                                                  (kit 15.1) --no-vpk-rename: refuse the vpk/ rename below as well (kit 15's tool)
 
 THE ZIP (stored, no compression: the Vita unpacks it at copy speed):
   shepherd/...                     = the kit's data/shepherd/ (every file push-kit.sh copies: apps, probes, owner files, the env zip)
   shepherd/kit<N>-env/...          = the env files, already unpacked (the members of data/shepherd/kit<N>-env-files.zip, which must equal
-                                     extras/card-env/kit<N>-env/ byte for byte)
+                                     extras/card-env/kit<N>-env/ byte for byte); (kit 14.1) a hotfix's kit<N>-<x>-env-files.zip the same way,
+                                     = extras/card-env/kit<N>-<x>-env/ -> shepherd/kit<N>-<x>-env/...
   shepherd/vpk/alternates/*.vpk    = the kit's alternates/ (optional apps; they only sit on the card until the owner installs one)
   README-KIT<N>.txt                = the kit's README, at the top of the zip (readable in VitaShell; not copied by the steps)
 ON THE VITA: copy the zip into ux0:data/; in VitaShell press X on it (it opens like a folder), TRIANGLE -> Copy on the folder shepherd,
@@ -29,10 +31,15 @@ switch: every app reads it at start); a name that is not plain ASCII, has '..' /
 name case-insensitively (the card is exFAT). Written as <out>.partial, re-read and checked member by member (sha256 against
 SHA256SUMS.txt, the member list exactly the planned one, CRCs), then renamed; with bsdtar on the Mac (libarchive -- VitaShell reads
 archives with libarchive) the zip is also unpacked into a temporary folder and compared file by file.
-AN UPDATE ZIP (--update-from <older kit folder>, for a hotfix of a kit the card already holds): the same plan and the same refusals on both
+AN UPDATE ZIP (--update-from <older kit folder>, for a hotfix of a kit the card already holds, or (kit 15) the next kit made over the previous kit's
+folder as installed: its folder then carries the previous kit's README-KIT<N-1>.txt and env zips too, planned by the same rules): the same plan and the same refusals on both
 kits, then only the members that are new or whose sha256 differs from the older kit's. Its ONE top folder is shepherd/: every README-KIT<N>[-x].txt
 of the kit goes inside it, so the Copy -> Paste above merges it into ux0:data/shepherd/. A file the older kit has and this one lacks is
-REFUSED (a paste cannot delete anything from the card).
+REFUSED (a paste cannot delete anything from the card) -- with ONE exception (kit 15.1, owner 24 Nov: the VPK file names carry the kit's own
+number, k15.1-<n>-<app>.vpk): an app VPK at the top of the older kit's vpk/ (shepherd/vpk/<name>.vpk; not probes/, not alternates/) that this kit
+replaces by a top-level VPK of a NEW name with the SAME title id (param.sfo TITLE_ID; one to one; that title id on no other top-level VPK of this
+kit) is a RENAME: the new file is in the zip, the old one stays on the card until the README's install step deletes it (check-kit.sh requires
+that line: k151_vpk_rules.py rule D). The plan prints every rename. --no-vpk-rename refuses renames too (kit 15's tool exactly).
 Timestamps: each member keeps its kit file's modification time. Never a fixed date: the apps key their verify caches on size + mtime
 (k10_aot.inc.c: cache/k10-ilz-verified.tsv; k10_ilb.inc.c: boot.ilb), so two builds of one file with one size and one date could
 skip a check.
@@ -43,6 +50,7 @@ import io
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -86,10 +94,14 @@ def load_sums(kit):
 
 
 def kit_number(kit):
-    readmes = [f for f in os.listdir(kit) if re.fullmatch(r"README-KIT(\d+)\.txt", f)]
+    """the kit's number: its README-KIT<N>.txt. (kit 15) A kit made as an update over the previous kit's folder carries that kit's README-KIT<N-1>.txt
+    too (the record of the older run): the highest N is the kit's own; any other set of READMEs is refused as before."""
+    readmes = sorted((int(re.fullmatch(r"README-KIT(\d+)\.txt", f).group(1)), f) for f in os.listdir(kit) if re.fullmatch(r"README-KIT(\d+)\.txt", f))
+    if len(readmes) == 2 and readmes[1][0] == readmes[0][0] + 1:
+        return readmes[1]
     if len(readmes) != 1:
-        die(f"expected exactly one README-KIT<N>.txt in {kit}, found {readmes or 'none'}")
-    return int(re.fullmatch(r"README-KIT(\d+)\.txt", readmes[0]).group(1)), readmes[0]
+        die(f"expected exactly one README-KIT<N>.txt in {kit} (or the kit's own and the previous kit's), found {[f for _, f in readmes] or 'none'}")
+    return readmes[0]
 
 
 def check_name(arc):
@@ -130,10 +142,22 @@ def plan(kit, sums, n, one_folder=False):
     for rel in sorted(r for r in sums if r.startswith("data/shepherd/")):
         p = os.path.join(kit, rel)
         items.append(("shepherd/" + rel[len("data/shepherd/"):], p, sums[rel], os.path.getmtime(p)))
-    # 3. the env files, unpacked: the env zip's members, which must equal extras/card-env/kit<N>-env/ exactly
-    envzip_rel = f"data/shepherd/kit{n}-env-files.zip"
-    envdir_rel = f"extras/card-env/kit{n}-env"
-    if envzip_rel in sums:
+    # 3. the env files, unpacked: the env zip's members, which must equal extras/card-env/kit<N>-env/ exactly; (kit 14.1) a hotfix's own env
+    #    zip kit<N>-<x>-env-files.zip the same way, = extras/card-env/kit<N>-<x>-env/ (its folder lands beside kit<N>-env/ on the card)
+    envs = [(f"data/shepherd/kit{n}-env-files.zip", f"extras/card-env/kit{n}-env", f"kit{n}-env")]
+    for r in sorted(sums):
+        m = re.fullmatch(rf"data/shepherd/(kit{n}-[0-9A-Za-z]+-env)-files\.zip", r)
+        if m:
+            envs.append((r, f"extras/card-env/{m[1]}", m[1]))
+    # (kit 15) a kit made over the previous kit's folder carries that kit's env zips as well (kit<N-1>-env-files.zip, kit<N-1>-<x>-env-files.zip):
+    # the same rule for them, so an update across the two numbers plans (and checks) the older kit's env folders exactly as the older kit did
+    for r in sorted(sums):
+        m = re.fullmatch(rf"data/shepherd/(kit{n - 1}(?:-[0-9A-Za-z]+)?-env)-files\.zip", r)
+        if m:
+            envs.append((r, f"extras/card-env/{m[1]}", m[1]))
+    for envzip_rel, envdir_rel, envtop in envs:
+        if envzip_rel not in sums:
+            continue
         envzip = os.path.join(kit, envzip_rel)
         zmt = os.path.getmtime(envzip)
         with zipfile.ZipFile(envzip) as z:
@@ -143,8 +167,8 @@ def plan(kit, sums, n, one_folder=False):
             for zi in z.infolist():
                 if zi.is_dir():
                     continue
-                if not zi.filename.startswith(f"kit{n}-env/"):
-                    die(f"{envzip_rel}: member {zi.filename} is outside kit{n}-env/")
+                if not zi.filename.startswith(f"{envtop}/"):
+                    die(f"{envzip_rel}: member {zi.filename} is outside {envtop}/")
                 members[zi.filename] = z.read(zi)
         listed = {r[len("extras/card-env/"):]: s for r, s in sums.items() if r.startswith(envdir_rel + "/")}
         if not listed:
@@ -197,19 +221,83 @@ def check_names(items):
                 die(f"{seen[d]} is a file but {arc} needs it as a folder")
 
 
-def update_items(kit, sums, n, items, old):
+TOP_VPK = re.compile(r"shepherd/vpk/[^/]+\.vpk")   # an app VPK at the top of ux0:data/shepherd/vpk/ (not probes/, not alternates/)
+
+
+def vpk_title_id(src):
+    """the TITLE_ID in a VPK's sce_sys/param.sfo (check_vpk.py's reading of the PSF table), or None"""
+    try:
+        with zipfile.ZipFile(io.BytesIO(src) if isinstance(src, bytes) else src) as z:
+            d = z.read("sce_sys/param.sfo")
+        magic, _, kto, dto, cnt = struct.unpack_from("<4sIIII", d, 0)
+        if magic != b"\0PSF":
+            return None
+        for i in range(cnt):
+            ko, fmt, ln, _, do = struct.unpack_from("<HHIII", d, 20 + 16 * i)
+            if d[kto + ko:d.index(b"\0", kto + ko)] == b"TITLE_ID" and fmt != 0x0404:
+                return d[dto + do:dto + do + ln].rstrip(b"\0").decode("ascii", "replace") or None
+    except (OSError, KeyError, ValueError, struct.error, zipfile.BadZipFile):
+        return None
+    return None
+
+
+def vpk_renames(gone, was_src, now, was):
+    """(kit 15.1) {older kit's arc: this kit's arc} for each top-level vpk/*.vpk of the older kit that this kit lacks and replaces by a top-level
+    VPK of a NEW name with the SAME title id -- one to one, and that title id on no other top-level VPK of this kit; [(arc, why)] for the rest"""
+    tops_now = {}
+    for arc, (src, _, _) in now.items():
+        if TOP_VPK.fullmatch(arc):
+            tops_now.setdefault(vpk_title_id(src), []).append(arc)
+    renamed, refused = {}, []
+    for arc in gone:
+        if not TOP_VPK.fullmatch(arc):
+            continue
+        tid = vpk_title_id(was_src[arc])
+        cands = sorted(tops_now.get(tid, [])) if tid else []
+        if not tid:
+            refused.append((arc, "no TITLE_ID readable in its param.sfo"))
+        elif not cands:
+            refused.append((arc, f"{tid}: this kit has no top-level VPK with that title id"))
+        elif len(cands) > 1:
+            refused.append((arc, f"{tid}: this kit has {len(cands)} top-level VPKs with that title id ({', '.join(c.split('/')[-1] for c in cands)})"))
+        elif cands[0] in was:
+            refused.append((arc, f"{tid}: this kit's VPK of that title id ({cands[0].split('/')[-1]}) keeps an older kit's name: not a rename"))
+        elif cands[0] in renamed.values():
+            refused.append((arc, f"{tid}: {cands[0].split('/')[-1]} already replaces another file of the older kit"))
+        else:
+            renamed[arc] = cands[0]
+    return renamed, refused
+
+
+def update_items(kit, sums, n, items, old, allow_rename=True):
     """the update zip's plan: the members of this kit that are new or differ from the older kit, one top folder shepherd/ (the READMEs inside it)"""
     if not os.path.isdir(old):
         die(f"--update-from: {old} is not a folder")
     old_sums = load_sums(old)
     old_n, _ = kit_number(old)
-    if old_n != n:
-        die(f"--update-from: the older kit is kit #{old_n}, this one kit #{n}: an update zip stays inside one kit's numbering")
-    was = {arc: s for arc, _, s, _ in plan(old, old_sums, old_n) if "/" in arc}
+    if old_n not in (n, n - 1):
+        die(f"--update-from: the older kit is kit #{old_n}, this one kit #{n}: an update zip stays inside one kit's numbering or goes to the next number")
+    old_plan = [(arc, src, s) for arc, src, s, _ in plan(old, old_sums, old_n) if "/" in arc]
+    was = {arc: s for arc, _, s in old_plan}
+    was_src = {arc: src for arc, src, _ in old_plan}
     now = {arc: (src, s, mt) for arc, src, s, mt in items if "/" in arc}
     gone = sorted(set(was) - set(now))
+    renamed, refused = vpk_renames(gone, was_src, now, was) if gone and allow_rename else ({}, [])
+    gone = [g for g in gone if g not in renamed]
     if gone:
-        die(f"{len(gone)} file(s) of the older kit are not in this one, and a paste cannot delete them from the card:\n  " + "\n  ".join(gone[:20]))
+        why = dict(refused)
+        die(f"{len(gone)} file(s) of the older kit are not in this one, and a paste cannot delete them from the card:\n  "
+            + "\n  ".join(g + (f"  (not a vpk/ rename: {why[g]})" if g in why else "") for g in gone[:20])
+            + ("" if allow_rename else "\n  (--no-vpk-rename: kit 15's rule, no vpk/ rename allowed)"))
+    for o, nw in sorted(renamed.items()):
+        print(f"   RENAMED on the card: {o.split('/')[-1]} -> {nw.split('/')[-1]} ({vpk_title_id(now[nw][0])}): the new file is in the zip; the paste "
+              f"cannot delete the old one -- the README's install step must (check-kit.sh: k151_vpk_rules.py rule D)")
+    if renamed:
+        kept = sum(os.path.getsize(was_src[o]) for o in renamed)
+        print(f"   card space: the {len(renamed)} older file(s) ({kept / 1048576:.0f} MiB = {kept / 1e6:.0f} MB) stay beside the new ones from the paste until "
+              f"the README's delete step, so the paste writes the new files in full (no same-name file to overwrite): the zip + its unpacked copy = "
+              f"'card space needed' below. A README CARD SPACE figure that already counts the zip + its unpacked copy (+ an install's temporary copy: "
+              f"kit 15's form) covers it -- add nothing; only a figure that counted the zip alone must add the new files' size")
     out = [(arc, src, s, mt) for arc, (src, s, mt) in sorted(now.items()) if was.get(arc) != s]
     for f in sorted(os.listdir(kit)):
         if re.fullmatch(r"README-KIT\d+(-[0-9A-Za-z]+)?\.txt", f):
@@ -305,7 +393,7 @@ def libarchive_check(path, items):
     return f"ok ({len(want)} files unpacked by libarchive, all exact)"
 
 
-def build(kit, out, update_from=None, one_folder=False):
+def build(kit, out, update_from=None, one_folder=False, allow_rename=True):
     sums = load_sums(kit)
     n, readme = kit_number(kit)
     if update_from and not out:
@@ -316,7 +404,7 @@ def build(kit, out, update_from=None, one_folder=False):
         die("--one-folder is the full zip's form; an update zip has one top folder already")
     items = plan(kit, sums, n, one_folder)
     if update_from:
-        items = update_items(kit, sums, n, items, update_from)
+        items = update_items(kit, sums, n, items, update_from, allow_rename)
     print(f"   ok: {len(sums)} kit files match SHA256SUMS.txt; {len(items)} files planned")
     tmp, dirs = write_zip(items, out)
     err = verify_zip(tmp, items, dirs)
@@ -387,6 +475,12 @@ def check_card(kit, card):
         else:
             ok += 1
     live = sorted(f for f in os.listdir(root) if re.fullmatch(r"(env.*|.*args.*)\.txt", f, re.I)) if os.path.isdir(root) else []
+    # (kit 15.1) app VPKs at the top of ux0:data/shepherd/vpk/ that this kit does not carry: an older kit's files the README's delete step should
+    # have removed (a renamed kit's paste leaves them beside the new ones) -- a note, not a failure: installing one would put an older app back
+    vd = os.path.join(root, "vpk")
+    kit_vpks = {r.split("/")[-1].lower() for r in want if r.startswith("shepherd/vpk/") and r.count("/") == 2}
+    older = sorted(f for f in os.listdir(vd) if f.lower().endswith(".vpk") and not f.startswith("._") and f.lower() not in kit_vpks) \
+        if os.path.isdir(vd) else []
     print(f"   {ok} / {len(want)} kit files on the card are exact")
     for r in absent_opt:
         print(f"   not on the card (optional, fine): ux0:data/{r}")
@@ -395,6 +489,7 @@ def check_card(kit, card):
     for r in differ:
         print(f"   DIFFERS  ux0:data/{r}")
     print("   live env / args files at the top of ux0:data/shepherd/: " + (", ".join(live) if live else "none"))
+    print("   older app VPKs in ux0:data/shepherd/vpk/ (not this kit's; the README's delete step removes them): " + (", ".join(older) if older else "none"))
     print("PASS" if not missing and not differ else "PROBLEM: the card does not hold the whole kit (see above)")
     sys.exit(0 if not missing and not differ else 1)
 
@@ -405,6 +500,7 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--update-from", metavar="OLDER_KIT", help="only what differs from this older kit, one top folder shepherd/")
     ap.add_argument("--one-folder", action="store_true", help="(kit #14) the full zip with the README inside shepherd/: one top folder")
+    ap.add_argument("--no-vpk-rename", action="store_true", help="(kit 15.1) with --update-from: refuse the vpk/ rename too (kit 15's tool exactly)")
     ap.add_argument("--check-card", action="store_true")
     ap.add_argument("--card")
     a = ap.parse_args()
@@ -412,7 +508,9 @@ def main():
     if a.check_card:
         check_card(kit, a.card)
     else:
-        build(kit, a.out and os.path.abspath(a.out), a.update_from and os.path.abspath(a.update_from), a.one_folder)
+        if a.no_vpk_rename and not a.update_from:
+            die("--no-vpk-rename is an --update-from option")
+        build(kit, a.out and os.path.abspath(a.out), a.update_from and os.path.abspath(a.update_from), a.one_folder, not a.no_vpk_rename)
 
 
 if __name__ == "__main__":

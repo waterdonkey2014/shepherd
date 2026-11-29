@@ -50,13 +50,16 @@ public static class VitaPack2Format
     /// and a pack without it gets the sampled check in <see cref="PackReader.Open"/>.)</summary>
     public static void CheckMadeFrom(string v2Path, string v1Path)
     {
-        Span<byte> a = stackalloc byte[HeaderSize], b = stackalloc byte[VitaPackFormat.HeaderSize];
+        // kit 14.2 boot: two small heap buffers, not stackalloc -- kit 14's stale-pk2 crash (VLX qfpk98, k142 st1: "Unhandled Exception ... at
+        // CheckMadeFrom" and no frame above it) was the Vita build's runtime failing to unwind out of THIS frame (its stackalloc) to OpenPack's
+        // handler; the same bytes are compared (192 B of garbage once per start)
+        byte[] a = new byte[HeaderSize], b = new byte[VitaPackFormat.HeaderSize];
         long v1Size; int na, nb;
         using (var h = File.OpenHandle(v2Path, FileMode.Open, FileAccess.Read, FileShare.Read)) na = RandomAccess.Read(h, a, 0);
         using (var h = File.OpenHandle(v1Path, FileMode.Open, FileAccess.Read, FileShare.Read)) { v1Size = RandomAccess.GetLength(h); nb = RandomAccess.Read(h, b, 0); }
-        if (na != HeaderSize || nb != VitaPackFormat.HeaderSize || !a.Slice(8, 56).SequenceEqual(b.Slice(8, 56)) || BinaryPrimitives.ReadInt64LittleEndian(a.Slice(112)) != v1Size)
-            throw new InvalidDataException($"{v2Path} was made from another {VitaPackFormat.PackFileName} (its TOC {BinaryPrimitives.ReadUInt32LittleEndian(a.Slice(12)):x8}, " +
-                $"{BinaryPrimitives.ReadInt64LittleEndian(a.Slice(112))} B; this pack's TOC {BinaryPrimitives.ReadUInt32LittleEndian(b.Slice(12)):x8}, {v1Size} B)");
+        if (na != HeaderSize || nb != VitaPackFormat.HeaderSize || !a.AsSpan(8, 56).SequenceEqual(b.AsSpan(8, 56)) || BinaryPrimitives.ReadInt64LittleEndian(a.AsSpan(112)) != v1Size)
+            throw new InvalidDataException($"{v2Path} was made from another {VitaPackFormat.PackFileName} (its TOC {BinaryPrimitives.ReadUInt32LittleEndian(a.AsSpan(12)):x8}, " +
+                $"{BinaryPrimitives.ReadInt64LittleEndian(a.AsSpan(112))} B; this pack's TOC {BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(12)):x8}, {v1Size} B)");
     }
 
     /// <summary>XXH32 (Yann Collet's xxHash, 32-bit, seed 0): the chunk hashes. Small, fast on the Cortex-A9 (4 bytes per round), the same
@@ -208,7 +211,11 @@ public sealed unsafe partial class PackReader
     /// <summary>Kit #10 io review: which decodes are checked against the chunk table's XXH32 of the decoded bytes (the engine's
     /// SHEPHERD_K10_HASHCHECK): 0 none (the first kit #10 build), 1 (default) the background threads' decodes -- the decode-ahead worker and
     /// the preload, on spare cores -- and, once a chunk failed there, every later decode of that chunk (the reading thread's too: a damaged
-    /// chunk then ends in a clean error naming it, never in wrong bytes), 2 every decode and raw read (the reading thread pays the hashing).</summary>
+    /// chunk then ends in a clean error naming it, never in wrong bytes), 2 every decode and raw read (the reading thread pays the hashing).
+    /// Kit 14.2 boot (review): 3 = mode 1 + the reading thread's FIRST card read of each chunk, checked on its STORED bytes (what came off the card)
+    /// against the table's XXH32 of them before they are decoded (a raw chunk: its bytes) -- a chunk whose bytes passed once, on any thread, is not
+    /// hashed again unless it failed somewhere: every chunk the session reads is checked once. With the lean reader (no decode-ahead worker, no
+    /// preload at boot) mode 1 checks nothing.</summary>
     public static int V2HashCheck = 1;
     /// <summary>Kit #10 io review: the decode-ahead worker follows the reader into a new run of chunks BEHIND its furthest position (four card
     /// reads in a row, in separate requests, each right after the other on the card) -- the first build followed only forward moves, so one
@@ -236,6 +243,7 @@ public sealed unsafe partial class PackReader
     long[] _cLog, _cAt; int[] _cLen, _cSLen; byte[] _cCodec; uint[] _cSHash, _cLHash; ushort[] _cFlags;
     int[] _rankOf, _byRank; int _nRanks;    // physical order: the distinct stored chunks by stored offset; a copy shares its original's rank
     bool[] _cSuspect;                        // review: a chunk whose decoded bytes failed their hash once (every later decode of it is checked)
+    bool[] _cChecked;                        // kit 14.2 (V2HashCheck 3): a chunk whose decoded bytes passed their hash once, on any thread
     public bool IsChunked => _v2;
     public int ChunkCount => _nChunks;
     public long StoredFileBytes { get; private set; }
@@ -257,8 +265,8 @@ public sealed unsafe partial class PackReader
     // stats
     public long V2CardReads, V2StoredBytes, V2Decoded, V2DecodedBytes, V2PageHits, V2PageMisses, V2AheadDecoded, V2AheadUsed, V2AheadWaits, V2AheadTimeouts,
         V2Direct, V2DirectBytes, V2Prefetched, V2PrefetchCalls, V2Straddles, V2PreloadReads, V2AheadBatch, V2WorkerReads, V2WorkerBytes, V2FastHits,
-        V2HashChecked, V2HashBad, V2AheadReanchors;
-    public double V2ReadMs, V2DecodeMs, V2AheadMs, V2AheadWaitedMs, V2DecodeAheadMs;
+        V2HashChecked, V2HashBad, V2AheadReanchors, V2HashCheckedMain;
+    public double V2ReadMs, V2DecodeMs, V2AheadMs, V2AheadWaitedMs, V2DecodeAheadMs, V2HashMsMain;
 
     /// <summary>Reads the version-2 header's tables; returns the decoded TOC (the version-1 TOC bytes).</summary>
     byte[] V2Open(byte[] hdr64, long tocSize)
@@ -310,7 +318,7 @@ public sealed unsafe partial class PackReader
             if (j > 0 && at[j] == at[j - 1]) { _rankOf[idx[j]] = _nRanks - 1; continue; }
             _byRank[_nRanks] = idx[j]; _rankOf[idx[j]] = _nRanks; _nRanks++;
         }
-        _cSuspect = new bool[_nChunks];
+        _cSuspect = new bool[_nChunks]; _cChecked = new bool[_nChunks];
         // buffers: all now, on the opening thread (k4 review: nothing allocated afterwards, so the GC schedule does not move)
         _nPg = Math.Max(4, V2Pages);
         _pgMem = (byte*)System.Runtime.InteropServices.Marshal.AllocHGlobal((IntPtr)((long)_nPg * _tile));
@@ -423,10 +431,30 @@ public sealed unsafe partial class PackReader
     void CheckChunk(int c, byte* p, int ctx)
     {
         int m = V2HashCheck;
-        if (m <= 0 || (m == 1 && ctx == 0 && !_cSuspect[c])) return;
-        if (VitaPack2Format.Xxh32(new ReadOnlySpan<byte>(p, _cLen[c])) == _cLHash[c]) { V2HashChecked++; return; }   // (stats: a benign race between threads)
+        if (m <= 0 || (ctx == 0 && !_cSuspect[c] && (m == 1 || m == 3 && _cChecked[c]))) return;
+        long t0 = ctx == 0 ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        bool ok = VitaPack2Format.Xxh32(new ReadOnlySpan<byte>(p, _cLen[c])) == _cLHash[c];
+        if (ctx == 0) { V2HashCheckedMain++; V2HashMsMain += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency; }
+        if (ok) { V2HashChecked++; _cChecked[c] = true; return; }   // (stats + the flag: a benign race between threads -- at worst a chunk is hashed twice)
         _cSuspect[c] = true; V2HashBad++;
         throw new InvalidDataException($"{Path}: chunk {c} ({VitaPack2Format.CodecName(_cCodec[c])}, logical {_cLog[c]}+{_cLen[c]}, card offset {_cAt[c]}) decoded to bytes that differ from its hash (a damaged card or copy): run Verify files");
+    }
+
+    /// <summary>Kit 14.2 boot (review, <see cref="V2HashCheck"/> 3): the reading thread's FIRST card read of chunk c (compressed, or raw inside a run), checked on its
+    /// STORED bytes at <paramref name="stored"/> against the table's XXH32 of them -- the bytes Verify Files checks -- before they are decoded. The
+    /// same protection against a damaged card or copy as the decoded check (a wrong stored bit fails here; the decoder is deterministic, and every
+    /// chunk of the pack was decoded and checked when it was made), over ~1/4 of the bytes (the boot: ~13 MiB stored for ~58 MiB decoded; VLX: the
+    /// managed hash costs ~6x the host's LZ4 per byte). Passed once = not hashed again (_cChecked); failed = suspect: every later decode of it is
+    /// checked on its decoded bytes (CheckChunk) and this read ends in an exception naming it, never in wrong bytes.</summary>
+    void CheckStoredFirst(int c, byte* stored)
+    {
+        if (V2HashCheck != 3 || _cChecked[c] || _cSuspect[c]) return;
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool ok = VitaPack2Format.Xxh32(new ReadOnlySpan<byte>(stored, _cSLen[c])) == _cSHash[c];
+        V2HashCheckedMain++; V2HashMsMain += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        if (ok) { V2HashChecked++; _cChecked[c] = true; return; }
+        _cSuspect[c] = true; V2HashBad++;
+        throw new InvalidDataException($"{Path}: chunk {c} ({VitaPack2Format.CodecName(_cCodec[c])}, logical {_cLog[c]}+{_cLen[c]}, card offset {_cAt[c]}) was read from the card with stored bytes that differ from their hash (a damaged card or copy): run Verify files");
     }
 
     // ------------------------------------------------------------------ the reading thread (holds _lock)
@@ -505,6 +533,7 @@ public sealed unsafe partial class PackReader
         V2ReadMs += (t1 - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency; ReadMs += (t1 - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         if (_cCodec[c] != VitaPack2Format.CodecStored)
         {
+            CheckStoredFirst(c, _stMain);   // (kit 14.2 review: mode 3's first-read check, on the stored bytes)
             DecodeChunk(c, _stMain, dst, 0);
             V2Decoded++; V2DecodedBytes += _cLen[c]; V2DecodeMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t1) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         }
@@ -623,6 +652,7 @@ public sealed unsafe partial class PackReader
                 if (!direct)
                     for (int j = k; j <= k2; j++)
                     {
+                        CheckStoredFirst(j, _stMain + (_cAt[j] - _cAt[k]));   // (kit 14.2 review: mode 3's first-read check, on the stored bytes)
                         DecodeChunk(j, _stMain + (_cAt[j] - _cAt[k]), d0 + done, 0);
                         if (_cCodec[j] != VitaPack2Format.CodecStored) { V2Decoded++; V2DecodedBytes += _cLen[j]; }
                         done += _cLen[j];
@@ -736,11 +766,19 @@ public sealed unsafe partial class PackReader
         }
     }
 
+    // kit 14.3 mem (c): 128 KiB (kit 14.2's) by default; 64 KiB only under the Vita host's TEST set SHEPHERD_STACKS=k143 (not ready; the host
+    // rewrites SHEPHERD_STACKS to the set in force before the engine starts: Runtime/ThreadStacks.cs reads it the same way)
+    static int DecodeStackBytes()
+    {
+        var st = (Environment.GetEnvironmentVariable("SHEPHERD_STACKS") ?? "").Trim();
+        return Environment.GetEnvironmentVariable("SHEPHERD_VITA_HOST") == "1" && st == "k143" ? 64 * 1024 : 128 * 1024;
+    }
     void EnsureWorker()
     {
         if (_waThread != null) return;
         // (review: 128 KiB of stack, as the K8 preload's thread that runs the same read + decode path; vlx's stack watch: deepest use 5-6 KiB)
-        _waThread = new Thread(WorkerLoop, 128 * 1024) { IsBackground = true, Name = "shepherd-decode" };
+        // kit 14.3 mem (c): DecodeStackBytes (128 KiB; the test set SHEPHERD_STACKS=k143 = 64 KiB: the runtime's floor, deepest use 5.3 KiB, device + vlx)
+        _waThread = new Thread(WorkerLoop, DecodeStackBytes()) { IsBackground = true, Name = "shepherd-decode" };
         _waThread.Start();
         while (!_waReady) Monitor.Wait(_pg);   // (under _pg: its start-up runs while this thread waits -- a fixed point of the allocation order)
     }
@@ -879,7 +917,7 @@ public sealed unsafe partial class PackReader
  $"pages {_nPg} x {_tile >> 10} KiB: {V2FastHits} reads from the held page, {V2PageHits} page hits / {V2PageMisses} fills, {V2Straddles} records across chunks, {V2Direct} chunks ({V2DirectBytes / 1048576.0:F1} MiB) decoded straight into big reads; " +
                 $"decode-ahead {(V2DecodeAhead ? "on" : "off")}: {V2AheadDecoded} chunks decoded ahead ({V2AheadBatch} of them from the prefetch batch) ({V2AheadMs:F0} ms card + {V2DecodeAheadMs:F0} ms decode on the worker), {V2AheadUsed} used, " +
                 $"{V2AheadWaits} waited for ({V2AheadWaitedMs:F1} ms, {V2AheadTimeouts} past the bound), {V2AheadReanchors} new runs behind followed; prefetch {V2PrefetchCalls} bundles / {V2Prefetched} chunks queued; " +
-                $"decoded-hash checks (mode {V2HashCheck}) {V2HashChecked} ok, {V2HashBad} BAD; " +
+                $"decoded-hash checks (mode {V2HashCheck}) {V2HashChecked} ok, {V2HashBad} BAD ({V2HashCheckedMain} on the reading thread, {V2HashMsMain:F0} ms); " +
                 $"lanes {(IoLanes.On ? "on" : "off")}: {IoLanes.BgWaits} background reads held back {IoLanes.BgWaitedMs:F0} ms; preload {V2PreloadReads} chunk reads";
     }
 }

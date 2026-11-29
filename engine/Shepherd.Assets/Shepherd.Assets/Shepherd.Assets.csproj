@@ -28,4 +28,9 @@
   <PropertyGroup Condition="'$(ShepherdK12TocCode)' == '0'">
     <DefineConstants>$(DefineConstants);SHEPHERD_K11_TOC</DefineConstants>
   </PropertyGroup>
+  <!-- device kit 14.4, track ahead (vita/notes/kit14-4-ahead.md): -p:ShepherdK144Ahead=0 (a global property, as ShepherdEboot; vita/shepherd/build.sh
+       SHEPHERD_K144_AHEAD_CODE=0) leaves out the route's trees decoded ahead (VitaPackAhead.cs, Runtime/K144Ahead.cs and their hooks): kit 14.3's code. -->
+  <PropertyGroup Condition="'$(ShepherdK144Ahead)' == '0'">
+    <DefineConstants>$(DefineConstants);SHEPHERD_NO_K144AHEAD</DefineConstants>
+  </PropertyGroup>
 </Project>

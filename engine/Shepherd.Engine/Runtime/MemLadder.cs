@@ -50,10 +50,17 @@ public static class MemLadder
     static void Builtins()
     {
         _builtins = true;
+        // kit 15 memdive (verify round): the built-ins go FIRST in their step, before a piece registered ahead of the first Tick (Runtime/K15Dead.cs:
+        // a full collection, which must come after the buffers it reclaims). With nothing registered earlier the order is kit #10's.
+        var early = _steps?[ImageCaches]; if (early != null) _steps[ImageCaches] = null;
         Register(ImageCaches, new FileBuffers());
         Register(ImageCaches, new AtlasTrees());
         Register(ImageCaches, new PurgeableArena());
+        if (early != null) foreach (var p in early) Register(ImageCaches, p);
     }
+    static long _soFar;
+    /// <summary>Inside a step: the bytes its earlier pieces gave back (a later piece that collects does not count them again).</summary>
+    public static long StepSoFar => _soFar;
 
     /// <summary>Assets/Diet.cs EndFrame: every 16th frame, the host's level; a rise runs the steps it crossed.</summary>
     public static void Tick()
@@ -76,7 +83,7 @@ public static class MemLadder
         if (a != null)
             foreach (var p in a)
             {
-                long b = 0;
+                long b = 0; _soFar = total;
                 try { b = p.Release(); } catch (Exception e) { Log.Exception(e, "MemLadder " + p.Name); }
                 total += b > 0 ? b : 0;
                 names += (names.Length > 0 ? ", " : "") + p.Name + " " + (b / 1024) + " KiB";

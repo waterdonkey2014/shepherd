@@ -46,6 +46,7 @@
 #   - (kit #13) the boot screen's EMBLEM CROSSFADE when a set folder (data/video/boot/, boot-seq/) carries XFADE.txt: vita/tools/
 #     bootscreen_xfade.py check re-reads it (the stream = one of the set's recordings by name and header checksum, every xf-<emblem>.shx box =
 #     its recording's frames, xf-check.bin = the stream's frames with the box left out) -- a set with XFADE.txt that does not check FAILs;
+#     (kit 14.1) and every moving take XFADE.txt names (xm-<emblem>.shm: each picture decodes to its index's CRC-32, made for the set's recording);
 #     CHECK_KIT_NEGCTL=1 also runs the check on a copy of the set with one byte of a still changed (it must FAIL)
 #   - (kit 13.1) data/video/MassiveMonster-luma.shv when the kit carries it: a whole clip, flagged K8SHV_F_LUMA_RED, its rectangle inside the frame, as many pictures as the RGB clip;
 #     CHECK_KIT_NEGCTL=1 also runs that check on the RGB clip (it must FAIL); owner-manifest.txt must list every file of the kit's data/video/ (not only managed/)
@@ -56,6 +57,12 @@
 #     session at boot); CHECK_KIT_NEGCTL=1 also runs the rule on made-up walk folders without the stop line, with a test line and without the pack line
 #     (each must FAIL); when the kit carries
 #     data/shepherd/pack/shepherd.pack, owner-manifest.txt must list it and it must be a version-1 pack (magic SHPK); a pk2 beside it: the kit #10 rule above
+#   - (kit 14.4) pack/shepherd.ahead when the kit carries it (ahead's route: magic K144, its pack identity = CHECK_KIT_AHEAD_ID when given, in owner-manifest.txt;
+#     CHECK_KIT_NEGCTL=1 also runs it on a copy with another pack's identity: it must FAIL) and cache/icalls/table-<MVID>-vita-*.bin (boot row a: one icall table
+#     for the engine of every VPK whose engine has the row, read from the VPK's managed/Shepherd.Engine.dll by vita/tools/k144_guids.py; in owner-manifest.txt)
+#   - (kit 15.1) the VPK names carry the kit's own number from kit 15.1 on (k15.1-<n>-<app>.vpk, no -OWNER-ONLY) and the README's INSTALL deletes the
+#     older kits' k14-* / k15-* VPKs in ux0:data/shepherd/vpk/ (vita/tools/k151_vpk_rules.py beside this script; CHECK_KIT_UPDATE_FROM=<older kit>;
+#     CHECK_KIT_NEGCTL=1 runs its self-test; CHECK_KIT_K151=0 turns it off)
 # usage: check-kit.sh <kit dir>     exit 0 = PASS
 set -u
 K=${1:?usage: check-kit.sh <kit dir>}; K=${K:a}; bad=0
@@ -351,6 +358,7 @@ PYEOF
 ); then say "ok   data/shepherd/data/video/BootLoading.shb (the boot loading screen): $r"
   else fail "data/shepherd/data/video/BootLoading.shb: $r"; fi
 fi
+typeset -A readme_env
 for EZ in $K/data/shepherd/kit*-env-files.zip(N); do   # (kit #11: any kit's zip, = extras/card-env/kit<N>-env/)
   ED=${${EZ:t}%-files.zip}
   zl=$(unzip -Z1 "$EZ" 2>/dev/null | grep -v '/$' | LC_ALL=C sort); el=$(cd $K/extras/card-env 2>/dev/null && find $ED -type f ! -name '._*' ! -name '.DS_Store' | LC_ALL=C sort)
@@ -359,11 +367,21 @@ for EZ in $K/data/shepherd/kit*-env-files.zip(N); do   # (kit #11: any kit's zip
     (( zbad )) || say "ok   data/shepherd/${EZ:t} = extras/card-env/$ED/ ($(print -r -- $zl | wc -l | tr -d ' ') files)"
   else fail "data/shepherd/${EZ:t} does not hold exactly extras/card-env/$ED/'s files"; fi
   if [[ -n ${CHECK_KIT_README:-} ]]; then   # every env file the README names must be inside the zip (no loose-only folder)
-    rn=0; for want in ${(f)"$(grep -oE 'ENV: paste [A-Za-z0-9_.-]+/env[A-Za-z0-9_]*\.txt' "$CHECK_KIT_README" | sed 's/^ENV: paste //' | LC_ALL=C sort -u)"}; do
-      rn=$((rn + 1)); print -r -- "$zl" | grep -qx "$ED/$want" || fail "${CHECK_KIT_README:t} names $want, which ${EZ:t} does not hold"; done
-    (( rn )) && say "ok   ${CHECK_KIT_README:t}: the $rn env file(s) its ENV lines name are all inside ${EZ:t}" || fail "${CHECK_KIT_README:t} has no 'ENV: paste <folder>/<file>' line"
+    # (kit 14.1) an ENV line may name its kit's folder first ("ENV: paste kit14-1-env/<folder>/<file>"); a line without one belongs to the README's own
+    # folder (README-KIT<N>.txt -> kit<N>-env, README-KIT<N>-<x>.txt -> kit<N>-<x>-env). Each line is checked against the zip of its folder only.
+    RED=$(print -r -- ${CHECK_KIT_README:t} | sed -E 's/^README-KIT([0-9]+(-[0-9A-Za-z]+)?)\.txt$/kit\1-env/')
+    rn=0; for want in ${(f)"$(grep -oE 'ENV: paste (kit[0-9A-Za-z-]+-env/)?[A-Za-z0-9_.-]+/env[A-Za-z0-9_]*\.txt' "$CHECK_KIT_README" | sed 's/^ENV: paste //' | LC_ALL=C sort -u)"}; do
+      [[ $want == kit*-env/*/* ]] && wd=${want%%/*} w2=${want#*/} || { wd=$RED; w2=$want; }
+      readme_env[$wd/$w2]=${readme_env[$wd/$w2]:-0}
+      [[ $wd == $ED ]] || continue
+      rn=$((rn + 1)); readme_env[$wd/$w2]=1; print -r -- "$zl" | grep -qx "$ED/$w2" || fail "${CHECK_KIT_README:t} names $wd/$w2, which ${EZ:t} does not hold"; done
+    (( rn )) && say "ok   ${CHECK_KIT_README:t}: the $rn env file(s) its ENV lines name in $ED/ are all inside ${EZ:t}"
   fi
 done
+if [[ -n ${CHECK_KIT_README:-} ]]; then
+  (( ${#readme_env} )) || fail "${CHECK_KIT_README:t} has no 'ENV: paste <folder>/<file>' line"
+  for k v in ${(kv)readme_env}; do [[ $v == 1 ]] || fail "${CHECK_KIT_README:t} names $k, but the kit has no ${k%%/*}-files.zip"; done
+fi
 # (kit #11) the boot screen's emblem set (data/video/boot/): SET.txt + every recording it names, checked by bootscreen_set.py check
 for BSD in $K/data/shepherd/data/video/boot $K/data/shepherd/data/video/boot-seq; do   # (kit #12: + boot-seq/, the boot sequence's set: the same check)
 if [[ -d $BSD ]]; then
@@ -422,6 +440,16 @@ for BSD in $K/data/shepherd/data/video/boot $K/data/shepherd/data/video/boot-seq
       (( rc != 0 )) && say "ok   negative control: the crossfade check refuses ${BSD:t}/ with one byte of ${sx[1]:t} changed ($(print -r -- "$r" | tail -1 | cut -c1-120))" || fail "negative control: the crossfade check PASSED a changed ${sx[1]:t}"
     else fail "negative control: ${BSD:t}/ has XFADE.txt but no xf-*.shx"; fi
     rm -rf $ND
+    # (kit 14.1) the moving takes' own negative control: one byte of one take changed in a copy must FAIL (only when the set has takes)
+    if grep -q '^motion ' $BSD/XFADE.txt; then
+      ND=${TMPDIR:-/tmp}/check-kit-xmneg-$$; rm -rf $ND; cp -R "$BSD" $ND
+      sm=($ND/xm-*.shm(N)); if (( ${#sm} )); then
+        python3 -I -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[len(b)//2]^=0x5a; open(p,"wb").write(bytes(b))' $sm[1]
+        r=$(python3 -I "$XFT" check $ND 2>&1); rc=$?
+        (( rc != 0 )) && say "ok   negative control: the crossfade check refuses ${BSD:t}/ with one byte of ${sm[1]:t} changed ($(print -r -- "$r" | grep -m1 FAIL | cut -c1-120))" || fail "negative control: the crossfade check PASSED a changed ${sm[1]:t}"
+      else fail "negative control: ${BSD:t}/ XFADE.txt names takes but has no xm-*.shm"; fi
+      rm -rf $ND
+    fi
   fi
 done
 (( xfn )) || say "note no crossfade set (XFADE.txt) in the kit's data/video/boot*/"
@@ -484,7 +512,8 @@ walk_env_check() {   # <env file> <folder name> [v1]; prints the problem, exit 1
   l=$(grep -nE '^(SHEPHERD_TIME|SHEPHERD_VIDEO_LENGTHS|SHEPHERD_PHYS_HASH|SHEPHERD_K13_SHORT_POOLS|SHEPHERD_PHYS_EVENTLOG|VLX_[A-Z0-9_]*)=' "$e" | head -1)
   [[ -n $l ]] && { echo "a test-route line (the VLX drives' own, never the owner's): $l"; return 1; }
   if [[ $d == walk* || $d == off* || $d == x*-il* ]]; then
-    grep -qE '^SHEPHERD_STOP_SCENE=0[[:space:]]*$' "$e" || { echo "a walk step without SHEPHERD_STOP_SCENE=0 (the Vita profile would end the session at the intro's load)"; return 1; }
+    # (kit 15 route) a kit 15+ env folder's stop line is k15_walk_rules.py's to judge: its walk ends at a named scene ('Base Biome 1'), not at 0
+    [[ $e == */kit(1[5-9]|[2-9][0-9])*-env/* ]] || grep -qE '^SHEPHERD_STOP_SCENE=0[[:space:]]*$' "$e" || { echo "a walk step without SHEPHERD_STOP_SCENE=0 (the Vita profile would end the session at the intro's load)"; return 1; }
     l=$(grep -nE '^(SHEPHERD_STOP_AT|SHEPHERD_PAD_FILE|SHEPHERD_PAD)=' "$e" | head -1)
     [[ -n $l ]] && { echo "a walk step that ends or plays itself (the owner plays): $l"; return 1; }
   fi
@@ -496,7 +525,42 @@ for e in $K/extras/card-env/kit*-env/**/env*.txt(N.); do
   r=$(walk_env_check "$e" "$d" $wv1) || fail "${e#$K/}: $r"
 done
 for a in $K/extras/**/args*.txt(N.) $K/data/shepherd/args*.txt(N.); do fail "${a#$K/}: an args file in the kit (a frame count in it ends the session at that frame)"; done
-(( wn )) && say "ok   kit 14 walk rules: $wn env file(s) without a test-route line, $ww walk-step file(s) with SHEPHERD_STOP_SCENE=0 and nothing that ends or plays the step$( (( wv1 )) && echo "; every one says SHEPHERD_K10_PACK=0 (a version-1 pack ships without its pk2)")"
+(( wn )) && say "ok   kit 14 walk rules: $wn env file(s) without a test-route line, $ww walk-step file(s) with SHEPHERD_STOP_SCENE=0 (in a kit 15+ folder: the kit 15 rules judge the stop line) and nothing that ends or plays the step$( (( wv1 )) && echo "; every one says SHEPHERD_K10_PACK=0 (a version-1 pack ships without its pk2)")"
+# (kit 15 route) the scene-stop rules of a kit from 15 on (vita/tools/k15_walk_rules.py: every play-app env file names SHEPHERD_STOP_SCENE; a walk step stops
+# nowhere before its place; a README step that plays past the menu can reach its place with its env file / its app's default)
+# Rule 3 reads the kit's own README-KIT<15+>*.txt (+ CHECK_KIT_README when set); with none it is not checked, and that is a FAIL.
+k15dirs=($K/extras/card-env/kit(1[5-9]|[2-9][0-9])*-env(N/))
+if (( ${#k15dirs} )); then
+  k15rd=($K/README-KIT(1[5-9]|[2-9][0-9])*.txt(N.:A)); [[ -n ${CHECK_KIT_README:-} ]] && k15rd+=(${CHECK_KIT_README:A}); k15rd=(${(u)k15rd})
+  k15r=$(python3 ${0:a:h}/k15_walk_rules.py $K $k15rd); k15rc=$?
+  for l in ${(f)k15r}; do if [[ $l == FAIL* ]]; then fail "${l#FAIL }"; else say "$l"; fi; done
+  (( k15rc == 0 )) || [[ $k15r == *FAIL* ]] || fail "k15_walk_rules.py ended with status $k15rc"
+  if [[ ${CHECK_KIT_NEGCTL:-0} == 1 ]]; then
+    k15s=$(python3 ${0:a:h}/k15_walk_rules.py --selftest); k15sc=$?
+    for l in ${(f)k15s}; do if [[ $l == FAIL* ]]; then fail "${l#FAIL }"; else say "$l"; fi; done
+    (( k15sc == 0 )) || [[ $k15s == *FAIL* ]] || fail "k15_walk_rules.py --selftest ended with status $k15sc"
+  fi
+fi
+# (kit 15.1 tools) from kit 15.1 on the kit's app VPKs carry the kit's own number (owner 24 Nov: k15.1-<n>-<app>.vpk, no -OWNER-ONLY) and the README's
+# '(b) INSTALL' deletes the older kits' k14-* / k15-* app files in ux0:data/shepherd/vpk/ (an update zip's paste cannot delete them): k151_vpk_rules.py
+# beside check-kit.sh -- rule V (the names), D (the delete line; with CHECK_KIT_UPDATE_FROM=<the older kit as delivered> also every older VPK this kit
+# lacks), R (after INSTALL the README and the kit's env folder name only this kit's VPKs). A kit before 15.1 is not checked (one note line).
+# CHECK_KIT_NEGCTL=1 also runs its self-test (the good made-up kits pass, 16 negative controls refused by exactly their rules). CHECK_KIT_K151=0 = off.
+if [[ ${CHECK_KIT_K151:-1} == 0 ]]; then
+  say "note CHECK_KIT_K151=0: the kit 15.1 VPK name / delete-line rules are OFF (kit 15's check-kit) -- never for a kit that is handed out"
+elif [[ ! -f ${0:a:h}/k151_vpk_rules.py ]]; then
+  fail "k151_vpk_rules.py is not beside check-kit.sh (the kit stage copies it there, as k15_walk_rules.py)"
+else
+  k151a=(${CHECK_KIT_README:+--readme} ${CHECK_KIT_README:-} ${CHECK_KIT_UPDATE_FROM:+--update-from} ${CHECK_KIT_UPDATE_FROM:-})
+  k151=$(python3 -I ${0:a:h}/k151_vpk_rules.py $K $k151a); k151rc=$?
+  for l in ${(f)k151}; do if [[ $l == FAIL* ]]; then fail "${l#FAIL }"; else say "$l"; fi; done
+  (( k151rc == 0 )) || [[ $k151 == *FAIL* ]] || fail "k151_vpk_rules.py ended with status $k151rc"
+  if [[ ${CHECK_KIT_NEGCTL:-0} == 1 ]]; then
+    k151s=$(python3 -I ${0:a:h}/k151_vpk_rules.py --selftest); k151sc=$?
+    for l in ${(f)k151s}; do if [[ $l == FAIL* ]]; then fail "${l#FAIL }"; else say "$l"; fi; done
+    (( k151sc == 0 )) || [[ $k151s == *FAIL* ]] || fail "k151_vpk_rules.py --selftest ended with status $k151sc"
+  fi
+fi
 if [[ ${CHECK_KIT_NEGCTL:-0} == 1 ]]; then   # the rule's own negative controls: a walk folder without the stop line, and one with a test line, must FAIL
   NT=$(mktemp -d "${TMPDIR:-/tmp}/ckwalk.XXXXXX"); mkdir -p $NT/walk9-neg
   print -r -- 'SHEPHERD_CHECKPOINTS=0,500' > $NT/walk9-neg/env_play.txt
@@ -514,6 +578,54 @@ if [[ -f $PK ]]; then
   pm=$(head -c 4 "$PK" | LC_ALL=C tr -cd '[:print:]')
   [[ $pm == SHPK ]] && say "ok   pack/shepherd.pack: $(stat -f %z "$PK") B, a version-1 pack (magic SHPK), sha256 $(shasum -a 256 "$PK" | cut -c1-16) (the manifest's row checked above)" \
     || fail "pack/shepherd.pack: magic '$pm', not a version-1 pack (SHPK)"
+fi
+# (kit 14.4 integration) pack/*.ahead -- ahead's route (pack/shepherd.ahead = ON by default; another name = an opt-in arm's file), when the kit carries one: magic K144, a readable pack identity, = CHECK_KIT_AHEAD_ID when given (the identity the
+# engine computes for the kit's pack: '[k144] ahead ... this pack is <id>' / the learn run's 'pack <id>'), listed in owner-manifest.txt; CHECK_KIT_NEGCTL=1 also runs the
+# check on a copy with one identity character changed (it must FAIL). And cache/icalls/table-<MVID>-vita-*.bin -- boot row (a)'s icall table, when the kit carries any:
+# one file for the engine of every VPK whose engine has the row (its Shepherd.Engine.dll MVID, N form; the menu app 00011 is built without it), listed in owner-manifest.txt.
+ahead_check() { python3 -I - "$1" "${2:-}" <<'PYEOF'
+import re, sys
+b = open(sys.argv[1], 'rb').read(96); want = sys.argv[2]
+if b[:4] != b'K144': print('no K144 magic'); sys.exit(1)
+m = re.search(rb'([0-9a-f]{8}-\d+(?:-c[0-9a-f]{8})?)', b)
+if not m: print('no pack identity in its header'); sys.exit(1)
+i = m[1].decode()
+if want and i != want: print(f'recorded for pack {i}, the kit\'s pack is {want}'); sys.exit(1)
+print(f'pack identity {i}' + (' = the kit\'s pack' if want else ' (CHECK_KIT_AHEAD_ID not given: not compared)'))
+PYEOF
+}
+for AH in $K/data/shepherd/pack/*.ahead(N); do
+  an=${AH#$K/data/shepherd/}
+  r=$(ahead_check "$AH" "${CHECK_KIT_AHEAD_ID:-}") && say "ok   $an (kit 14.4 ahead's route): $(stat -f %z "$AH") B, $r" || fail "$an: $r"
+  [[ -f $K/owner-manifest.txt ]] && grep -q $'\t'"$an"'$' $K/owner-manifest.txt || fail "the kit carries $an but owner-manifest.txt does not list it"
+  if [[ ${CHECK_KIT_NEGCTL:-0} == 1 && -n ${CHECK_KIT_AHEAD_ID:-} ]]; then
+    NT=$(mktemp -d "${TMPDIR:-/tmp}/ckahead.XXXXXX"); python3 -I -c "import sys; b=bytearray(open(sys.argv[1],'rb').read()); i=b.find(b'-'); b[i-1]=ord('0') if b[i-1]!=ord('0') else ord('1'); open(sys.argv[2],'wb').write(b)" "$AH" $NT/shepherd.ahead
+    if ahead_check $NT/shepherd.ahead "$CHECK_KIT_AHEAD_ID" > /dev/null; then fail "$an: its negative control (one identity character changed) PASSED"; else say "ok   $an: negative control (another pack's identity) refused"; fi
+    rm -rf $NT
+  fi
+done
+TB=($K/data/shepherd/cache/icalls/table-*-vita-*.bin(N))
+if (( ${#TB} )); then
+  KT=${0:a:h}; r=$(python3 -I - "$K" "$KT" <<'PYEOF'
+import glob, os, sys, zipfile
+K, T = sys.argv[1], sys.argv[2]; sys.dont_write_bytecode = True; sys.path.insert(0, T)   # (no __pycache__ beside the tool)
+try: from k144_guids import first_guid
+except Exception as e: print(f'NOTE: not checked -- k144_guids.py is not beside check-kit.sh ({e}); run the repo\'s vita/tools/check-kit.sh'); sys.exit(0)
+have = {os.path.basename(p).split('-')[1] for p in glob.glob(os.path.join(K, 'data/shepherd/cache/icalls/table-*-vita-*.bin'))}
+bad = []; ok = 0
+for v in sorted(glob.glob(os.path.join(K, 'data/shepherd/vpk/*.vpk'))):
+    z = zipfile.ZipFile(v); sfo = z.read('sce_sys/param.sfo')
+    tid = next((t for t in ('SHPD00011',) if t.encode() in sfo), None)
+    try: g = first_guid(z.read('managed/Shepherd.Engine.dll')).replace('-', '').lower()
+    except KeyError: continue
+    if tid == 'SHPD00011': continue   # (built without boot's engine code by default: no table)
+    if g in have: ok += 1
+    else: bad.append(f'{os.path.basename(v)} (engine {g})')
+if bad: print('no icall table for: ' + ', '.join(bad)); sys.exit(1)
+print(f'{ok} VPK engines, each with its table file ({len(have)} table files)')
+PYEOF
+) && say "ok   cache/icalls/ (kit 14.4 boot row a): $r" || fail "cache/icalls/: $r"
+  for t in $TB; do grep -q $'\t'"${t#$K/data/shepherd/}"'$' $K/owner-manifest.txt 2>/dev/null || fail "${t#$K/} is not in owner-manifest.txt"; done
 fi
 for s in push-kit.sh read-logs.sh; do [[ -f $K/$s ]] || fail "no $s"; done
 grep -q 'splash_row' "$K/push-kit.sh" 2>/dev/null && say "ok   push-kit.sh checks the splash table (kit #7 template)" || fail "push-kit.sh is not the kit #7 template (no splash table check)"

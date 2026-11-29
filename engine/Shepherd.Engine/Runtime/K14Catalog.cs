@@ -44,6 +44,10 @@ public interface ICatalogReader
 {
     int Api { get; }
     string Read(string bucketData, string keyData, string entryData, string extraData, string[] internalIds, string[] prefixes, string[] providerIds, object resourceTypes, int resourceTypeCount, string providerSuffix, ICatalogSink to);
+    /// <summary>Kit 14.3 (api 2; Runtime/K14Catalog.K143.cs): the load from a pre-built file. The store already holds everything a Read of the same data reports that depends on
+    /// the catalog's data alone; the reader runs what Read does at load that has an effect, in Read's order, from the plan its own Read handed to <see cref="ICatalogSink.Plan"/>
+    /// (opaque to the engine). Answers null, or a refusal's text (the engine then reads the catalog with Read).</summary>
+    string Replay(byte[] plan, string extraData, string[] internalIds, string[] prefixes, string[] providerIds, object resourceTypes, int resourceTypeCount, string providerSuffix, ICatalogSink to);
 }
 
 /// <summary>What the reader reports (the compact store), and the game's pieces it runs through it. A string answer is a refusal's text, null = taken.</summary>
@@ -65,10 +69,16 @@ public interface ICatalogSink
     void EntryId(int entry, string id);
     void EntryPrimary(int entry);
     void EntryType(int entry, int typeIndex, Type type);
+    /// <summary>Kit 14.3 (api 2). An entry's id that only this system can make (the reader's rule: its text or its object depends on more than the catalog's data): the same as
+    /// EntryId for a store being read; a pre-built file leaves such an id out and Replay reports it again.</summary>
+    void EntryIdLive(int entry, string id);
+    /// <summary>true = the engine is recording a pre-built file: Read hands over its plan for Replay (null = this catalog cannot be replayed exactly: nothing is written).</summary>
+    bool WantsPlan { get; }
+    void Plan(byte[] plan);
 }
 
 [ProfileOnly]
-public static class K14Catalog
+public static partial class K14Catalog
 {
     static string Env(string n) => (Environment.GetEnvironmentVariable(n) ?? "").Trim().ToLowerInvariant();
     public static readonly bool Master = Env("SHEPHERD_K14_SMALL") != "0";
@@ -98,11 +108,12 @@ public static class K14Catalog
     const BindingFlags I = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
     // ---------------------------------------------------------------- the compact text store (Latin-1 leaves under shared directory prefixes)
-    sealed class Text
+    sealed partial class Text
     {
-        byte[] _b = new byte[1 << 16]; int _nb;
-        int[] _off = new int[1 << 12]; ushort[] _dir = new ushort[1 << 12]; int _n;
-        string[] _dirs; readonly List<string> _dirList = new(); Dictionary<string, int> _dirIx = new();
+        byte[] _b; int _nb;
+        int[] _off; ushort[] _dir; int _n;
+        string[] _dirs; readonly List<string> _dirList = new(); Dictionary<string, int> _dirIx;
+        public Text() { _b = new byte[1 << 16]; _off = new int[1 << 12]; _dir = new ushort[1 << 12]; _dirIx = new(); }
         [ThreadStatic] static char[] t_scratch;
         public int Count => _n;
         /// <summary>A handle, or -1 when the text is not Latin-1 (the caller refuses: the compact form holds Latin-1 only).</summary>
@@ -167,7 +178,7 @@ public static class K14Catalog
     }
 
     // ---------------------------------------------------------------- one catalog's compact form
-    sealed class Store : ICatalogSink
+    sealed partial class Store : ICatalogSink
     {
         public object Map; public IDictionary Dict; public bool IsFull, FullNow; public string Name;
         public string[] IdFallback;      // (only after a late refusal: the resolved ids as the original made them)
@@ -215,15 +226,17 @@ public static class K14Catalog
         public void OtherKey(int bucket) => KeyText[bucket] = -1;
         public void Entry(int entry, int dependencyBucketPlus1, int dependencyHash, int primaryBucket, int provider)
         { EDep[entry] = (ushort)dependencyBucketPlus1; EDepHash[entry] = dependencyHash; EPk[entry] = (ushort)primaryBucket; EProv[entry] = (byte)provider; }
-        public object ReadObject(byte[] data, int offset) => Shepherd.Hooks.AddrLazy.Read(data, offset);
-        public string ExpandId(string[] prefixes, string id) => Shepherd.Hooks.AddrLazy.Expand(prefixes, id);
-        public string ResolveId(string id) => Shepherd.Hooks.AddrLazy.Resolve(id);
-        public Type TypeAt(object types, int index) => Shepherd.Hooks.AddrLazy.TypeValue(types, index);
+        // (kit 14.3: the calls into the game counted; with SHEPHERD_K143_CATPROF=1 timed too -- K14Catalog.K143.cs)
+        public object ReadObject(byte[] data, int offset) { NRead++; if (!Prof) return Shepherd.Hooks.AddrLazy.Read(data, offset); long t = System.Diagnostics.Stopwatch.GetTimestamp(); var o = Shepherd.Hooks.AddrLazy.Read(data, offset); TRead += System.Diagnostics.Stopwatch.GetTimestamp() - t; return o; }
+        public string ExpandId(string[] prefixes, string id) { NExpand++; if (!Prof) return Shepherd.Hooks.AddrLazy.Expand(prefixes, id); long t = System.Diagnostics.Stopwatch.GetTimestamp(); var o = Shepherd.Hooks.AddrLazy.Expand(prefixes, id); TExpand += System.Diagnostics.Stopwatch.GetTimestamp() - t; return o; }
+        public string ResolveId(string id) { NResolve++; if (!Prof) return Shepherd.Hooks.AddrLazy.Resolve(id); long t = System.Diagnostics.Stopwatch.GetTimestamp(); var o = Shepherd.Hooks.AddrLazy.Resolve(id); TResolve += System.Diagnostics.Stopwatch.GetTimestamp() - t; return o; }
+        public Type TypeAt(object types, int index) { NType++; if (!Prof) return Shepherd.Hooks.AddrLazy.TypeValue(types, index); long t = System.Diagnostics.Stopwatch.GetTimestamp(); var o = Shepherd.Hooks.AddrLazy.TypeValue(types, index); TType += System.Diagnostics.Stopwatch.GetTimestamp() - t; return o; }
         public void ProviderNames(string[] names) => Providers = names;
         public void OtherKeyObject(int bucket, object key) => NonText[bucket] = KeyMemo[bucket] = key;
         public void EntryData(int entry, object data) { if (data != null) EData[entry] = data; }
         public void EntryId(int entry, string id)
         {
+            if (Replaying) { RefuseLate ??= "the pre-built file's replay reported an id the file should hold"; return; }
             if (id == null) { RefuseLate ??= "an internal id resolved to null"; id = NullId; }
             if (!ShareOf.TryGetValue(id, out int cls))
             {   // (one class per string OBJECT the original would share: the text handle; the same handle numbers as the classes)
@@ -298,7 +311,7 @@ public static class K14Catalog
 
     // ---------------------------------------------------------------- the owner-local reader (vita/notes/kit14-integration.md: moved out of tracked code)
     /// <summary>The reader's contract version; a provider with another one is not used (the catalog is then read as before).</summary>
-    public const int ReaderApi = 1;
+    public const int ReaderApi = 2;   // (kit 14.3: Replay, EntryIdLive, the plan)
     static ICatalogReader _reader; static bool _readerTried; static string _readerNote = "no owner-local catalog reader";
 
     /// <summary>The owner-local reader (Shepherd.Engine.Derived's CatalogProvider, loaded by name like the render and physics providers), or null: no reader = no compact catalog, the
@@ -338,18 +351,26 @@ public static class K14Catalog
         if (!hooks) return Refuse("the rewritten DLL handed over no pieces");
         var reader = Reader(); if (reader == null) return Refuse(_readerNote);
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        var st = new Store { Name = locatorId ?? "" };
-        // the owner-local reader walks the catalog and reports into the store; a refusal here has run none of the game's effects
-        string why = reader.Read(bucketS, keyS, entryS, extraS, ids, prefixes, providers, types, typeCount, providerSuffix, st);
-        if (why != null) return Refuse(why);
-        st.NShare = st.ShareStr.Count; st.TypeTab = st.TypeList.ToArray();
-        if (st.RefuseLate != null)
-        {   // (never seen; the effects are done: the original's map is made from them now, without running them again)
-            Log.Warn("[k14] catalog: " + st.RefuseLate + " -- every entry put in at once (the effects already ran once)");
-            st.IdFallback = st.ShareStr.ToArray(); st.FullNow = true;
+        // kit 14.3 (K14Catalog.K143.cs): the store from the pre-built file beside the pack when it was made from exactly this data (null = read here, as kit 14)
+#if !SHEPHERD_NO_K144BOOT
+        _k144Catalog = catalog;   // (kit 14.4 boot, K14Catalog.K144.cs: the stamp asks the jsonbake whether it filled this object)
+#endif
+        var st = BakeLoad(reader, bucketS, keyS, entryS, extraS, ids, prefixes, providers, types, typeCount, locatorId, providerSuffix);
+#if !SHEPHERD_NO_K144BOOT
+        _k144Catalog = null;
+#endif
+        if (st == null)
+        {
+            var rec = BakeRecordBegin(bucketS, keyS, entryS, extraS, ids, prefixes, providers, typeCount, locatorId, providerSuffix);
+            st = new Store { Name = locatorId ?? "", Rec = rec };
+            // the owner-local reader walks the catalog and reports into the store; a refusal here has run none of the game's effects
+            string why;
+            if (rec != null) JsonMemo.RecordBegin();   // (kit 14.3: the pack builder's run also records what each entry's data document filled)
+            try { why = reader.Read(bucketS, keyS, entryS, extraS, ids, prefixes, providers, types, typeCount, providerSuffix, st); }
+            finally { if (rec != null) st.MemoBlob = JsonMemo.RecordEnd(out st.MemoCalls, out st.MemoLive); }
+            if (why != null) return Refuse(why);
+            Finish(st);
         }
-        st.ShareStr = null; st.ShareOf = null; st.TypeList = null; st.TypeSlot = null;
-        st.Keys.Trim(); st.Ids.Trim();
         if (NegCtl && st.NEntries > 0) st.EDepHash[0] ^= 1;
         st.CompactBytes = st.Keys.Bytes + st.Ids.Bytes + 4L * (st.KeyText.Length + st.BStart.Length) + 2L * st.Table.Length + 2L * st.BRef16.Length
                           + st.NEntries * (4L + 2 * 4 + 1) + 40L * (st.EData.Count + st.EPkText.Count + st.NonText.Count);
@@ -370,12 +391,27 @@ public static class K14Catalog
         return st;
     }
 
+    /// <summary>A read store's last steps (kit 14's, moved into one place for kit 14.3's check mode): the tables closed, the text trimmed; a recording store written out first.</summary>
+    static void Finish(Store st)
+    {
+        st.NShare = st.ShareStr.Count; st.TypeTab = st.TypeList.ToArray();
+        if (st.RefuseLate != null)
+        {   // (never seen; the effects are done: the original's map is made from them now, without running them again)
+            Log.Warn("[k14] catalog: " + st.RefuseLate + " -- every entry put in at once (the effects already ran once)");
+            st.IdFallback = st.ShareStr.ToArray(); st.FullNow = true;
+        }
+        st.Keys.Trim(); st.Ids.Trim();
+        if (st.Rec != null) BakeRecordEnd(st);
+        st.ShareStr = null; st.ShareOf = null; st.TypeList = null; st.TypeSlot = null; st.LiveClass = null; st.Rec = null; st.PlanBlob = null; st.MemoBlob = null;
+    }
+
     /// <summary>The map the rewritten CreateLocator made for a store, and its dictionary.</summary>
     static void Attached(object state, object map, object dict)
     {
         var st = (Store)state; st.Map = map; st.Dict = (IDictionary)dict;
         Log.Info($"[k14] catalog '{st.Name}': kept compact -- {st.NBuckets:N0} keys, {st.NEntries:N0} locations, {st.BStart[st.NBuckets]:N0} references, " +
-                 $"{st.Keys.Count:N0} key texts + {st.NShare:N0} internal ids in {st.CompactBytes / 1024.0:N0} KiB (built in {st.BuildMs:F0} ms){(Check ? "; CHECK mode" : "")}");
+                 $"{st.Keys.Count:N0} key texts + {st.NShare:N0} internal ids in {st.CompactBytes / 1024.0:N0} KiB ({(st.BakeNote == null ? "built" : "loaded from the pre-built file")} in {st.BuildMs:F0} ms){(Check ? "; CHECK mode" : "")}");
+        BakeAttached(st);
         if (st.FullNow) FullCore(st);
     }
 

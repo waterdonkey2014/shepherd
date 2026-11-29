@@ -253,10 +253,28 @@ int shepgl_boot_frame(void)
 	return 1;
 }
 
-/* kit #8 boot track (the engine's real video): VRAM blocks for the clip and the decoder (vglAlloc keeps no alignment promise beyond its own:
- * the block is asked `align` bytes larger and the pointer rounded up; a small table maps it back to vglAlloc's for the free) */
-#define K8_VRAM_SLOTS 8
+/* kit #8 boot track (the engine's real video): VRAM blocks for the clip and the decoder. Kit 14.2's way (vglAlloc keeps no alignment promise
+ * beyond its own: the block is asked `align` bytes larger and the pointer rounded up; a small table maps it back to vglAlloc's for the free).
+ * Kit 14.3 vram (vita/notes/kit14-3-vram.md): the block is asked for by its alignment instead -- vgl_memalign (libvitaGL.a mem_utils.o: one
+ * branch to sceClibMspaceMemalign on the VRAM pool's mspace; NULL when the mspace has no block, no other pool is tried, the same promise as
+ * vglAlloc's vgl_malloc), so the alignment's rest goes back to the pool: the decoder's work area keeps 7,168 KiB instead of 8,192 (its 1 MiB
+ * boundary stays: kit #12's device run refused an area on a 512 KiB boundary, k8_avc.h "THE WORK AREA"). The mspace still needs one free
+ * block of bytes + align to make it, so this alone does not find room in a fragmented pool -- taking the block early does (k8_boot.inc.c).
+ * A pointer that came back off its boundary (never seen) is given back and kit 14.2's way used; a refusal is asked again kit 14.2's way.
+ * The switch back, read once from the
+ * environment (host.c loads the app's env file before vitaGL's init): SHEPHERD_K143_VRAM_ALIGN=0, or the row's SHEPHERD_K143_CLIPMEM=0. */
+#define K8_VRAM_SLOTS 40   /* kit 14.3 vram: 8 before -- a clip held in pieces takes up to 25 (k8_boot.inc.c) */
 static struct { void *aligned, *raw; } g_k8_vram[K8_VRAM_SLOTS];
+void *vgl_memalign(size_t alignment, size_t size, int type);   /* libvitaGL.a mem_utils.o (not in vitaGL.h; the build's --wrap passes type 0 straight through) */
+static int g_k143_exact = -1;
+int shepgl_vram_exact(void)
+{
+	if (g_k143_exact < 0) {
+		const char *a = getenv("SHEPHERD_K143_VRAM_ALIGN"), *b = getenv("SHEPHERD_K143_CLIPMEM");
+		g_k143_exact = !((a && !strcmp(a, "0")) || (b && !strcmp(b, "0")));
+	}
+	return g_k143_exact;
+}
 void *shepgl_vram_alloc(unsigned bytes, unsigned align)
 {
 	if (g_state == 0 || !bytes) return NULL;
@@ -264,6 +282,12 @@ void *shepgl_vram_alloc(unsigned bytes, unsigned align)
 	int slot = -1;
 	for (int i = 0; i < K8_VRAM_SLOTS; i++) if (!g_k8_vram[i].raw) { slot = i; break; }
 	if (slot < 0) return NULL;
+	if (shepgl_vram_exact() && !(align & (align - 1))) {
+		void *m = vgl_memalign(align, bytes, VGL_MEM_VRAM);
+		if (m && !((uintptr_t)m & (uintptr_t)(align - 1))) { g_k8_vram[slot].raw = g_k8_vram[slot].aligned = m; return m; }
+		if (m) vglFree(m);     /* off its boundary (never seen) -- or refused: kit 14.2's request below decides (the same size of free block, so a
+		                        * refusal here is normally one there too; asked all the same, so that nothing depends on vgl_memalign alone) */
+	}
 	void *raw = vglAlloc(bytes + align, VGL_MEM_VRAM);
 	if (!raw) return NULL;
 	void *a = (void *)(((uintptr_t)raw + align - 1) & ~(uintptr_t)(align - 1));

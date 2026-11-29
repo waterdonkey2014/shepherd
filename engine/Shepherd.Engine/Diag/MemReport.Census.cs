@@ -44,6 +44,8 @@ public static partial class MemReport
 
     const BindingFlags Inst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
     const BindingFlags Stat = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+    /// <summary>Mac tool: SHEPHERD_CENSUS_TOP=&lt;n&gt; -- the type table's and the owner table's row count (default 40, the tables' headings keep saying 40).</summary>
+    static readonly int CensusTop = int.TryParse(Environment.GetEnvironmentVariable("SHEPHERD_CENSUS_TOP"), out var ct) && ct > 0 ? ct : 40;
     static int A(int v, int a) => (v + a - 1) & ~(a - 1);
     static long A(long v, long a) => (v + a - 1) & ~(a - 1);
 
@@ -277,6 +279,36 @@ public static partial class MemReport
     }
     static readonly HashSet<Type> GenericStaticsSeen = new(); static readonly Queue<Type> PendingGenericStatics = new();
     sealed class Tally { public long N, B64, B32, B32Sg; public void Add(long b64, long b32, long sg) { N++; B64 += b64; B32 += b32; B32Sg += sg; } }
+
+    /// <summary>Kit 14.3 mem (Diag/SpineAnimCensus.cs): one object's projected 32-bit Mono size (its own bytes, the census's rules: aligned to 8)
+    /// and the objects it references directly (fields, array elements, references inside struct fields), for another tool's graph walk.</summary>
+    internal static long Size32Of(object o)
+    {
+        var ti = TOf(o.GetType());
+        if (ti.IsString) return A(12 + 2 * (((string)o).Length + 1), 8);
+        if (ti.IsArray) { long n = ((Array)o).LongLength; return ti.SzArray ? A(16 + n * ti.Elem32, 8) : A(A(16 + n * ti.Elem32, 4) + ti.Rank * 8, 8); }
+        return A(ti.Inst32, 8);
+    }
+    internal static void RefsOf(object o, List<object> into)
+    {
+        var ti = TOf(o.GetType());
+        if (ti.Leaf || ti.IsString) return;
+        void Struct(object box, VInfo v, int depth)
+        {
+            if (box == null || depth > 16) return;
+            foreach (var f in v.Refs) { object x; try { x = f.GetValue(box); } catch { continue; } if (x != null) into.Add(x); }
+            foreach (var (f, iv) in v.Structs) { object x; try { x = f.GetValue(box); } catch { continue; } Struct(x, iv, depth + 1); }
+        }
+        if (ti.IsArray)
+        {
+            if (ti.ElemRef) { foreach (var e in (Array)o) if (e != null) into.Add(e); }
+            else foreach (var e in (Array)o) Struct(e, ti.ElemV, 0);
+            return;
+        }
+        foreach (var f in ti.Refs) { object x; try { x = f.GetValue(o); } catch { continue; } if (x != null) into.Add(x); }
+        foreach (var (f, v) in ti.Structs) { object x; try { x = f.GetValue(o); } catch { continue; } Struct(x, v, 0); }
+    }
+    internal static void EnsureCensusInit() { RawDataSize ??= (Func<object, nuint>)Delegate.CreateDelegate(typeof(Func<object, nuint>), typeof(RuntimeHelpers).GetMethod("GetRawObjectDataSize", BindingFlags.Static | BindingFlags.NonPublic)!); }
 
     sealed class WalkResult
     {
@@ -576,7 +608,7 @@ public static partial class MemReport
           (bad.Count > 0 ? "; e.g. " + string.Join(", ", bad.OrderByDescending(t => t.N).Take(4).Select(t => $"{t.Name} rule={t.Inst64Rule} real={t.Real64}")) : ""));
 
         W("--- top 40 types by 64-bit bytes:   count | 64-bit | 32-bit Mono | +SGen classes | 32/64");
-        foreach (var t in TCache.Values.Where(t => t.N > 0).OrderByDescending(t => t.B64).Take(40))
+        foreach (var t in TCache.Values.Where(t => t.N > 0).OrderByDescending(t => t.B64).Take(CensusTop))
             W($"   {t.N,10:N0} {MB(t.B64),12} {MB(t.B32),12} {MB(t.B32Sg),12}  {100.0 * t.B32 / Math.Max(1, t.B64),5:F1}%  {t.Name}{(t.Frozen64 > 0 ? $"  (frozen {MB(t.Frozen64)})" : "")}");
 
         if (light)
@@ -605,7 +637,7 @@ public static partial class MemReport
             W($"   root group {grp,-8}: {ids.Count,6:N0} non-null fields, first-reach {ids.Sum(i => full.Roots[i].N),10:N0} objects 64-bit {MB(ids.Sum(i => full.Roots[i].B64))} 32-bit {MB(ids.Sum(i => full.Roots[i].B32))}; retained by the group 64-bit {MB(b64 - w.B64)} 32-bit {MB(b32 - w.B32)}");
         }
         W("--- top 40 owners (nearest UnityEngine.Object type / engine record field / asset file above each object; first-reach, so shared data lands on whichever path the walk took first):   objects | 64-bit | 32-bit | +SGen");
-        foreach (var kv in full.Owners.OrderByDescending(k => k.Value.B64).Take(40))
+        foreach (var kv in full.Owners.OrderByDescending(k => k.Value.B64).Take(CensusTop))
             W($"   {kv.Value.N,10:N0} {MB(kv.Value.B64),12} {MB(kv.Value.B32),12} {MB(kv.Value.B32Sg),12}  {OwnerNames[kv.Key]}");
 
         // ---- Mac-engine asset plumbing, retained (cut walks; non-destructive mirror of the :drop attribution)
@@ -637,6 +669,7 @@ public static partial class MemReport
         foreach (var i in Enumerable.Range(0, roots.Count).OrderByDescending(i => c4.Roots[i].B64).Take(15)) W($"   {c4.Roots[i].N,10:N0} {MB(c4.Roots[i].B64),12} {MB(c4.Roots[i].B32),12}  {roots[i].Label}");
         PropsBreakdown();
         W($"census total time {sw2.Elapsed.TotalSeconds + sw.Elapsed.TotalSeconds:F1} s");
+        DeadHolders(roots);   // kit 15 memdive: SHEPHERD_CENSUS_DEAD (Diag/MemReport.Dead.cs)
         TCache.Clear(); VCache.Clear(); MonoClassCache.Clear(); ClrDataCache.Clear(); OwnerIds.Clear(); OwnerNames.Clear(); OwnerBase.Clear(); BigRecordFields.Clear(); GenericStaticsSeen.Clear(); PendingGenericStatics.Clear();
     }
 

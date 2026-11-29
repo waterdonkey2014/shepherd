@@ -34,6 +34,17 @@ public sealed class LazyRef
         return r;
     }
     UObject _memo; long _epoch = -1;
+    /// <summary>Kit 14.3 prep (Render/SceneRenderer.K143Prep.cs): what <see cref="Resolve"/> returns when it returns its memo -- read without any write
+    /// (any thread, while nothing is loaded); false when Resolve would look the object up.</summary>
+    internal bool Peek(out UObject u) { u = _memo; return _epoch == Loader.LiveEpoch && u is not null && !Render.RenderCheck.On; }
+#if !SHEPHERD_NO_K144CPREP
+    /// <summary>Kit 14.4 cprep (Native/K144Off.cs): where the native drawing prep reads <see cref="Peek"/>'s two fields.</summary>
+    internal static unsafe void K144Layout(int* L)
+    {
+        var r = (LazyRef)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(LazyRef));
+        L[Native.K144Off.LrMemo] = Native.K144Off.Of(r, ref r._memo); L[Native.K144Off.LrEpoch] = Native.K144Off.Of(r, ref r._epoch);
+    }
+#endif
 }
 
 /// <summary>Instantiates Unity serialized data (scenes, prefabs, assets) as live engine objects.</summary>
@@ -375,7 +386,7 @@ public static class Loader
         {
             if (TV(d, fx, TreeIdx.Children, "m_Children") is IList kids)
                 foreach (var k in kids)
-                    if (k is UPPtr kp && Get(f, kp) is NTransform ct && ct.Parent != t) { ct.Parent?.Children.Remove(ct); ct.Parent = t; t.Children.Add(ct); }
+                    if (k is UPPtr kp && Get(f, kp) is NTransform ct && ct.Parent != t) { ct.Parent?.Children.Remove(ct); ct.Parent = t; t.ChildrenW.Add(ct); }
         });
         return t;
     }
@@ -788,15 +799,19 @@ public static class Loader
             }
             catch (Exception e) { Log.Warn($"sprite atlas for '{sp.Name}': {e.Message}"); }
         }
-        if (rd != null)
-        {
-            sp.Texture = V(rd, "texture") is UPPtr tp ? Get(f, tp) as NTexture : null;
-            var tr = V(rd, "textureRect") as TypeTreeObject; sp.TextureRect = new Rect(Fl(tr, "x"), Fl(tr, "y"), Fl(tr, "width"), Fl(tr, "height"));
-            sp.TextureRectOffset = V2(V(rd, "textureRectOffset"));
-            uint settings = V(rd, "settingsRaw") is { } sr ? Convert.ToUInt32(sr) : 0; sp.Packed = (settings & 1) != 0; sp.PackingRotation = (int)((settings >> 2) & 0xF);
-        }
+        if (rd != null) ApplyRenderData(sp, f, rd);
         if (sp.TextureRect.width <= 0) sp.TextureRect = sp.Rect;
+        if (sp.Texture == null && K143Atlas.On) K143Atlas.Created(sp, d);   // kit 14.3 ui: a late-binding atlas sprite noted / bound (off: one bool test)
         return sp;
+    }
+    /// <summary>A sprite's render data (its own, or its atlas's entry) applied to the record (kit 14.3 ui: the statements CreateSprite had
+    /// inline, shared with K143Atlas's late bind; <paramref name="f"/> is the file the render data's texture pointer is read in).</summary>
+    internal static void ApplyRenderData(NSprite sp, SerializedFile f, TypeTreeObject rd)
+    {
+        sp.Texture = V(rd, "texture") is UPPtr tp ? Get(f, tp) as NTexture : null;
+        var tr = V(rd, "textureRect") as TypeTreeObject; sp.TextureRect = new Rect(Fl(tr, "x"), Fl(tr, "y"), Fl(tr, "width"), Fl(tr, "height"));
+        sp.TextureRectOffset = V2(V(rd, "textureRectOffset"));
+        uint settings = V(rd, "settingsRaw") is { } sr ? Convert.ToUInt32(sr) : 0; sp.Packed = (settings & 1) != 0; sp.PackingRotation = (int)((settings >> 2) & 0xF);
     }
     /// <summary>The SpriteAtlas a sprite's m_SpriteAtlas names, decoded once for a run of sprites of the same atlas (a scene
     /// creates its atlas sprites one after another: before, every sprite decoded the whole atlas tree with its render-data
@@ -848,7 +863,7 @@ public static class Loader
         return ix.Bad ? null : ix;
     }
     /// <summary>A render-data key (GUID struct, integer) as a string that is equal iff KeyEq holds (see AtlasIndex), or null if the key is not of that form.</summary>
-    static string AtlasKey(TypeTreeObject key, object guidKeys)
+    internal static string AtlasKey(TypeTreeObject key, object guidKeys)
     {
         if (key == null || V(key, "first") is not TypeTreeObject g || !ReferenceEquals(g.Keys, guidKeys)) return null;
         var sb = new System.Text.StringBuilder(48);
@@ -870,7 +885,7 @@ public static class Loader
         return sb.Append('|').Append(sv).ToString();
     }
 
-    static bool KeyEq(TypeTreeObject a, TypeTreeObject b)
+    internal static bool KeyEq(TypeTreeObject a, TypeTreeObject b)
     {
         if (a == null || b == null) return false;
         return Same(V(a, "first"), V(b, "first")) && Equals(Convert.ToInt64(V(a, "second") ?? 0L), Convert.ToInt64(V(b, "second") ?? 0L));
@@ -977,10 +992,10 @@ public static class Loader
         if (LoadProf.On)
         {
             LoadProf.Enter(LoadProf.Activate);
-            try { foreach (var r in scene.Roots.ToArray()) if (r.ActiveSelf && !r.Destroyed) Lifecycle.BecameActive(r); }
+            try { Lifecycle.BecameActiveRoots(scene.Roots.ToArray(), true); }   // (kit 15 route: one activation, in script execution order)
             finally { LoadProf.Exit(LoadProf.Activate); LoadProf.SceneDone(scene.Name + " (activated)"); }
         }
-        else foreach (var r in scene.Roots.ToArray()) if (r.ActiveSelf && !r.Destroyed) Lifecycle.BecameActive(r);
+        else Lifecycle.BecameActiveRoots(scene.Roots.ToArray(), true);
     }
     public static int LoadLevel0(bool activate = true)
     {
@@ -1024,14 +1039,15 @@ public static class Loader
         if (activate)
         {
             Scenes.ActiveHandle = scene.Handle;
+            Runtime.K143Spine.OnActiveScene();   // kit 14.4 spine: the scene's skeleton-job schedule from here, before its objects wake
             Runtime.Time.LevelLoadAt = Runtime.Time.Now;
             if (LoadProf.On)
             {
                 LoadProf.Enter(LoadProf.Activate);
-                try { foreach (var r in scene.Roots.ToArray()) if (r.ActiveSelf) Lifecycle.BecameActive(r); }
+                try { Lifecycle.BecameActiveRoots(scene.Roots.ToArray(), false); }   // (kit 15 route: one activation, in script execution order)
                 finally { LoadProf.Exit(LoadProf.Activate); }
             }
-            else foreach (var r in scene.Roots.ToArray()) if (r.ActiveSelf) Lifecycle.BecameActive(r);
+            else Lifecycle.BecameActiveRoots(scene.Roots.ToArray(), false);
         }
         return scene.Handle;
     }

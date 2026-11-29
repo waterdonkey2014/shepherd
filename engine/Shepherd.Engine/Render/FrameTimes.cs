@@ -21,7 +21,7 @@ public sealed class FrameTimes
     public void Frame(int i, long t0, IRenderBackend g)
     {
         if (_sync) g.Finish();
-        long t1 = Stopwatch.GetTimestamp(), al = GC.GetAllocatedBytesForCurrentThread();
+        long t1 = Stopwatch.GetTimestamp() - Diag.VitaHost.JoinTicks, al = GC.GetAllocatedBytesForCurrentThread();   // (kit 14.4 logic, verify round: a heartbeat sent at the render join is kept out of the frame's time, as kit 14.3's after the frame was; 0 otherwise)
         bool mt = g is MtBackend;   // SHEPHERD_MT_RENDER=1: frame i reaches the backend later; its draw counts are filled in when it has
         if (i >= _from && i <= _to) _rows.Add((i, (t1 - t0) * 1000.0 / Stopwatch.Frequency, SceneRenderer.LastFrameTicks * 1000.0 / Stopwatch.Frequency, al - _alloc0, mt ? -1 : g.Stats.DrawsIn, mt ? -1 : g.Stats.DrawsOut));
 #if !SHEPHERD_EBOOT

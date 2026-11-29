@@ -33,6 +33,18 @@
  *                                  stopped) -- every object's true size, the slot sgen gives it, the bytes lost to the slot's rounding, per
  *                                  8-byte size and per class -> <logs>/k10-sizes.tsv + k10-classes.tsv (the walk with the largest heap) and
  *                                  the K10 SIZES end line (the waste, the engine's own types first, the extra slot sizes that would save most).
+ *   SHEPHERD_K10_CENSUS_AT=<frame> (test only; kit 14.3 mem, vita/notes/kit14-3-mem.md) THE CENSUS AT ONE MOMENT instead of after every major: at
+ *                                  the first heartbeat at or after <frame> the host runs a nursery collection and walks the heap at its pause
+ *                                  (the heap AS IT STANDS: what the GC heap's cap sees -- live objects + the garbage the major heap holds since the
+ *                                  last major collection), then a full collection and walks again (the LIVE heap); per type (full generic names):
+ *                                  count, true bytes, slot bytes -> <logs>/k143-census-heap.tsv + k143-census-live.tsv, the "K143 CENSUS" lines.
+ *                                  The two collections change the run after <frame> (a measurement run: end it soon after).
+ *   SHEPHERD_K144_REFS=<KiB>       (test only; kit 14.4 mem, vita/notes/kit14-4-mem.md; only with SHEPHERD_K10_CENSUS_AT) WHO HOLDS the live
+ *                                  heap's largest objects: in the full collection's pause, after the live census walk, the (up to 8) largest
+ *                                  objects of at least <KiB> and, for each, its chain of holders -- one more heap walk per level (up to 14),
+ *                                  each naming the objects that reference the level's object (the first one followed, the count and up to 3
+ *                                  others named); a chain ends where no heap object references it (a root: a static field, a GC handle, a
+ *                                  stack). Field names from the holder's class and the reference's offset -> the "K144 REFS" lines.
  * Lines: "K10 MEM" (the switches, at start), "K10 POOL" (the pool's set-up), "K10 LADDER" (each level change), "K10 MEM end" / "K10 SIZES"
  * (at the end). */
 
@@ -55,6 +67,8 @@ static struct {
 	int fatal;              /* review fix R5: newlib has only its 2 MiB boot block (no pool, no second block): main ends with FAIL (fail_and_wait) */
 	unsigned cap_ceiling_mb;   /* review fix R7: the env file's own MONO_GC_PARAMS max-heap-size, honoured in the pool as a ceiling (0: none) */
 } k10m;
+static unsigned k143c_at;   /* kit 14.3 mem: SHEPHERD_K10_CENSUS_AT (0 = off) */
+static unsigned k144r_kib;  /* kit 14.4 mem: SHEPHERD_K144_REFS (0 = off; only with SHEPHERD_K10_CENSUS_AT) */
 
 static unsigned k10_env_u (const char *k, unsigned lo, unsigned hi, unsigned def)
 {
@@ -131,6 +145,10 @@ static void k10_mem_config (void)
 	k10m.reserve_mb = k10_env_u ("SHEPHERD_K10_POOL_RESERVE_MB", 4, 64, 8);
 	k10m.memlog = k10m.on ? k10_env_u ("SHEPHERD_K10_MEMLOG", 1, 1000000, 0) : 0;
 	k10m.census = k10m.on && k10_env_u ("SHEPHERD_K10_CENSUS", 0, 1, 0) == 1;
+	k143c_at = k10m.on ? k10_env_u ("SHEPHERD_K10_CENSUS_AT", 1, 100000000, 0) : 0;   /* kit 14.3 mem: the census at one moment (no walk after every major) */
+	if (k143c_at)
+		k10m.census = 0;
+	k144r_kib = k143c_at ? k10_env_u ("SHEPHERD_K144_REFS", 1, 1000000, 0) : 0;   /* kit 14.4 mem (test only): who holds the census's largest objects */
 	/* kit #11 walk (review fix): the default is kit #10's (0: sgen's own 66 %) in every app; SHEPHERD_K10_EVAC=90 opt-in, =off no evacuation */
 	k10m.evac = k10m.on ? k10_evac_env () : 0;
 	unsigned sz [32];
@@ -175,7 +193,10 @@ static void k10_mem_config (void)
 	     k10m.reserve_mb, ev, k10m.nsizes ? sl : "none (sgen's 26)",
 	     k10m.ladder ? "ON" : "off", k10m.lad_gc [0], k10m.lad_gc [1], k10m.lad_gc [2], k10m.lad_gc [3], k10m.lad_gc [4],
 	     k10m.lad_nl [0], k10m.lad_nl [1], k10m.lad_nl [2], k10m.lad_nl [3], k10m.lad_nl [4], k10m.force_n ? "; FORCED levels (test)" : "",
-	     k10m.memlog ? "ON (test)" : "off", k10m.census ? "ON (test: slows every major)" : "off");
+	     k10m.memlog ? "ON (test)" : "off", k10m.census ? "ON (test: slows every major)" : k143c_at ? "at one moment (kit 14.3 test: SHEPHERD_K10_CENSUS_AT)" : "off");
+	if (k143c_at)
+		LOG ("K143 CENSUS at the first heartbeat from frame %u (test only): a nursery collection + a walk (the heap as it stands), then a full collection + a "
+		     "walk (the live heap) -> <logs>/k143-census-heap.tsv, k143-census-live.tsv; the run after that frame is not the walk's any more", k143c_at);
 	if (k10m.il_vram_mb)
 		LOG ("K10 MEM IL images in VIDEO memory first (SHEPHERD_K10_IL_VRAM_MB=%u; STRETCH 'cold CPU data in free VRAM'): a %u MiB CDRAM block (the CPU reads it at "
 		     "~1000 MiB/s, a random miss 333 ns vs 255 in main RAM: kit #7's probe) takes the IL pool's place before vitaGL sizes its video memory, so main "
@@ -618,9 +639,290 @@ static int k10c_ref_cb (MonoObject *obj, MonoClass *klass, uintptr_t size, uintp
 	return 0;
 }
 
+/* ---------------------------------------------------------------- kit 14.4 mem: who holds the largest objects (test only; SHEPHERD_K144_REFS) */
+#define K144R_TOP 8
+#define K144R_DEPTH 14
+#define K144R_ALT 3
+typedef struct { MonoObject *o; MonoClass *k; unsigned size; unsigned off; } K144Ref;   /* off: where in o the reference to the level below is */
+typedef struct {
+	K144Ref at [K144R_DEPTH + 1];               /* at [0] the object, at [i + 1] the first holder of at [i] */
+	unsigned nref [K144R_DEPTH + 1];            /* how many heap references at [i] has (counted by reference) */
+	K144Ref alt [K144R_DEPTH + 1][K144R_ALT];   /* up to 3 other holders of at [i] */
+	int len, end;                               /* end: 0 walking, 1 no heap reference (a root), 2 the depth limit, 3 a cycle */
+} K144Chain;
+static K144Chain k144r [K144R_TOP];
+static int k144r_n, k144r_walks;
+static int k144r_top_cb (MonoObject *obj, MonoClass *klass, uintptr_t size, uintptr_t num, MonoObject **refs, uintptr_t *offsets, void *data)
+{
+	(void) num; (void) refs; (void) offsets; (void) data;
+	if (!size)
+		return 0;
+	unsigned u = (unsigned) mono_object_get_size (obj);
+	if (u < k144r_kib * 1024u || (k144r_n == K144R_TOP && u <= k144r [K144R_TOP - 1].at [0].size))
+		return 0;
+	int i = k144r_n < K144R_TOP ? k144r_n++ : K144R_TOP - 1;   /* (the smallest of a full table drops out) */
+	for (; i > 0 && k144r [i - 1].at [0].size < u; i--)
+		k144r [i].at [0] = k144r [i - 1].at [0];
+	k144r [i].at [0].o = obj; k144r [i].at [0].k = klass; k144r [i].at [0].size = u; k144r [i].at [0].off = 0;
+	return 0;
+}
+static int k144r_ref_cb (MonoObject *obj, MonoClass *klass, uintptr_t size, uintptr_t num, MonoObject **refs, uintptr_t *offsets, void *data)
+{
+	(void) size; (void) data;
+	for (uintptr_t j = 0; j < num; j++) {
+		MonoObject *r = refs [j];
+		if (!r)
+			continue;
+		for (int c = 0; c < k144r_n; c++) {
+			K144Chain *ch = &k144r [c];
+			int l = ch->len - 1;
+			if (ch->end || ch->at [l].o != r || obj == r)
+				continue;
+			K144Ref h = { obj, klass, (unsigned) mono_object_get_size (obj), (unsigned) offsets [j] };
+			if (!ch->nref [l]++)
+				ch->at [l + 1] = h;
+			else if (ch->nref [l] <= 1 + K144R_ALT)
+				ch->alt [l][ch->nref [l] - 2] = h;
+		}
+	}
+	return 0;
+}
+static const char *k144r_name (MonoClass *k, char *buf, size_t cap)
+{
+	char *n = k ? mono_type_get_name (mono_class_get_type (k)) : NULL;
+	snprintf (buf, cap, "%s", n ? n : "?");
+	if (n)
+		mono_free (n);
+	return buf;
+}
+/* the full collection's pause (the world stopped), after the live census walk */
+static void k144r_walk (void)
+{
+	memset (k144r, 0, sizeof k144r);
+	k144r_n = 0;
+	mono_gc_walk_heap (0, k144r_top_cb, NULL);
+	k144r_walks = 1;
+	for (int c = 0; c < k144r_n; c++)
+		k144r [c].len = 1;
+	for (int level = 0; level < K144R_DEPTH; level++) {
+		int open = 0;
+		for (int c = 0; c < k144r_n; c++)
+			open += !k144r [c].end;
+		if (!open)
+			break;
+		mono_gc_walk_heap (0, k144r_ref_cb, NULL);
+		k144r_walks++;
+		for (int c = 0; c < k144r_n; c++) {
+			K144Chain *ch = &k144r [c];
+			if (ch->end)
+				continue;
+			int l = ch->len - 1;
+			if (!ch->nref [l]) { ch->end = 1; continue; }
+			for (int i = 0; i <= l; i++)
+				if (ch->at [i].o == ch->at [l + 1].o) { ch->end = 3; break; }
+			if (ch->end)
+				continue;
+			ch->len++;
+			if (ch->len > K144R_DEPTH) ch->end = 2;
+		}
+	}
+	for (int c = 0; c < k144r_n; c++)
+		if (!k144r [c].end) k144r [c].end = 2;
+}
+/* the name of the field at byte offset off of an object of class k (an array: its element index); after the pause (metadata only) */
+static void k144r_field (MonoClass *k, unsigned off, char *buf, size_t cap)
+{
+	if (!k) { snprintf (buf, cap, "+%u", off); return; }
+	if (mono_class_get_rank (k) > 0) {
+		int es = mono_array_element_size (k);
+		snprintf (buf, cap, "[%d]", es > 0 && off >= 16 ? (int) ((off - 16) / (unsigned) es) : -1);   /* (32-bit MonoArray: 16-byte header) */
+		return;
+	}
+	const char *best = NULL; unsigned bo = 0;
+	for (MonoClass *p = k; p; p = mono_class_get_parent (p)) {
+		void *it = NULL; MonoClassField *f;
+		while ((f = mono_class_get_fields (p, &it))) {
+			if (mono_field_get_flags (f) & 0x10)   /* FIELD_ATTRIBUTE_STATIC */
+				continue;
+			unsigned fo = (unsigned) mono_field_get_offset (f);
+			if (fo <= off && (!best || fo > bo)) { best = mono_field_get_name (f); bo = fo; }
+		}
+	}
+	if (best && bo == off)
+		snprintf (buf, cap, ".%s", best);
+	else if (best)
+		snprintf (buf, cap, ".%s+%u", best, off - bo);   /* (inside a struct field) */
+	else
+		snprintf (buf, cap, "+%u", off);
+}
+static void k144r_report (void)
+{
+	if (!k144r_kib)
+		return;
+	if (!k144r_n) {
+		LOG ("K144 REFS: no live object of %u KiB or more", k144r_kib);
+		return;
+	}
+	static const char *ends [] = { "?", "a ROOT (no heap object references it: a static field, a GC handle or a stack)", "the depth limit", "a cycle" };
+	LOG ("K144 REFS (test only): the %d largest live objects of %u KiB or more and who holds them (%d heap walks in the full collection's pause)",
+	     k144r_n, k144r_kib, k144r_walks);
+	for (int c = 0; c < k144r_n; c++) {
+		K144Chain *ch = &k144r [c];
+		char line [3000], nm [256], fld [128];
+		int o = snprintf (line, sizeof line, "K144 REFS #%d: %s %u B", c + 1, k144r_name (ch->at [0].k, nm, sizeof nm), ch->at [0].size);
+		for (int i = 1; i < ch->len && o < (int) sizeof line - 400; i++) {
+			k144r_field (ch->at [i].k, ch->at [i].off, fld, sizeof fld);
+			o += snprintf (line + o, sizeof line - o, " <- %s%s (%u B%s)", k144r_name (ch->at [i].k, nm, sizeof nm), fld, ch->at [i].size,
+				       ch->nref [i - 1] > 1 ? ", +others" : "");
+		}
+		snprintf (line + o, sizeof line - o, " | ends at %s", ends [ch->end & 3]);
+		LOG ("%s", line);
+		for (int i = 0; i < ch->len; i++) {
+			if (ch->nref [i] <= 1)
+				continue;
+			o = snprintf (line, sizeof line, "K144 REFS #%d level %d: %u references in all; others:", c + 1, i, ch->nref [i]);
+			for (int a = 0; a < K144R_ALT && a + 2 <= (int) ch->nref [i] && o < (int) sizeof line - 400; a++) {
+				k144r_field (ch->alt [i][a].k, ch->alt [i][a].off, fld, sizeof fld);
+				o += snprintf (line + o, sizeof line - o, " %s%s (%u B)", k144r_name (ch->alt [i][a].k, nm, sizeof nm), fld, ch->alt [i][a].size);
+			}
+			LOG ("%s", line);
+		}
+	}
+}
+
+/* ---------------------------------------------------------------- kit 14.3 mem: the census at one moment (test only; SHEPHERD_K10_CENSUS_AT) */
+static K10Census *k143c [2];       /* 0 = the heap as it stands (a nursery collection's pause), 1 = the live heap (a full collection's pause) */
+static volatile int k143c_armed;    /* 0 none; 1 / 2: the pause running now is census 0 / 1's */
+static int k143c_done, k143c_gen [2];
+static long long k143c_used [3];     /* sgen's used size before the census, after the nursery collection, after the full one */
+static void k143_census_walk (int gen)
+{
+	int w = k143c_armed - 1;
+	if (w < 0 || w > 1 || !k143c [w])
+		return;
+	K10Census *keep = k10c_cur;
+	k10c_cur = k143c [w];
+	memset (k10c_cur, 0, sizeof *k10c_cur);
+	mono_gc_walk_heap (0, k10c_ref_cb, NULL);   /* (the world stopped: this pause's collecting thread) */
+	k10c_cur->walks = 1;
+	k10c_cur->at_major = gcs.count [1] + (gen ? 1 : 0);
+	k143c_gen [w] = gen;
+	k10c_cur = keep;
+	if (gen && k144r_kib)
+		k144r_walk ();   /* kit 14.4 mem (test only): who holds the largest live objects (SHEPHERD_K144_REFS) */
+}
+/* gc_event_cb, PRE_START_WORLD of a pause that ran no major collection */
+static void k143_census_minor_walk (void)
+{
+	if (k143c_armed)
+		k143_census_walk (0);
+}
+static int k143_cmp_bytes (const void *a, const void *b)
+{
+	const K10Class *x = (const K10Class *) a, *y = (const K10Class *) b;
+	return x->slot < y->slot ? 1 : x->slot > y->slot ? -1 : (x->n < y->n) - (x->n > y->n);
+}
+static int k143_cmp_count (const void *a, const void *b)
+{
+	const K10Class *x = (const K10Class *) a, *y = (const K10Class *) b;
+	return x->n < y->n ? 1 : x->n > y->n ? -1 : (x->slot < y->slot) - (x->slot > y->slot);
+}
+/* the full name (generic arguments included) of each class a census saw: asked after the collections, the world running (metadata only) */
+static const char *k143_name (MonoClass *k, char *buf, size_t cap, const K10Class *e)
+{
+	char *n = k ? mono_type_get_name (mono_class_get_type (k)) : NULL;
+	if (n) {
+		snprintf (buf, cap, "%s", n);
+		mono_free (n);
+	} else
+		snprintf (buf, cap, "%s%s%s", e->ns && *e->ns ? e->ns : "", e->ns && *e->ns ? "." : "", e->nm ? e->nm : "?");
+	for (char *p = buf; *p; p++)
+		if (*p == '\t' || *p == '\n')
+			*p = ' ';
+	return buf;
+}
+static void k143_census_write (int w, const char *file, const char *what)
+{
+	K10Census *c = k143c [w];
+	if (!c || !c->objects) {
+		LOG ("WARN K143 CENSUS %s: no walk ran (the pause did not come)", what);
+		return;
+	}
+	K10Class *v = (K10Class *) malloc (sizeof (K10Class) * (c->ncls ? c->ncls : 1));
+	if (!v) {
+		LOG ("WARN K143 CENSUS %s: no memory for the table", what);
+		return;
+	}
+	unsigned nv = 0;
+	for (unsigned i = 0; i < K10C_SLOTS; i++)
+		if (c->cls [i].k)
+			v [nv++] = c->cls [i];
+	qsort (v, nv, sizeof (K10Class), k143_cmp_bytes);
+	size_t cap = 512 + (size_t) nv * 300, o = 0;
+	char *b = (char *) malloc (cap), nm [256];
+	unsigned long long slot_all = 0;
+	for (unsigned i = 0; i < nv; i++)
+		slot_all += v [i].slot;
+	if (b) {
+		o += snprintf (b + o, cap - o, "# kit 14.3 mem census (%s) at frame %d, %s pause; %u objects, %llu KiB true size, %llu KiB in slots / pages; "
+			       "%u classes%s\nrank_bytes\ttype\tcount\ttrue_kib\tslot_kib\tslot_pct\tmin_size\tmax_size\n", what, k10_frame_now,
+			       k143c_gen [w] ? "a full collection's" : "a nursery collection's", c->objects, c->bytes / 1024, slot_all / 1024, nv,
+			       c->cls_full ? " (class table full: some objects not by class)" : "");
+		for (unsigned i = 0; i < nv && o + 400 < cap; i++)
+			o += snprintf (b + o, cap - o, "%u\t%s\t%u\t%llu\t%llu\t%.2f\t%u\t%u\n", i + 1, k143_name (v [i].k, nm, sizeof nm, &v [i]), v [i].n, v [i].b / 1024,
+				       v [i].slot / 1024, slot_all ? 100.0 * (double) v [i].slot / (double) slot_all : 0.0, v [i].minsz, v [i].maxsz);
+		k10_write_file (file, b, o);
+	}
+	char top [1200];
+	int to = 0;
+	for (unsigned i = 0; i < nv && i < 12 && to < (int) sizeof top - 140; i++)
+		to += snprintf (top + to, sizeof top - to, "%s %s %llu KiB / %u", i ? "," : "", k143_name (v [i].k, nm, sizeof nm, &v [i]), v [i].slot / 1024, v [i].n);
+	LOG ("K143 CENSUS %s at f%d (%s pause): %u objects, %llu KiB true size, %llu KiB in sgen's slots and pages, %u types; by bytes:%s | <logs>/%s",
+	     what, k10_frame_now, k143c_gen [w] ? "a full collection's" : "a nursery collection's", c->objects, c->bytes / 1024, slot_all / 1024, nv, top, file);
+	qsort (v, nv, sizeof (K10Class), k143_cmp_count);
+	to = 0;
+	for (unsigned i = 0; i < nv && i < 12 && to < (int) sizeof top - 140; i++)
+		to += snprintf (top + to, sizeof top - to, "%s %s %u (%llu KiB)", i ? "," : "", k143_name (v [i].k, nm, sizeof nm, &v [i]), v [i].n, v [i].slot / 1024);
+	LOG ("K143 CENSUS %s by count:%s", what, top);
+	free (b);
+	free (v);
+}
+/* every heartbeat: the census once, at the first heartbeat at or after SHEPHERD_K10_CENSUS_AT (the engine's main thread, inside its P/Invoke) */
+static void k143_census_tick (int frame)
+{
+	if (!k143c_at || k143c_done || (unsigned) frame < k143c_at)
+		return;
+	k143c_done = 1;
+	for (int w = 0; w < 2; w++)
+		if (!k143c [w])
+			k143c [w] = (K10Census *) calloc (1, sizeof (K10Census));
+	if (!k143c [0] || !k143c [1]) {
+		LOG ("WARN K143 CENSUS f%d: no memory for the census tables (%u KiB): not taken", frame, (unsigned) (2 * sizeof (K10Census) / 1024));
+		return;
+	}
+	SceUInt64 t0 = sceKernelGetProcessTimeWide ();
+	k143c_used [0] = mono_gc_get_used_size ();
+	k143c_armed = 1;
+	mono_gc_collect (0);
+	k143c_used [1] = mono_gc_get_used_size ();
+	k143c_armed = 2;
+	mono_gc_collect (mono_gc_max_generation ());
+	k143c_armed = 0;
+	k143c_used [2] = mono_gc_get_used_size ();
+	LOG ("K143 CENSUS f%d: sgen's used size %lld KiB before, %lld KiB after the nursery collection, %lld KiB after the full one (%.0f ms with the two walks)",
+	     frame, k143c_used [0] / 1024, k143c_used [1] / 1024, k143c_used [2] / 1024, (double) (sceKernelGetProcessTimeWide () - t0) / 1000.0);
+	k143_census_write (0, "k143-census-heap.tsv", "the heap as it stands");
+	k143_census_write (1, "k143-census-live.tsv", "the live heap");
+	k144r_report ();   /* kit 14.4 mem (test only): SHEPHERD_K144_REFS */
+}
+
 /* gc_event_cb, PRE_START_WORLD of a pause that ran a major collection (the world stopped, this thread the collecting one) */
 static void k10_mem_major_walk (void)
 {
+	if (k143c_armed) {   /* kit 14.3 mem: the census at one moment (its own walks only) */
+		k143_census_walk (1);
+		return;
+	}
 	if (!k10m.census)
 		return;
 	if (!k10c_cur) {
@@ -816,6 +1118,7 @@ int shepherd_vita_engine_mem (int op, int arg)
 static void k10_mem_heartbeat (int frame, const MemSnap *m)
 {
 	k10_frame_now = frame;
+	k143_census_tick (frame);   /* kit 14.3 mem (test only): SHEPHERD_K10_CENSUS_AT */
 	if (k10m.memlog && (k10_last_frame_sampled == ~0u || (unsigned) frame >= k10_last_frame_sampled + k10m.memlog)) {
 		k10_last_frame_sampled = (unsigned) frame;
 		k10_sample ('h', 0);

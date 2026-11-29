@@ -21,6 +21,11 @@ PROGRAMS = [  # GlBackend.Programs: (name, vertex file, fragment file, variant)
     ("sprite+SDF", "sprite.vert", "sprite.frag", "SDF"),
     ("copy", "post.vert", "copy.frag", None),
 ]
+PROBE_PROGRAMS = [  # kit 14.2 gpu: also embedded, built only by the blend probe (GLTEST_BLENDPROBE): GlBackend's BlendModes grab program and
+    # the MOD composite of SHEPHERD_K142_MODGRAB (in the engine's boot set only with that row on, so it has no vita/v4 dump)
+    ("grab", "sprite.vert", "blend.frag", "GRAB"),
+    ("k142-modgrab", "post.vert", "modgrab.frag", None),
+]
 OWNER_PROGRAMS = [  # owner-local (engine/Derived): only with the owner-local shader + reference
     ("stylizer", "post.vert", "stylizer.frag", None),
     ("stylizer+TWO_PALETTES", "post.vert", "stylizer.frag", "TWO_PALETTES"),
@@ -85,7 +90,7 @@ def main():
     cand_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "candidates")
     files = {}
     stale = []
-    for name, vsf, fsf, var in programs:
+    for name, vsf, fsf, var in programs + PROBE_PROGRAMS:
         for f, frag in ((vsf, False), (fsf, True)):
             src = os.path.join(sh_dir, f) if os.path.exists(os.path.join(sh_dir, f)) else os.path.join(own_sh, f)
             with open(src, encoding="ascii") as fh:
@@ -93,6 +98,8 @@ def main():
             key = f"{name}.essl100.{'frag' if frag else 'vert'}"
             files[key] = text
             dp = os.path.join(own_dump if (name, vsf, fsf, var) in OWNER_PROGRAMS else dump_dir, key)
+            if (name, vsf, fsf, var) in PROBE_PROGRAMS and not os.path.exists(dp):
+                continue   # (a probe program outside the default boot set: no dump to agree with)
             if not os.path.exists(dp) or open(dp, encoding="ascii").read() != text:
                 stale.append(key)
     cands = {}
@@ -137,6 +144,12 @@ def main():
         o.write("typedef struct { const char *name, *vs, *fs; } shader_program_src;\n")
         o.write("static const shader_program_src k_backend_programs[GLTEST_NPROGRAMS] = {\n")
         for name, _, _, _ in programs:
+            b = ident(name)
+            o.write(f'\t{{ "{name}", SRC_{b}_vert, SRC_{b}_frag }},\n')
+        o.write("};\n")
+        o.write(f"#define GLTEST_NPROBE_PROGRAMS {len(PROBE_PROGRAMS)}\n")
+        o.write("static const shader_program_src k_probe_programs[GLTEST_NPROBE_PROGRAMS] = {\n")
+        for name, _, _, _ in PROBE_PROGRAMS:
             b = ident(name)
             o.write(f'\t{{ "{name}", SRC_{b}_vert, SRC_{b}_frag }},\n')
         o.write("};\n")

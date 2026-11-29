@@ -15,7 +15,7 @@ namespace Shepherd.Engine.Render;
 /// vitaGL context, bound through vita/gltest/shepgl (Render/ShepGl.cs): no SDL in the process, ES 1.00 dialect, swap = vglSwapBuffers.</summary>
 [ProfileOnly]
 public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload, ICompressedUploadPtr, IGpuStylizer, IAlphaUpload, IAlphaUploadPtr, IGpuPost, IAddDraw, IWorldPassSplit, IGpuMesh, IK11Proj, IK12Stencil, IK12UiReplay, IK13Persp, IK13Sdf
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
     , IVideoTexture
 #endif
 {
@@ -62,7 +62,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
     const byte PAdd = 3;
     readonly Prog[] _byId = new Prog[4];
 
-    struct Batch { public Tex Tex; public uint Blend; public byte Prog; public bool Wrap, ClipOn; public int Cx, Cy, Cw, Ch, Base, I0, Ni; }
+    struct Batch { public Tex Tex; public uint Blend; public byte Prog; public bool Wrap, ClipOn; public int Cx, Cy, Cw, Ch, Base, I0, Ni, U; }   // (U: kit 14.3 lit -- a 'lit-gpu' batch's tail in _lu, GlBackend.K143.cs; else 0)
     Batch[] _b = new Batch[256]; int _nb;
     Vertex[] _v = new Vertex[16384]; int _nv;
     ushort[] _i = new ushort[49152]; int _ni;
@@ -74,7 +74,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
     Prog _curProg; Tex _curTex; uint _curBlend = 0xFFFFFFFF; bool _scissorOn; int _sx = -1, _sy = -1, _sw = -1, _sh = -1; bool _clipDirty = true; int _attrBase = int.MinValue; int _tw, _th;
     readonly HashSet<string> _warned = new();
 
-    public GlBackend(int w, int h, bool headless, string title = "Shepherd — Cult of the Lamb")
+    public GlBackend(int w, int h, bool headless, string title = null)
     {
         W = w; H = h; _headless = headless;
         _shep = ShepGl.On;
@@ -114,6 +114,8 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
                     if (name == "grab") Log.Warn($"[gl] grab program unavailable, BlendModes backdrop draws will be skipped: {e.Message}");
                     else if (name == LerpName) { _lerpTried = true; Log.Warn($"[k11] FALLBACK: the shader compiler rejected the LUT blend program ({why}) -- graded with the unblended LUTs (kit #10)"); }
                     else if (name == WcUiName) { GpuBootProgram(null); Log.Warn($"[k11] FALLBACK: the shader compiler rejected '{name}' ({why}) -- its panels are drawn as before (kit #10)"); }
+                    else if (name == K143Lit.Program) Log.Warn($"[k143] FALLBACK: the shader compiler rejected '{name}' ({why}) -- the lit draws are shaded on the CPU as in kit 14.2");
+                    else if (name == K142ModGrabName) Log.Warn($"[k142] FALLBACK: the shader compiler rejected '{name}' ({why}) -- MOD mesh draws stay on the blend unit (SHEPHERD_K142_MODGRAB acts as 0)");
                     else if (K13BootProgram(name, null)) Log.Warn($"[k13] FALLBACK: the shader compiler rejected '{name}' ({why}) -- refused as on its first use in kit #12 (its draws as kit #12's refusal)");
                     else (name is "lut" or "sprite+ADD" ? litFail : styFail).Add($"'{name}' ({why})");
                     continue;
@@ -121,6 +123,8 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
             }
             switch (name) { case "sprite": _sprite = p; break; case "sprite+SDF": _sdf = p; break; case "copy": _copy = p; break; case "stylizer": _sty1 = p; break; case "grab": _grab = p; break; case "lut": _lut = p; break; case "sprite+ADD": _add = p; break;
                 case LerpName: LerpReady(p); break; case WcUiName: GpuBootProgram(p); _wcBoot = p; break;   // kit #11 gpu2 (opt-in rows only)
+                case K142ModGrabName: _mgProg = p; break;   // kit 14.2 gpu (SHEPHERD_K142_MODGRAB)
+                case K143Lit.Program: LitGpuBuilt(p); break;   // kit 14.3 lit (SHEPHERD_K143_LITGPU)
                 default: if (!K13BootProgram(name, p)) _sty2 = p; break; }
         }
         if (litFail.Count > 0)
@@ -133,7 +137,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         if (styFail.Count > 0) { _sty1 = null; _sty2 = null; Log.Warn($"[gl] FALLBACK: the shader compiler rejected {string.Join(", ", styFail)} -- the Stylizer pass is off for this run"); }
         if (_k13PerspBoot) K13PerspBootDone();   // (kit #13 integration: the PERSP programs built with the boot set; after the lit path's verdict)
         _byId[PSprite] = _sprite; _byId[PSdf] = _sdf; _byId[PGrab] = _grab; _byId[PAdd] = _add;
-        var built = new[] { _sprite, _sdf, _copy, _sty1, _sty2, _grab, _lut, _add, _lerp, _wcBoot }.Concat(_k13Boot ?? Enumerable.Empty<Prog>()).Where(p => p != null).ToArray();
+        var built = new[] { _sprite, _sdf, _copy, _sty1, _sty2, _grab, _lut, _add, _lerp, _wcBoot }.Concat(_k13Boot ?? Enumerable.Empty<Prog>()).Append(_mgProg).Append(_litGpu).Where(p => p != null).ToArray();
         Log.Info($"[gl] {built.Length} programs {(cache?.State == GxpCache.Kind.Hit ? "loaded from the gxp cache and linked" : "compiled+linked")} in {sw.Elapsed.TotalMilliseconds:F1} ms ({string.Join(", ", built.Select(p => $"{p.Name} {p.CompileMs:F1}"))})");
         cache?.End();
         if (absent.Count > 0) Log.Info($"[gl] owner-local programs not built ({string.Join(", ", absent)}): no Shepherd.Engine.Derived shaders ({DerivedRender.Status})");
@@ -164,7 +168,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
             SDL_GL_SetAttribute(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_CORE); SDL_GL_SetAttribute(GL_CONTEXT_FLAGS, GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
         }
         else { SDL_GL_SetAttribute(GL_CONTEXT_MAJOR_VERSION, 2); SDL_GL_SetAttribute(GL_CONTEXT_MINOR_VERSION, 1); }
-        Window = SDL_CreateWindow(title, w, h, WINDOW_OPENGL | (headless ? WINDOW_HIDDEN : WINDOW_RESIZABLE));
+        Window = SDL_CreateWindow(title ?? Runtime.AppInfo.Title, w, h, WINDOW_OPENGL | (headless ? WINDOW_HIDDEN : WINDOW_RESIZABLE));
         if (Window == IntPtr.Zero) throw new Exception("SDL_CreateWindow(OPENGL): " + Error);
         Context = SDL_GL_CreateContext(Window);
         if (Context == IntPtr.Zero) throw new Exception("SDL_GL_CreateContext: " + Error);
@@ -193,6 +197,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         Log.Info($"[gl] host shepgl: {ShepGl.Status()} | float ABI probe {probe} ok");
         var missing = Gl.Load(n => ShepGl.Proc(n), core: false);
         Log.Info($"[gl] leaf state setters {(Gl.NoTrans ? "without" : "with")} the GC transition (SHEPHERD_GL_NOTRANS={Environment.GetEnvironmentVariable("SHEPHERD_GL_NOTRANS") ?? "unset"}; kit #5 R2, 0 = kit #4)");
+        Log.Info($"[k15] quick native calls: five more GL leaf setters (stencil function / operation / mask, colour mask, renderbuffer bind) {(Gl.NoTrans15 ? "without" : "with")} the GC transition; the physics pool-base read {(Shepherd.Engine.Physics.ShepPhys.K15NoTrans ? "without" : "with")} it (SHEPHERD_K15_NOTRANS={Environment.GetEnvironmentVariable("SHEPHERD_K15_NOTRANS") ?? "unset"}; 0 = kit 14.4)");
         return missing;
     }
 
@@ -222,7 +227,9 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         bool k13 = Environment.GetEnvironmentVariable("SHEPHERD_K13_BOOTSET") != "0" && Environment.GetEnvironmentVariable("SHEPHERD_K13_BOOTC") != "0";
         bool K13Looks = k13 && DerivedRender.K12Looks, K13Clip = k13 && K12Stencil.On;
         int nl = k13 && LooksBootSet ? K13LooksBoot(null, 0) : 0;   // (kit #13 integration, bootc x looks: looks' own programs with their rows on)
-        int n = Programs.Length + (K11Gpu.LutBlend ? 1 : 0) + (K11Gpu.WatercolorUi ? 1 : 0) + (K13Looks ? 3 : 0) + (K13Clip ? 1 : 0) + nl;
+        bool k142Mg = K142Gpu.ModGrab != K142Gpu.Mode.Off;   // kit 14.2 gpu: the MOD composite program (SHEPHERD_K142_MODGRAB=1 / 2; off: not in the set)
+        bool k143Lit = K143Lit.Gpu;   // kit 14.3 lit: the lit model's vertex program (SHEPHERD_K143_LITGPU=1; off, the default: not in the set)
+        int n = Programs.Length + (K11Gpu.LutBlend ? 1 : 0) + (K11Gpu.WatercolorUi ? 1 : 0) + (K13Looks ? 3 : 0) + (K13Clip ? 1 : 0) + nl + (k142Mg ? 1 : 0) + (k143Lit ? 1 : 0);
         if (n == Programs.Length) return Programs;
         var set = new (string name, string vs, string fs, string variant)[n]; Array.Copy(Programs, set, Programs.Length); int k = Programs.Length;
         if (K11Gpu.LutBlend) set[k++] = (LerpName, "post.vert", "lerp.frag", null);
@@ -230,6 +237,8 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         if (K13Looks) { set[k++] = ("k12-wc-sprite", "k12_ui.vert", "k12_wc_sprite.frag", null); set[k++] = ("k12-fx-polar", "k12_ui.vert", "k12_fx_polar.frag", null); set[k++] = ("k12-fx-vcolor", "k12_ui.vert", "k12_fx_vcolor.frag", null); }
         if (K13Clip) set[k++] = ("k12-clip", "sprite.vert", "k12clip.frag", null);
         if (nl > 0) k += K13LooksBoot(set, k);
+        if (k142Mg) set[k++] = (K142ModGrabName, "post.vert", "modgrab.frag", null);   // kit 14.2 gpu (Render/GlBackend.K142.cs)
+        if (k143Lit) set[k++] = (K143Lit.Program, K143Lit.VertexFile, "sprite.frag", "ADD");   // kit 14.3 lit (Render/GlBackend.K143.cs; the vertex file is owner-local: absent = not built)
         return set;
     }
     /// <summary>Device kit #13 integration (vita/notes/kit13-integration.md, bootc x looks): LOOKS' NEW PROGRAMS IN THE BOOT SET, the same rule as
@@ -249,6 +258,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         if (K13Looks.KeyArt) { Add("k13-follower", "k13_world.vert", "k13_follower.frag", null); Add("k13-doodle", "k13_world.vert", "k13_doodle.frag", null); }
         if (K13Looks.Logo) Add("k13-logo", "k12_ui.vert", "k13_logo.frag", null);
         if (K13Looks.Sdf) Add("sdf-exact", "sprite.vert", "k13_sdf.frag", "ADD");
+        if (K141Looks.Backdrop) Add("k141-wc-bg", "k141_wcbg.vert", "k141_wcbg.frag", null);   // kit 14.1 looks: the menus' backdrop (owner-local)
         return k - k0;
     }
     /// <summary>SHEPHERD_K13_LOOKS_BOOTSET: unset / 1 = looks' programs join the boot set with their rows on (the integration's default); 0 = looks'
@@ -270,7 +280,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         else if (name == "sprite+PERSP") { _k13PerspBoot = true; _persp = p; }   // (kit #13 integration: looks' programs in the boot set; K13PerspBootDone settles them)
         else if (name == "sprite+ADD+PERSP") { _k13PerspBoot = true; _addPersp = p; }
         else if (name == "sdf-exact") { _sdfxTried = true; _sdfx = p; }   // (refused: text drawn as before, as a first-use refusal)
-        else if (name is "k12-wc-sprite" or "k12-fx-polar" or "k12-fx-vcolor" or "k13-wc-world" or "k13-follower" or "k13-doodle" or "k13-logo")
+        else if (name is "k12-wc-sprite" or "k12-fx-polar" or "k12-fx-vcolor" or "k13-wc-world" or "k13-follower" or "k13-doodle" or "k13-logo" or "k141-wc-bg")
         {
             _gpuProgs ??= new List<Prog> { null }; _meshes ??= new List<MeshBuf>();
             if (p != null) { p.UP = new int[16]; for (int k = 0; k < 16; k++) p.UP[k] = Gl.UniformLoc(p.Id, "u_p" + k); }
@@ -468,7 +478,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         var e = Gl.Errors(); if (e.Length > 0) Warn("upload" + e, $"[gl] texture upload {w}x{h}:{e}");
         return (IntPtr)t.Id;   // sdf atlases are uploaded raw: the SDF program applies the curve
     }
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
     /// <summary>Kit #8 (IVideoTexture, Runtime/K8Video.cs): an RGBA texture made with no data (the GL calls of an upload, data NULL), its memory
     /// handed out for the hardware decoder to write into (shepgl_tex_data on the Vita host; zero elsewhere: no video).</summary>
     public IntPtr CreateVideoTexture(int w, int h, out IntPtr data)
@@ -520,6 +530,9 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         Gl.TexParameteri(Gl.TEXTURE_2D, Gl.TEXTURE_WRAP_S, Gl.CLAMP_TO_EDGE);
         Gl.TexParameteri(Gl.TEXTURE_2D, Gl.TEXTURE_WRAP_T, Gl.CLAMP_TO_EDGE);
         int size = (w + 3) / 4 * ((h + 3) / 4) * bb;
+#if !SHEPHERD_EBOOT
+        if (K143Xfer.Model != 0) blocks = K143Xfer.ModelUpload(w, h, unityFormat, blocks, size, id);   // kit 14.3 pics (test only, not in the eboot): vitaGL's data pool + the transfer unit's rule
+#endif
         Gl.CompressedTexImage2D(Gl.TEXTURE_2D, 0, DxtBlocks.GlFormat(unityFormat), w, h, 0, size, blocks);
         var e = Gl.Errors();
         if (e.Length > 0) { Warn("dxt" + e, $"[gl] compressed upload {w}x{h} fmt {unityFormat}:{e} -> RGBA fallback"); Gl.DeleteTextures(1, &id); _curTex = null; return IntPtr.Zero; }
@@ -537,6 +550,17 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         var top = string.Join(", ", _tex.Values.Where(t => !t.Compressed && !t.Alpha8 && t != _white && t != _main[0] && t != _main[1]).OrderByDescending(t => t.Bytes).Take(4).Select(t => $"{t.W}x{t.H}{(t.Baked ? " sdf-baked" : "")}"));
         return $"resident textures: {nr} RGBA8 = {rgba / 1048576.0:F1} MiB (largest {top}), {na} SDF alpha8 = {a8 / 1048576.0:F1} MiB, {nd} DXT = {dxt / 1048576.0:F1} MiB ({nt} extra targets); main targets 2 x {W * H * 4 / 1048576.0:F1} MiB; uploaded since start: {TotalUploads} textures, {TotalUploadBytes / 1048576.0:F1} MiB ({CompressedUploads} compressed, {CompressedBytes / 1048576.0:F1} MiB)";
     }
+    /// <summary>Kit 14.1 texmem (K141TexMem): a texture's GPU bytes as this backend counts them (0: not one of its textures).</summary>
+    public long K141Bytes(IntPtr tex) => tex != IntPtr.Zero && _tex.TryGetValue((uint)tex, out var t) ? t.Bytes : 0;
+    /// <summary>Kit 14.1 texmem, the census: every texture this backend holds but the two main targets -- id, size, bytes, kind (0 RGBA8, 1 alpha8,
+    /// 2 compressed, 3 render target) and the backend frame it was last drawn in (-1: never). Read only.</summary>
+    public void K141Textures(List<K141TexMem.TexRow> into)
+    {
+        foreach (var t in _tex.Values)
+            if (t != _main[0] && t != _main[1]) into.Add(new K141TexMem.TexRow { Id = t.Id, W = t.W, H = t.H, Bytes = t.Bytes, Kind = t.Fbo != 0 ? 3 : t.Compressed ? 2 : t.Alpha8 ? 1 : 0, Seen = t.FrameSeen });
+    }
+    /// <summary>Kit 14.1 texmem: this backend's frame counter (the census's "last drawn" frames are in it).</summary>
+    public int K141Frame => _frame;
     static byte[] Half(byte[] src, int w, int h, out int nw, out int nh)
     {
         nw = Math.Max(1, w / 2); nh = Math.Max(1, h / 2); var dst = new byte[nw * nh * 4];
@@ -648,7 +672,8 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         if (_add == null) DrawCore(texH, blend, false, v, idx, default); else DrawCore(texH, blend, false, v, idx, add);
     }
     /// <summary>(kit #13 looks: <paramref name="pprog"/> = PPersp / PAddPersp -- <paramref name="add"/> then carries the folded w stream; 0 = as before)</summary>
-    void DrawCore(IntPtr texH, uint blend, bool sdf, Span<Vertex> v, Span<int> idx, Span<FColor> add, byte pprog = 0)
+    /// <summary>(kit 14.3 lit: <paramref name="pprog"/> = PLitGpu with <paramref name="tail"/> = the draw's uniforms -- a batch takes only draws whose tails are equal)</summary>
+    void DrawCore(IntPtr texH, uint blend, bool sdf, Span<Vertex> v, Span<int> idx, Span<FColor> add, byte pprog = 0, Span<FColor> tail = default)
     {
         if (v.Length == 0 || idx.Length == 0 || idx.Length % 3 != 0) return;       // SDL_RenderGeometry refuses these too
         Tex t = null;
@@ -678,15 +703,18 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         {
             ref var last = ref _b[_nb - 1];
             var why = last.Base != _chunkBase ? BreakReason.Chunk : last.Tex != bt ? BreakReason.Texture : last.Blend != bl ? BreakReason.Blend : last.Prog != prog ? BreakReason.Shader
-                : last.Wrap != wrap ? BreakReason.Wrap : last.ClipOn != view.ClipOn || (view.ClipOn && (last.Cx != view.Cx || last.Cy != view.Cy || last.Cw != view.Cw || last.Ch != view.Ch)) ? BreakReason.Clip : BreakReason.Count;
-            if (why == BreakReason.Count) { last.Ni += idx.Length; merged = true; }
+                : last.Wrap != wrap ? BreakReason.Wrap : last.ClipOn != view.ClipOn || (view.ClipOn && (last.Cx != view.Cx || last.Cy != view.Cy || last.Cw != view.Cw || last.Ch != view.Ch)) ? BreakReason.Clip
+                : prog == PLitGpu && !LitTailSame(last.U, tail) ? BreakReason.Shader : BreakReason.Count;   // (kit 14.3 lit: the lit program's uniforms)
+            if (why == BreakReason.Count) { if (!K142On) last.Ni += idx.Length; merged = true; }
             else _cur.Breaks[(int)why]++;
         }
         else _cur.Breaks[(int)BreakReason.First]++;
-        if (!merged)
+        if (K142On && prog == PLitGpu) LitGpuQueue(bt, bl, wrap, view, idx.Length, tail);   // kit 14.3 lit: its own queue step under canvas batching (the last batch or a new one)
+        else if (K142On) K142Queue(bt, bl, prog, wrap, view, v, idx.Length);   // kit 14.2 menu: canvas batching (Render/GlBackend.K142.cs; off: the merge above, as before)
+        else if (!merged)
         {
             if (_nb == _b.Length) Array.Resize(ref _b, _b.Length * 2);
-            _b[_nb++] = new Batch { Tex = bt, Blend = bl, Prog = prog, Wrap = wrap, ClipOn = view.ClipOn, Cx = view.Cx, Cy = view.Cy, Cw = view.Cw, Ch = view.Ch, Base = _chunkBase, I0 = _ni, Ni = idx.Length };
+            _b[_nb++] = new Batch { Tex = bt, Blend = bl, Prog = prog, Wrap = wrap, ClipOn = view.ClipOn, Cx = view.Cx, Cy = view.Cy, Cw = view.Cw, Ch = view.Ch, Base = _chunkBase, I0 = _ni, Ni = idx.Length, U = prog == PLitGpu ? LitTailPut(tail) : 0 };
         }
         bt.UseGen = _gen;
         if (hasAdd)
@@ -865,7 +893,8 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
     {
         if (_kOn && (_kMatching || _nb > 0 || _npb > 0)) K12Break();   // kit #12 menusa (UIREPLAY): a flush inside the UI pass queues the recording's draws so far first and stops the recording (its offsets end here)
         if (_npb > 0) ProjFlush();   // kit #11 gpu1: GPU-projected batches pending (only one kind is ever pending: draw order)
-        if (_nb == 0) { _nv = _ni = _chunkBase = 0; return; }
+        if (_nb == 0) { _nv = _ni = _chunkBase = 0; _kns = 0; return; }
+        K142LastFlushBatches = _nb; if (_kns > 0) K142Repack();   // kit 14.2 menu: draws that joined an earlier batch -- every batch's indices together again (off: never)
         _cur.Flushes++; _cur.VertexBytes += (long)_nv * Stride + _ni * 2L;
         uint vb = _vbo[_ring], ib = _ibo[_ring]; _ring = (_ring + 1) % Ring;
         Gl.BindBuffer(Gl.ARRAY_BUFFER, vb);
@@ -898,6 +927,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
                 Gl.ActiveTexture(Gl.TEXTURE0 + 1); Gl.BindTexture(Gl.TEXTURE_2D, _grabTex.Id); Gl.ActiveTexture(Gl.TEXTURE0);
                 U4(_grab, _grab.UMode, ShaderPolicy.GrabMode(b.Blend), ShaderPolicy.GrabAdds(b.Blend) ? 1f : 0f, 0f, 0f);
             }
+            if (b.Prog == PLitGpu) LitTailSend(b.U);   // kit 14.3 lit: this batch's uniforms (u_p0 ..)
             if (b.Base != _attrBase) Attribs(b.Base);
             if (b.Prog == PAdd || b.Prog >= PPersp)
             {   // attribute 3 = this flush's added-colour stream from the batch's base vertex (kit #13 looks: the PERSP programs' w stream too)
@@ -907,7 +937,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
             else if (_addOn && _addBase != int.MinValue) { Gl.VertexAttribPointer(3, 4, Gl.FLOAT, 0, Stride, (void*)((nint)b.Base * Stride + 8)); _addBase = int.MinValue; }
             Gl.DrawElements(Gl.TRIANGLES, b.Ni, Gl.UNSIGNED_SHORT, (void*)((nint)b.I0 * 2));
         }
-        _vaValid = 0; _vaUsed = false;
+        _vaValid = 0; _vaUsed = false; _nlu = 0;
         _cur.DrawsOut += _nb; _cur.Batches += _nb;
         _nb = 0; _nv = _ni = _chunkBase = 0; _gen++;
     }
@@ -920,11 +950,97 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
     // entry points the Vita host binds are used (Uniform4f per uniform: no Uniform4fv there).
     // (the state is made on the first GpuProgram call: nothing is allocated, and no generic type is instantiated, in a run that never asks
     //  -- the menus; a Dictionary keyed by float[] built with the backend cost ~0.3 MiB of newlib at boot in the runtime's metadata, VLX)
-    sealed class MeshBuf { public float[] Data; public uint Vbo; public long Bytes; }
+    sealed class MeshBuf { public float[] Data; public uint Vbo; public long Bytes; public MeshBuf Next; public int Hash, FreedAt; public long Seq; }
     List<MeshBuf> _meshes;   // a handful (the intro: one sphere mesh): looked up by reference
     List<Prog> _gpuProgs;    // [0] = null: id 0 = not available
     uint _seqIbo; int _seqLen;
-    MeshBuf FindMesh(float[] data) { foreach (var m in _meshes) if (ReferenceEquals(m.Data, data)) return m; return null; }
+    // kit 14.1 render (SHEPHERD_K141_MESHTABLE, Render/K141Render.cs): the meshes in a table keyed by the array's identity (chained buckets, a
+    // power of two, grown at two meshes a bucket: no linear list); the same GL calls in the same order as the list (a miss: glGenBuffers,
+    // glBindBuffer, glBufferData; a release: glDeleteBuffers). Opt-in on top (SHEPHERD_K141_MESHKEEP=1): a freed mesh's buffer object kept for
+    // the next new mesh -- the menu's crowd batches change while its camera moves, and each change is a glDeleteBuffers + glGenBuffers. A kept
+    // buffer gets the next mesh's data with glBufferData as a new one would (the ring buffers are re-specified the same way at every flush); one
+    // not taken within MeshKeepFrames frames is deleted (its storage is not held). That changes the GL call record (fewer buffer calls, other
+    // names), so it is not a default. Made at the first static-mesh draw. Off: the list, exactly as before.
+    MeshBuf[] _mtab; int _mtabN;            // the buckets, the meshes in them
+    MeshBuf _mkept; int _mkeptN;            // freed meshes' buffers, newest first
+    long _mseq;                             // (a mesh's place in the order the list would hold it: Dispose deletes in that order)
+    const int MeshKeepMax = 32, MeshKeepFrames = 8;
+    MeshBuf FindMeshT(float[] data)
+    {
+        long t0 = Diag.GpuMeshStats.Timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0; int k = 0;
+        int h = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(data);
+        var m = _mtab[h & (_mtab.Length - 1)];
+        while (m != null) { k++; if (ReferenceEquals(m.Data, data)) break; m = m.Next; }
+        if (Diag.GpuMeshStats.On) { Diag.GpuMeshStats.Lookups++; Diag.GpuMeshStats.Scanned += k; if (t0 != 0) Diag.GpuMeshStats.Ticks += System.Diagnostics.Stopwatch.GetTimestamp() - t0; }
+        return m;
+    }
+    /// <summary>A new mesh's record: a kept buffer object (its data is re-specified by the caller's glBufferData) or a new one.</summary>
+    MeshBuf AddMeshT(float[] data)
+    {
+        MeshBuf mb = _mkept;   // (null unless SHEPHERD_K141_MESHKEEP=1 kept one)
+        if (mb != null) { _mkept = mb.Next; _mkeptN--; if (Diag.GpuMeshStats.On) Diag.GpuMeshStats.Updated++; }
+        else { uint b; Gl.GenBuffers(1, &b); mb = new MeshBuf { Vbo = b }; if (Diag.GpuMeshStats.On) Diag.GpuMeshStats.Made++; }
+        mb.Data = data; mb.Bytes = (long)data.Length * 4; mb.Hash = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(data); mb.Seq = _mseq++;
+        if (_mtabN >= _mtab.Length * 2)
+        {   // grow: every mesh re-chained into twice the buckets
+            var old = _mtab; _mtab = new MeshBuf[old.Length * 2];
+            foreach (var head in old) for (var x = head; x != null;) { var nx = x.Next; int j = x.Hash & (_mtab.Length - 1); x.Next = _mtab[j]; _mtab[j] = x; x = nx; }
+        }
+        int i = mb.Hash & (_mtab.Length - 1); mb.Next = _mtab[i]; _mtab[i] = mb; _mtabN++;
+        if (Diag.GpuMeshStats.On) { Diag.GpuMeshStats.Live = _mtabN; if (_mtabN > Diag.GpuMeshStats.Max) Diag.GpuMeshStats.Max = _mtabN; }
+        return mb;
+    }
+    void ReleaseMeshT(float[] data)
+    {
+        int i = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(data) & (_mtab.Length - 1);
+        MeshBuf prev = null, m = _mtab[i];
+        while (m != null && !ReferenceEquals(m.Data, data)) { prev = m; m = m.Next; }
+        if (m == null) return;
+        if (prev == null) _mtab[i] = m.Next; else prev.Next = m.Next;
+        _mtabN--; m.Data = null;
+        if (K141Render.MeshKeep && _mkeptN < MeshKeepMax) { m.FreedAt = _frame; m.Next = _mkept; _mkept = m; _mkeptN++; }
+        else { uint b = m.Vbo; Gl.DeleteBuffers(1, &b); m.Next = null; if (Diag.GpuMeshStats.On) Diag.GpuMeshStats.Freed++; }
+        if (Diag.GpuMeshStats.On) Diag.GpuMeshStats.Live = _mtabN;
+    }
+    /// <summary>End of frame: the kept buffers not taken for MeshKeepFrames frames are deleted (the list is newest first: the first old one
+    /// and everything after it).</summary>
+    void TrimKeptMeshes()
+    {
+        MeshBuf prev = null, m = _mkept;
+        while (m != null && _frame - m.FreedAt <= MeshKeepFrames) { prev = m; m = m.Next; }
+        if (m == null) return;
+        if (prev == null) _mkept = null; else prev.Next = null;
+        while (m != null) { var nx = m.Next; uint b = m.Vbo; Gl.DeleteBuffers(1, &b); m.Next = null; _mkeptN--; if (Diag.GpuMeshStats.On) Diag.GpuMeshStats.Freed++; m = nx; }
+    }
+    /// <summary>Kit 14.1 render: the table's buffers deleted at the end in the order the list held them (made first, first: the GL call record of
+    /// the session's last frame is the list's), then the kept ones. (Once: a few dozen meshes, a selection by Seq; no generic sort.)</summary>
+    void DisposeMeshTable()
+    {
+        long last = -1;
+        while (true)
+        {
+            MeshBuf best = null;
+            foreach (var head in _mtab) for (var x = head; x != null; x = x.Next) if (x.Seq > last && (best == null || x.Seq < best.Seq)) best = x;
+            if (best == null) break;
+            last = best.Seq; uint b = best.Vbo; Gl.DeleteBuffers(1, &b);
+        }
+        for (var x = _mkept; x != null; x = x.Next) { uint b = x.Vbo; Gl.DeleteBuffers(1, &b); }
+    }
+    MeshBuf FindMesh(float[] data)
+    {
+        if (Diag.GpuMeshStats.On) return FindMeshCounted(data);
+        foreach (var m in _meshes) if (ReferenceEquals(m.Data, data)) return m; return null;
+    }
+    /// <summary>Kit 14.1 render (profiler on): FindMesh counted -- the lookup, the entries walked, its time (SHEPHERD_K7_PROF=time).</summary>
+    MeshBuf FindMeshCounted(float[] data)
+    {
+        long t0 = Diag.GpuMeshStats.Timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        MeshBuf r = null; int k = 0;
+        foreach (var m in _meshes) { k++; if (ReferenceEquals(m.Data, data)) { r = m; break; } }
+        Diag.GpuMeshStats.Lookups++; Diag.GpuMeshStats.Scanned += k;
+        if (t0 != 0) Diag.GpuMeshStats.Ticks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+        return r;
+    }
     public int GpuProgram(string name, string vertexFile, string fragmentFile) => GpuProgramV(name, vertexFile, fragmentFile, null);
     /// <summary>(kit #13 looks: with a shader variant -- the GPU projection's PERSP program)</summary>
     int GpuProgramV(string name, string vertexFile, string fragmentFile, string variant)
@@ -975,15 +1091,29 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         var p = _gpuProgs[program];
         Flush();
         if (_target == null) BindTarget(_main[_final]);
+        // kit 14.2 gpu (SHEPHERD_K142_MODGRAB, Render/GlBackend.K142.cs): a MOD draw through the grab path -- drawn with no blend into a copy target,
+        // multiplied into the frame by ModGrabEnd (off, or another blend: never asked)
+        bool mg = blend == BLENDMODE_MOD && t != null && K142Gpu.ModGrab != K142Gpu.Mode.Off && _mgProg != null && ModGrabRoute(p, program, data, stride, first, count, uniforms, texH, x1, x2, wrap);
         var view = _view; var bt = t ?? _white;
         _cur.DrawsIn++; _cur.Tris += count / 3; _cur.Breaks[(int)BreakReason.Shader]++;
-        var mb = FindMesh(data);
-        if (mb == null)
+        if (_mtab == null && K141Render.MeshTable) _mtab = new MeshBuf[16];   // (kit 14.1 render: at the first static-mesh draw)
+        var mb = _mtab != null ? FindMeshT(data) : FindMesh(data);
+        if (mb != null) { }
+        else if (_mtab != null)
+        {   // kit 14.1 render: the table + a kept buffer object (the same upload as below)
+            mb = AddMeshT(data);
+            Gl.BindBuffer(Gl.ARRAY_BUFFER, mb.Vbo); fixed (float* pd = data) Gl.BufferData(Gl.ARRAY_BUFFER, (nint)data.Length * 4, pd, Gl.STATIC_DRAW);
+            _cur.Uploads++; _cur.UploadBytes += mb.Bytes; _cur.VertexBytes += mb.Bytes;
+            if (Diag.GpuMeshStats.On) Diag.GpuMeshStats.Bytes += mb.Bytes;
+        }
+        else
         {
             uint b; Gl.GenBuffers(1, &b); mb = new MeshBuf { Data = data, Vbo = b, Bytes = (long)data.Length * 4 }; _meshes.Add(mb);
             Gl.BindBuffer(Gl.ARRAY_BUFFER, b); fixed (float* pd = data) Gl.BufferData(Gl.ARRAY_BUFFER, (nint)data.Length * 4, pd, Gl.STATIC_DRAW);
             _cur.Uploads++; _cur.UploadBytes += mb.Bytes; _cur.VertexBytes += mb.Bytes;
+            if (Diag.GpuMeshStats.On) { Diag.GpuMeshStats.Made++; Diag.GpuMeshStats.Bytes += mb.Bytes; Diag.GpuMeshStats.Live = _meshes.Count; if (_meshes.Count > Diag.GpuMeshStats.Max) Diag.GpuMeshStats.Max = _meshes.Count; }
         }
+        if (Diag.GpuMeshStats.On) Diag.GpuMeshStats.Draws++;
         if (_seqLen < count)
         {
             int n = Math.Max(count, Math.Min(65535, Math.Max(4096, _seqLen * 2)));
@@ -993,6 +1123,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
             _seqLen = n;
         }
         UseProg(p);
+        if (_mgInTest) { U4(p, p.UXform, 2f / _tw, 2f / _th, -1f - 2f * _mgWx / _tw, -1f - 2f * _mgWy / _th); p.Tw = p.Th = -3; }   // kit 14.2 gpu: the self-test's window of the draw (its box width x 8 rows)
         for (int k = 0; k < uniforms.Length && k < p.UP.Length; k++) if (p.UP[k] >= 0) { var u = uniforms[k]; U4(p, p.UP[k], u.r, u.g, u.b, u.a); }
         if (bt.FrameSeen != _frame) { bt.FrameSeen = _frame; _cur.Textures++; }
         if (x1 != null && !p.TexUnits)
@@ -1012,7 +1143,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         BindTex0(bt);
         if (x1 != null) SetWrap(bt, (wrap & 1) != 0);
         else if (bt.Wrap != 0) { Gl.TexParameteri(Gl.TEXTURE_2D, Gl.TEXTURE_WRAP_S, Gl.CLAMP_TO_EDGE); Gl.TexParameteri(Gl.TEXTURE_2D, Gl.TEXTURE_WRAP_T, Gl.CLAMP_TO_EDGE); bt.Wrap = 0; }
-        SetBlend(t == null ? DrawBlendUntextured : blend);
+        SetBlend(mg ? BLENDMODE_NONE : t == null ? DrawBlendUntextured : blend);   // (kit 14.2 gpu: the grab path draws the mesh's own output, no blend)
         SetClip(view.ClipOn, view.Cx, view.Cy, view.Cw, view.Ch);
         Gl.BindBuffer(Gl.ARRAY_BUFFER, mb.Vbo);
         int na = stride / 4, sb = stride * 4; byte* o = (byte*)((nint)first * sb);
@@ -1025,14 +1156,17 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
         Gl.BindBuffer(Gl.ELEMENT_ARRAY_BUFFER, _seqIbo);
         Gl.DrawElements(Gl.TRIANGLES, count, Gl.UNSIGNED_SHORT, null);
         _attrBase = int.MinValue; _addBase = int.MinValue;   // the next Flush binds its own buffers and re-points every attribute
+        if (mg) ModGrabEnd();   // kit 14.2 gpu: back on the draw's target, the box multiplied by the program
         bt.UseGen = _gen; _cur.DrawsOut++; _cur.Batches++;
         GpuMeshDraws++;
     }
     public long GpuMeshDraws;
     public void ReleaseGpuMesh(float[] data)
     {
+        if (K141Render.MeshTable) { if (data != null && _mtab != null) ReleaseMeshT(data); return; }   // kit 14.1 render (SHEPHERD_K141_MESHTABLE)
         var mb = data == null || _meshes == null ? null : FindMesh(data); if (mb == null) return;
         _meshes.Remove(mb); uint b = mb.Vbo; Gl.DeleteBuffers(1, &b);
+        if (Diag.GpuMeshStats.On) { Diag.GpuMeshStats.Freed++; Diag.GpuMeshStats.Live = _meshes.Count; }
     }
 
     // ---------------- kit #11 gpu1: the world pass's projection on the GPU (IK11Proj, SHEPHERD_K11_GPUPROJ=1) ----------------
@@ -1382,9 +1516,14 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
     public void EndFrame()
     {
         Flush(); _cur.CopyTo(Stats); if (K11World.Any) K11World.AddBackend(_cur); _cur.Reset(); _frame++;
+#if !SHEPHERD_EBOOT
+        if (K143Xfer.Model != 0) K143Xfer.ModelSwap();   // kit 14.3 pics (test only, not in the eboot): the frame's end = vitaGL's swap (the next data pool slice; a headless Mac run presents nothing)
+#endif
         if (_held != null) FreeHeld(false);   // kit #13 fix
+        if (_mkept != null) TrimKeptMeshes();   // kit 14.1 render (SHEPHERD_K141_MESHTABLE)
         if (K11Gpu.PassLog) PassLog();
         // polish round 2: the backdrop copy target is freed after 120 frames without a grab draw (the menu has one, on the frame it lands)
+        if (_mgDst != null || _mgOpen) ModGrabIdle();   // kit 14.2 gpu (SHEPHERD_K142_MODGRAB): its two targets 60 frames after their last use; the counts when MOD draws stop
         if (_grabTex != null && _frame - _grabFrame > 120) { uint id = _grabTex.Id, f = _grabTex.Fbo; Gl.DeleteTextures(1, &id); Gl.DeleteFramebuffers(1, &f); _tex.Remove(id); _kEpoch++; if (_curTex == _grabTex) _curTex = null; _grabTex = null; }
     }
     int _grabFrame;
@@ -1490,6 +1629,7 @@ public sealed unsafe partial class GlBackend : IRenderBackend, ICompressedUpload
             fixed (uint* pv = _vbo) Gl.DeleteBuffers(Ring, pv);
             fixed (uint* pi = _ibo) Gl.DeleteBuffers(Ring, pi);
             if (_meshes != null) foreach (var mb in _meshes) { uint b = mb.Vbo; Gl.DeleteBuffers(1, &b); }   // kit #6 gpulight
+            if (_mtab != null) DisposeMeshTable();   // kit 14.1 render
             if (_seqIbo != 0) { uint b = _seqIbo; Gl.DeleteBuffers(1, &b); }
             if (!_shep) DisposeSdl();   // shepgl: the context belongs to the native host
         }

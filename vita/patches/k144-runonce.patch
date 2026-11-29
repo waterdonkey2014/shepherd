@@ -1,0 +1,840 @@
+SHEPHERD-VITA kit 14.4, track runonce (vita/notes/kit14-4-runonce.md): RUN-ONCE INTERPRETER CODE LET GO AFTER THE LOAD. The interpreter turns a
+method's IL into its own code at the first call and kept it for the life of the process; much of it runs only while something loads. With the row on
+(mono_shepherd_k144_init, the host's: vita/shepherd/k144_runonce.inc.c) a method's FIRST-TIER code is a block with a 24-byte header (K144Hdr),
+bump-allocated in the row's own 16 KiB slabs ("the nursery") instead of memory-manager memory, on one list. mono_shepherd_k144_sweep (the host
+calls it at a quiet heartbeat) stops the world and judges every block that has been through a sweep before and that no thread's interpreter value
+stack, frame data stack, C stack or saved registers holds (its InterpMethod, or any address inside the block: read word by word, as the collector
+reads them): NOT ENTERED since that sweep (the tiering counter every first-tier entry bumps did not move) -> let go: transformed back to FALSE,
+code NULL, the two malloc'd offset tables freed -- every way into a method reads `transformed` first (method_entry, MINT_JMP, the tiering entry,
+the compile entries), so the next call transforms it again from its IL, the path a first call takes, and that code is then kept for the process
+(k144_again); ENTERED -> the code (position-independent) is copied into kept memory with a copy of its MonoJitInfo whose code addresses follow,
+and the method points at the copies. Either way the block leaves its slab; a slab with no block left goes back to newlib whole. Never touched: the
+optimized tier's code (the baseline JIT's entry points live only there), dynamic methods, InterpMethod records, data items, clauses. Two bits join
+InterpMethod's existing bit-field word: no offset or size changes (the JIT stencil table regenerates byte for byte). Row off (the default of a
+runtime the host does not configure): the allocations are kit 14.3's; only the counters run. Applied LAST in SHEPHERD_K10_PATCHES (after
+k143-ilbody.patch), before every JIT patch. Test switches: mono_shepherd_k144_init (2) (a method may be let go again and again), sweep flags 1 / 2
+(let go / move everything nothing holds), mono_shepherd_k144_poison, mono_shepherd_k144_negctl, mono_shepherd_k144_nokept (1 / 2: newlib's refusal
+of the kept chunk / of all kept memory, forced). Verify round (14 Nov): the kept memory is one malloc chunk a sweep; when newlib refuses it, each block
+to move gets a chunk of its own, and a block that cannot have even that is let go instead (no judged block stays in its slab for want of memory;
+the offset tables are freed with the world stopped when their list is refused); every sweep reports where its time went (the stop = the GC lock +
+every thread to a safepoint, and of it the collections it waited for; the lists, the stacks, the moves, the restart) and any memory refused
+(out[0..23]; the counters mono_shepherd_k144_kept_short / _kept_each / _kept_letgo / _tabs_inplace / _lists_short).
+
+diff --git a/src/mono/mono/mini/interp/interp-internals.h b/src/mono/mono/mini/interp/interp-internals.h
+index c9a4935..471a485 100644
+--- a/src/mono/mono/mini/interp/interp-internals.h
++++ b/src/mono/mono/mini/interp/interp-internals.h
+@@ -192,6 +192,11 @@ struct InterpMethod {
+ 	// If set, this method is MulticastDelegate.Invoke
+ 	unsigned int is_invoke : 1;
+ 	unsigned int is_verbose : 1;
++#ifdef HOST_VITA
++	/* SHEPHERD-VITA kit 14.4, track runonce (vita/patches/k144-runonce.patch; bits of the same word: no offset or size changes): */
++	unsigned int k144_code : 1;    /* code is a K144 block (malloc; a K144Hdr right before it), not memory-manager memory */
++	unsigned int k144_again : 1;   /* this method was let go once and transformed again: its code is kept for the process */
++#endif
+ #if HOST_BROWSER
+ 	unsigned int contains_traces : 1;
+ 	guint16 *backward_branch_offsets;
+@@ -236,6 +241,44 @@ typedef struct {
+ } FrameDataAllocator;
+ 
+ 
++#ifdef HOST_VITA
++/* SHEPHERD-VITA kit 14.4, track runonce (vita/notes/kit14-4-runonce.md; code in interp.c's last section): run-once code let go after the load.
++ * With the row on, a method's FIRST-TIER code (never the optimized tier's; never a dynamic method's) is a block with this header in front of
++ * it, bump-allocated in the row's own slabs ("the nursery") instead of memory-manager memory, on one list. A sweep (the host calls it at a
++ * quiet moment; the world is stopped) judges every block that has been through a sweep before and that no thread's interpreter frame, value
++ * stack or C stack holds: not entered since that sweep (the tier's own entry counter did not move) -> let go: transformed back to FALSE, so
++ * the next call transforms the method again from its IL, the path a first call takes; entered -> its code is copied into kept memory and
++ * the method points at the copy. Either way the block leaves its slab, and a slab with no block left goes back to newlib whole. */
++typedef struct K144Hdr K144Hdr;
++typedef struct K144Slab K144Slab;
++struct K144Slab {
++	K144Slab *next;
++	guint32 size, pos;     /* the slab's bytes; the next free byte */
++	gint32 live;           /* blocks handed out and not yet let go, moved or discarded */
++	guint32 big;           /* a slab made for one large block */
++};
++struct K144Hdr {
++	K144Hdr *next;
++	InterpMethod *owner;
++	K144Slab *slab;
++	gint32 snap;           /* owner->entry_count at the sweep before */
++	guint32 bytes : 28;    /* the code's size */
++	guint32 armed : 1;     /* snap is valid (the block has been through a sweep) */
++	guint32 mark : 2;      /* this sweep: 1 = to let go, 2 = to move, unless a stack holds it (then 0) */
++	guint32 room;          /* the bytes reserved after the header (the estimate, cut to the code when the block was the slab's last) */
++};
++extern int mono_shepherd_k144_on;
++extern unsigned mono_shepherd_k144_min_bytes;
++extern volatile gint32 mono_shepherd_k144_again_us;
++K144Hdr *mono_shepherd_k144_alloc (guint bytes);
++void mono_shepherd_k144_trim (K144Hdr *h, guint used);
++void mono_shepherd_k144_discard (K144Hdr *h);
++void mono_shepherd_k144_register (InterpMethod *imethod);
++void mono_shepherd_k144_count_code (InterpMethod *imethod, guint bytes, gboolean k144, gboolean again);
++extern int mono_shepherd_k144_deep;
++void mono_shepherd_k144_deep_tick (InterpMethod *imethod);
++#endif
++
+ /* Arguments that are passed when invoking only a finally/filter clause from the frame */
+ typedef struct FrameClauseArgs FrameClauseArgs;
+ 
+diff --git a/src/mono/mono/mini/interp/interp.c b/src/mono/mono/mini/interp/interp.c
+index 9da0dbe..c181a3a 100644
+--- a/src/mono/mono/mini/interp/interp.c
++++ b/src/mono/mono/mini/interp/interp.c
+@@ -9256,3 +9256,624 @@ mono_jiterp_get_opcode_info (int opcode, int type)
+ }
+ 
+ #endif
++
++#ifdef HOST_VITA
++/* ---------------------------------------------------------------------------------------------------------------------------------------
++ * SHEPHERD-VITA kit 14.4, track runonce (vita/notes/kit14-4-runonce.md, vita/patches/k144-runonce.patch; host: vita/shepherd/k144_runonce.inc.c).
++ * Run-once code let go after the load. The K144Hdr comment in interp-internals.h says what a block is; this is the nursery, the list and
++ * the sweep.
++ *
++ * What can be given back: a method's first-tier code (a block in the nursery with the row on) and its two offset tables (malloc chunks
++ * since upstream). Not its InterpMethod, data items, clauses or MonoJitInfo (memory-manager memory; callers' data items, vtables, delegates
++ * and function descriptors point at the InterpMethod, which never moves), not the optimized tier's code (it has no entry counter, and the
++ * baseline JIT's traces point into it), not a dynamic method's (it has its own pool and its own free).
++ *
++ * The safety rule, checked with the world stopped (every other managed thread at a safepoint or in a native call):
++ *   1. a method is entered only through method_entry / the MINT_JMP check / the tiering entry / the public compile entries; each reads
++ *      `transformed` first and transforms when it is FALSE, then reads imethod->code; between those reads and the frame holding the
++ *      InterpMethod there is no safepoint;
++ *   2. so code can only still be run or returned into by a FRAME that exists now: an InterpFrame (on a thread's C stack or its frame data
++ *      stack) holds the InterpMethod, and return addresses of finally handlers sit in the frame's locals on the interpreter value stack.
++ *      The sweep reads all three areas of every thread, plus its saved registers, word by word (conservatively, as the collector does) and
++ *      leaves alone any block whose InterpMethod, or any address inside whose block, appears there. Vtable slots, delegates, data items,
++ *      function descriptors and entry trampolines hold the InterpMethod, never the code: they go through rule 1.
++ * A block nothing holds is LET GO when its method's entry counter (every first-tier entry counts: MINT_TIER_ENTER_METHOD) did not move
++ * between two sweeps: transformed = FALSE, code = NULL, the offset tables freed, k144_again set (the code of a method that comes back stays
++ * for the process: it is not run-once). It is MOVED when the counter did move: the code (position-independent: every branch, handler and
++ * switch target in it is an offset) is copied into kept memory, with a copy of its MonoJitInfo whose code addresses follow (the old
++ * MonoJitInfo stays as it was: an exception object made earlier may still name it with an address in the old code, and only subtracts).
++ * Kept memory is one malloc chunk a sweep; when newlib refuses it, each block to move gets a chunk of its own, and a block that cannot have
++ * even that is let go instead -- a judged block never stays in its slab for want of memory (verify round). Each sweep reports where its time
++ * went (the stop, of it the collections it waited for, the lists, the stacks, the moves, the restart) and any memory refused (K144_OUT_N).
++ * mono_shepherd_k144_on: 0 off (the host's, through mono_shepherd_k144_init, before the first transform), 1 on, 2 test (a method may be
++ * let go again and again). */
++#include <mono/utils/mono-time.h>   /* (mono_100ns_ticks: the sweep's own clock, verify round) */
++int mono_shepherd_k144_on;
++unsigned mono_shepherd_k144_min_bytes = 32;
++int mono_shepherd_k144_poison;   /* test: a block's code is overwritten with an invalid opcode as it is let go or moved */
++int mono_shepherd_k144_negctl;   /* test, must FAIL: the stacks are not read (a method running now may be let go or moved) */
++int mono_shepherd_k144_nokept;   /* test (verify round): 1 = the sweep's one kept chunk is taken as refused (the moves go one chunk each);
++                                  * 2 = every kept allocation is taken as refused (the blocks to move are let go instead) */
++/* counters (the host prints them): bytes of code by kind as transformed; the nursery now; what the sweeps did */
++volatile gint32 mono_shepherd_k144_live, mono_shepherd_k144_live_bytes, mono_shepherd_k144_made, mono_shepherd_k144_made_bytes,
++	mono_shepherd_k144_freed, mono_shepherd_k144_freed_bytes, mono_shepherd_k144_freed_tabs, mono_shepherd_k144_again, mono_shepherd_k144_again_bytes,
++	mono_shepherd_k144_opt, mono_shepherd_k144_opt_bytes, mono_shepherd_k144_other, mono_shepherd_k144_other_bytes, mono_shepherd_k144_sweeps,
++	mono_shepherd_k144_again_us, mono_shepherd_k144_moved, mono_shepherd_k144_moved_bytes, mono_shepherd_k144_kept_bytes,
++	mono_shepherd_k144_slabs, mono_shepherd_k144_slab_bytes, mono_shepherd_k144_slab_peak_bytes;
++/* (verify round) memory refused to a sweep, every sweep counted (the test arm's inside sweeps too): sweeps whose one kept chunk was refused;
++ * blocks moved one chunk each; blocks let go because no kept memory could be had; sweeps that freed the offset tables with the world stopped
++ * (their list's memory was refused); sweeps that could judge nothing (the lists' memory was refused) */
++volatile gint32 mono_shepherd_k144_kept_short, mono_shepherd_k144_kept_each, mono_shepherd_k144_kept_letgo, mono_shepherd_k144_tabs_inplace,
++	mono_shepherd_k144_lists_short;
++static K144Hdr * volatile k144_list;
++static K144Slab *k144_slabs, *k144_cur;
++static mono_mutex_t k144_mutex;   /* the nursery's slabs. A leaf: nothing is called under it but malloc / free; no safepoint inside */
++static int k144_inited;
++#define K144_SLAB_BYTES 16368u    /* one malloc chunk of 16 KiB with newlib's header */
++#define K144_ALIGN(n) (((n) + 7u) & ~7u)
++
++MONO_API void mono_shepherd_k144_init (int on);
++
++void
++mono_shepherd_k144_init (int on)
++{
++	if (!k144_inited) {
++		mono_os_mutex_init (&k144_mutex);
++		k144_inited = 1;
++	}
++	mono_shepherd_k144_on = on;
++}
++
++void
++mono_shepherd_k144_count_code (InterpMethod *imethod, guint bytes, gboolean k144, gboolean again)
++{
++	if (again) {   /* a method that had been let go was transformed again */
++		mono_atomic_inc_i32 (&mono_shepherd_k144_again);
++		mono_atomic_fetch_add_i32 (&mono_shepherd_k144_again_bytes, (gint32) bytes);
++	}
++	if (k144)
++		return;   /* (counted when it is put on the list) */
++	if (imethod->optimized) {
++		mono_atomic_inc_i32 (&mono_shepherd_k144_opt);
++		mono_atomic_fetch_add_i32 (&mono_shepherd_k144_opt_bytes, (gint32) bytes);
++	} else {
++		mono_atomic_inc_i32 (&mono_shepherd_k144_other);
++		mono_atomic_fetch_add_i32 (&mono_shepherd_k144_other_bytes, (gint32) bytes);
++	}
++}
++
++static K144Slab *
++k144_slab_new (guint32 size, guint32 big)
++{
++	K144Slab *sl = (K144Slab*)g_try_malloc (size);
++	if (!sl)
++		return NULL;
++	sl->size = size;
++	sl->pos = K144_ALIGN (sizeof (K144Slab));
++	sl->live = 0;
++	sl->big = big;
++	sl->next = k144_slabs;
++	k144_slabs = sl;
++	gint32 b = mono_atomic_fetch_add_i32 (&mono_shepherd_k144_slab_bytes, (gint32) size) + (gint32) size;
++	mono_atomic_inc_i32 (&mono_shepherd_k144_slabs);
++	if (b > mono_shepherd_k144_slab_peak_bytes)
++		mono_shepherd_k144_slab_peak_bytes = b;
++	return sl;
++}
++
++/* under k144_mutex: a slab with no block left goes back to newlib (the slab being filled is only rewound) */
++static void
++k144_slab_unref (K144Slab *sl)
++{
++	if (--sl->live > 0)
++		return;
++	if (sl == k144_cur) {
++		sl->pos = K144_ALIGN (sizeof (K144Slab));
++		return;
++	}
++	for (K144Slab **l = &k144_slabs; *l; l = &(*l)->next) {
++		if (*l == sl) {
++			*l = sl->next;
++			break;
++		}
++	}
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k144_slab_bytes, -(gint32) sl->size);
++	mono_atomic_dec_i32 (&mono_shepherd_k144_slabs);
++	g_free (sl);
++}
++
++/* the transform: room for a method's first-tier code (zeroed), or NULL (then the code goes where it went before) */
++K144Hdr *
++mono_shepherd_k144_alloc (guint bytes)
++{
++	if (!k144_inited)
++		return NULL;
++	guint32 room = K144_ALIGN (MAX (bytes, 2 * (guint) sizeof (gpointer))), need = (guint32) sizeof (K144Hdr) + room;
++	K144Hdr *h = NULL;
++	mono_os_mutex_lock (&k144_mutex);
++	K144Slab *sl;
++	if (need > K144_SLAB_BYTES / 4) {
++		sl = k144_slab_new (K144_ALIGN (sizeof (K144Slab)) + need, 1);
++	} else {
++		sl = k144_cur;
++		if (!sl || sl->pos + need > sl->size) {
++			/* the slab being filled is full: one with no block left (every block of it went while it was being filled) goes back now */
++			if (sl && sl->live == 0) {
++				k144_cur = NULL;
++				sl->live = 1;
++				k144_slab_unref (sl);
++			}
++			sl = k144_cur = k144_slab_new (K144_SLAB_BYTES, 0);
++		}
++	}
++	if (sl) {
++		h = (K144Hdr*)((guint8*)sl + sl->pos);
++		sl->pos += need;
++		sl->live++;
++	}
++	mono_os_mutex_unlock (&k144_mutex);
++	if (h) {
++		memset (h, 0, need);
++		h->slab = sl;
++		h->room = room;
++		h->bytes = bytes;
++	}
++	return h;
++}
++
++/* the transform: the code came out shorter than the estimate; the tail goes back when the block is still its slab's last */
++void
++mono_shepherd_k144_trim (K144Hdr *h, guint used)
++{
++	guint32 room = K144_ALIGN (MAX (used, 2 * (guint) sizeof (gpointer)));
++	h->bytes = used;
++	if (room >= h->room)
++		return;
++	mono_os_mutex_lock (&k144_mutex);
++	K144Slab *sl = h->slab;
++	if (!sl->big && (guint8*)sl + sl->pos == (guint8*)(h + 1) + h->room) {
++		sl->pos -= h->room - room;
++		h->room = room;
++	}
++	mono_os_mutex_unlock (&k144_mutex);
++}
++
++/* the transform: a block that was never handed out (the transform failed, starts over, or another thread's won) */
++void
++mono_shepherd_k144_discard (K144Hdr *h)
++{
++	mono_os_mutex_lock (&k144_mutex);
++	K144Slab *sl = h->slab;
++	if (!sl->big && (guint8*)sl + sl->pos == (guint8*)(h + 1) + h->room)
++		sl->pos -= (guint32) sizeof (K144Hdr) + h->room;
++	k144_slab_unref (sl);
++	mono_os_mutex_unlock (&k144_mutex);
++}
++
++/* the transform's copy-back (under the jit memory manager's lock, before transformed = TRUE): the block joins the list */
++void
++mono_shepherd_k144_register (InterpMethod *imethod)
++{
++	K144Hdr *h = (K144Hdr*)imethod->code - 1, *head;
++	h->owner = imethod;
++	h->armed = 0;
++	h->mark = 0;
++	do {
++		head = k144_list;
++		h->next = head;
++	} while (mono_atomic_cas_ptr ((volatile gpointer*)&k144_list, h, head) != head);
++	mono_atomic_inc_i32 (&mono_shepherd_k144_live);
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k144_live_bytes, (gint32) h->bytes);
++	mono_atomic_inc_i32 (&mono_shepherd_k144_made);
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k144_made_bytes, (gint32) h->bytes);
++}
++
++typedef struct {
++	K144Hdr **by_owner, **by_code;   /* the blocks to judge, sorted by InterpMethod address / by block address */
++	int n;
++	gsize own_lo, own_hi, code_lo, code_hi;
++	int words, held, threads, whole;
++} K144Scan;
++
++static int
++k144_cmp_owner (const void *a, const void *b)
++{
++	gsize x = (gsize)(*(K144Hdr* const*)a)->owner, y = (gsize)(*(K144Hdr* const*)b)->owner;
++	return x < y ? -1 : x > y;
++}
++
++static int
++k144_cmp_code (const void *a, const void *b)
++{
++	gsize x = (gsize)*(K144Hdr* const*)a, y = (gsize)*(K144Hdr* const*)b;
++	return x < y ? -1 : x > y;
++}
++
++/* one word of a stack: an InterpMethod of a judged block, or an address inside a judged block (its header included)? then the block stays */
++static inline void
++k144_scan_word (K144Scan *sc, gsize w)
++{
++	gsize wo = w & ~(gsize)7;   /* (an InterpMethod is 8-aligned; vtable slots and data items tag its low bit: a tagged copy holds it too) */
++	if (wo >= sc->own_lo && wo <= sc->own_hi) {
++		int lo = 0, hi = sc->n - 1;
++		while (lo <= hi) {
++			int mid = (lo + hi) >> 1;
++			gsize o = (gsize)sc->by_owner [mid]->owner;
++			if (o == wo) {
++				if (sc->by_owner [mid]->mark) {
++					sc->by_owner [mid]->mark = 0;
++					sc->held++;
++				}
++				break;
++			}
++			if (o < wo) lo = mid + 1; else hi = mid - 1;
++		}
++	}
++	if (w >= sc->code_lo && w < sc->code_hi) {
++		int lo = 0, hi = sc->n - 1, at = -1;
++		while (lo <= hi) {   /* the last block that starts at or before w */
++			int mid = (lo + hi) >> 1;
++			if ((gsize)sc->by_code [mid] <= w) { at = mid; lo = mid + 1; } else hi = mid - 1;
++		}
++		if (at >= 0) {
++			K144Hdr *h = sc->by_code [at];
++			if (w <= (gsize)(h + 1) + h->bytes && h->mark) {   /* (<=: an ip just past the last instruction counts too) */
++				h->mark = 0;
++				sc->held++;
++			}
++		}
++	}
++}
++
++static void
++k144_scan_range (K144Scan *sc, gpointer start, gpointer end)
++{
++	gsize *p = (gsize*)(((gsize)start + sizeof (gsize) - 1) & ~(sizeof (gsize) - 1)), *e = (gsize*)end;
++	for (; p < e; p++) {
++		sc->words++;
++		k144_scan_word (sc, *p);
++	}
++}
++
++/* every thread's interpreter value stack, frame data stack, C stack and saved registers (the world is stopped) */
++static MONO_NEVER_INLINE void
++k144_scan_threads (K144Scan *sc)
++{
++	MonoThreadInfo *self = mono_thread_info_current ();
++	MonoContext self_ctx;
++	MONO_CONTEXT_GET_CURRENT (self_ctx);
++	FOREACH_THREAD_EXCLUDE (info, MONO_THREAD_INFO_FLAGS_NO_GC) {
++		if (!info)
++			continue;
++		MonoThreadInfo *ti = (MonoThreadInfo*)info;
++		MonoJitTlsData *jit_tls = (MonoJitTlsData*)ti->tls [TLS_KEY_JIT_TLS];
++		ThreadContext *context = jit_tls ? (ThreadContext*)jit_tls->interp_context : NULL;
++		if (context && context->stack_start) {
++			k144_scan_range (sc, context->stack_start, context->stack_pointer);
++			for (FrameDataFragment *frag = context->data_stack.first; frag; frag = frag->next) {
++				k144_scan_range (sc, &frag->data, frag->pos);
++				if (frag == context->data_stack.current)
++					break;
++			}
++		}
++		gpointer sp = NULL;
++		if (ti == self) {
++			sp = (gpointer)&self_ctx;
++			k144_scan_range (sc, &self_ctx, &self_ctx + 1);
++		} else {
++			/* the state the thread saved when it stopped or went into a native call (the collector reads the same one); a thread in any
++			 * other state (starting, detaching) gets its whole stack read */
++			MonoThreadUnwindState *st = NULL;
++			switch (mono_thread_info_current_state (info)) {
++			case STATE_ASYNC_SUSPENDED:
++			case STATE_BLOCKING_ASYNC_SUSPENDED:
++				st = &ti->thread_saved_state [ASYNC_SUSPEND_STATE_INDEX];
++				break;
++			case STATE_SELF_SUSPENDED:
++			case STATE_BLOCKING_SELF_SUSPENDED:
++			case STATE_BLOCKING_SUSPEND_REQUESTED:
++				st = &ti->thread_saved_state [SELF_SUSPEND_STATE_INDEX];
++				break;
++			default:
++				break;
++			}
++			if (st) {
++				k144_scan_range (sc, &st->ctx, &st->ctx + 1);
++				sp = (gpointer)MONO_CONTEXT_GET_SP (&st->ctx);
++			}
++		}
++		if (sp && sp >= ti->stack_start_limit && sp < ti->stack_end)
++			k144_scan_range (sc, sp, ti->stack_end);
++		else if (ti->stack_start_limit && ti->stack_end) {
++			sc->whole++;
++			k144_scan_range (sc, ti->stack_start_limit, ti->stack_end);   /* no usable stack pointer: the whole stack */
++		}
++		sc->threads++;
++	} FOREACH_THREAD_END
++}
++
++/* a moved block: the code's copy and a copy of the method's MonoJitInfo with its code addresses moved along (world stopped) */
++static void
++k144_move (K144Hdr *h, guint8 *to_code, MonoJitInfo *to_ji, int ji_size)
++{
++	InterpMethod *m = h->owner;
++	guint8 *from = (guint8*)(h + 1);
++	gssize d = to_code - from;
++	MonoJitInfo *ji = m->jinfo;
++	memcpy (to_code, from, h->bytes);
++	memcpy (to_ji, ji, ji_size);
++	to_ji->code_start = (guint8*)ji->code_start + d;
++	for (guint32 i = 0; i < ji->num_clauses; i++) {
++		MonoJitExceptionInfo *ei = &to_ji->clauses [i];
++		ei->try_start = (guint8*)ei->try_start + d;
++		ei->try_end = (guint8*)ei->try_end + d;
++		ei->handler_start = (guint8*)ei->handler_start + d;
++		if (ei->flags == MONO_EXCEPTION_CLAUSE_FILTER)
++			ei->data.filter = (guint8*)ei->data.filter + d;
++		else if (ei->flags == MONO_EXCEPTION_CLAUSE_FINALLY)
++			ei->data.handler_end = (guint8*)ei->data.handler_end + d;
++	}
++	m->jinfo = to_ji;
++	m->code = (unsigned short*)to_code;
++	m->k144_code = 0;
++}
++
++/* The sweep. flags: 1 = every block nothing holds is let go whatever its counter says; 2 = every block nothing holds is moved (test arms).
++ * out[0..K144_OUT_N-1] (24 ints; the host's array is that long):
++ *   [0] blocks seen, [1] of them not entered since the sweep before, [2] entered, [3] held by a stack, [4] let go, [5] bytes of code let go,
++ *   [6] offset tables let go, [7] moved, [8] bytes moved, [9] stack words read, [10] threads read * 1000 + of them with the whole stack read,
++ *   [11] slabs given back;
++ *   where the time went (verify round; microseconds, mono_100ns_ticks): [12] the stop = mono_stop_world: the GC lock (a collection running on
++ *   another thread holds it to its end) + every managed thread to a safepoint; [13] of [12], the time of collections that ENDED while this
++ *   sweep waited (their own clock, sgen's mono_gc_stats); [14] collections that BEGAN while it waited; [15] the lists and the two sorts;
++ *   [16] the stacks read; [17] let go / move: the kept memory, the copies, the slabs back to newlib; [18] the restart + the offset tables freed;
++ *   memory refused (verify round): [19] KiB asked for the one kept chunk when newlib refused it (0: not needed, or given), [20] blocks moved
++ *   one chunk each after that, [21] blocks let go because no kept memory at all could be had, [22] offset tables freed with the world still
++ *   stopped (the list that carries them past the restart was refused), [23] 1 = the lists' memory was refused: nothing judged.
++ * Returns the number let go. Any thread; the caller must hold no runtime lock. */
++#define K144_OUT_N 24
++MONO_API int mono_shepherd_k144_sweep (int flags, int *out);
++static int k144_sweep (int flags, int *out, InterpMethod *exempt);
++
++int
++mono_shepherd_k144_sweep (int flags, int *out)
++{
++	return k144_sweep (flags, out, NULL);
++}
++
++/* Test only (mono_shepherd_k144_deep = n, the host's SHEPHERD_K144_DEEP): a sweep from INSIDE the interpreter, at the end of every n-th
++ * transform -- on whatever thread, with the whole chain of callers running. The heartbeat's sweeps find the main thread between two
++ * frames, where almost no interpreted frame exists; this is where the stack rule is really asked. The method just transformed is exempt
++ * (its caller may hold it in a register only, on the MINT_JMP path). */
++int mono_shepherd_k144_deep, mono_shepherd_k144_deep_flags;
++volatile gint32 mono_shepherd_k144_deep_sweeps;
++static volatile gint32 k144_deep_n;
++
++void
++mono_shepherd_k144_deep_tick (InterpMethod *imethod)
++{
++	if (mono_atomic_inc_i32 (&k144_deep_n) % mono_shepherd_k144_deep)
++		return;
++	mono_atomic_inc_i32 (&mono_shepherd_k144_deep_sweeps);
++	k144_sweep (mono_shepherd_k144_deep_flags, NULL, imethod);
++}
++
++/* the collections' clocks (sgen's mono_gc_stats; verify round): begun so far, and their time so far (100 ns; a 64-bit sum another thread
++ * adds to at a collection's end: read until two reads agree) */
++static int
++k144_gc_count (void)
++{
++	return mono_atomic_load_i32 (&mono_gc_stats.minor_gc_count) + mono_atomic_load_i32 (&mono_gc_stats.major_gc_count);
++}
++
++static gint64
++k144_gc_time (void)
++{
++	volatile gint64 *mi = &mono_gc_stats.minor_gc_time, *ma = &mono_gc_stats.major_gc_time;
++	gint64 a, b;
++	int tries = 0;
++	do {
++		a = *mi + *ma;
++		b = *mi + *ma;
++	} while (a != b && ++tries < 8);
++	return a;
++}
++
++static int
++k144_sweep (int flags, int *out, InterpMethod *exempt)
++{
++	K144Scan sc;
++	K144Hdr *gone = NULL;
++	gpointer *tabs = NULL;
++	int seen = 0, cold = 0, warm = 0, let_go = 0, code_bytes = 0, ntabs = 0, moved = 0, moved_bytes = 0, kept_bytes = 0, slabs0;
++	int kept_refused_kib = 0, each = 0, letgo_short = 0, tabs_inplace = 0, lists_short = 0, gcs0, gcs1;
++	gint64 t0, t1, t2, t3, t4, t5, gct0, gct1;
++
++	memset (&sc, 0, sizeof (sc));
++	if (out)
++		memset (out, 0, K144_OUT_N * sizeof (int));
++	if (!mono_shepherd_k144_on || !k144_inited || !k144_list)
++		return 0;
++	MONO_ENTER_GC_UNSAFE;
++	slabs0 = mono_shepherd_k144_slabs;
++	gcs0 = k144_gc_count ();
++	gct0 = k144_gc_time ();
++	t0 = mono_100ns_ticks ();
++	mono_stop_world (MONO_THREAD_INFO_FLAGS_NO_GC);
++	t1 = mono_100ns_ticks ();
++	gcs1 = k144_gc_count ();   /* (the GC lock is held now: no collection runs, both reads are steady) */
++	gct1 = k144_gc_time ();
++	/* (allocator calls with the world stopped are safe here: suspension is cooperative, so no stopped thread is inside malloc, and a
++	 * thread in a native call that is runs on and lets its lock go -- the same for free) */
++	int cap = mono_shepherd_k144_live + 64;
++	sc.by_owner = (K144Hdr**)g_try_malloc (2 * (gsize) cap * sizeof (K144Hdr*));
++	sc.by_code = sc.by_owner ? sc.by_owner + cap : NULL;
++	lists_short = sc.by_owner == NULL;   /* (newlib refused even the lists: nothing is judged, nothing changes; the host says so) */
++	gsize need = 0;
++	for (K144Hdr *h = k144_list; h && sc.by_owner; h = h->next) {
++		InterpMethod *m = h->owner;
++		gint32 ec = m->entry_count;
++		int was_armed = h->armed, entered = ec != h->snap;
++		seen++;
++		h->mark = 0;
++		h->armed = 1;
++		h->snap = ec;
++		if (!(flags & 3) && !was_armed)
++			continue;   /* new since the sweep before: judged at the next one */
++		if (!m->transformed || m->code != (unsigned short*)(h + 1) || sc.n == cap || m == exempt)
++			continue;   /* (never, but for a test sweep's own method: the list holds exactly the transformed methods' blocks) */
++		if ((flags & 1) || (!(flags & 2) && !entered)) {
++			h->mark = 1;
++			cold++;
++		} else {
++			h->mark = 2;
++			warm++;
++		}
++		sc.by_owner [sc.n++] = h;
++	}
++	if (sc.n) {
++		memcpy (sc.by_code, sc.by_owner, sc.n * sizeof (K144Hdr*));
++		qsort (sc.by_owner, sc.n, sizeof (K144Hdr*), k144_cmp_owner);
++		qsort (sc.by_code, sc.n, sizeof (K144Hdr*), k144_cmp_code);
++		sc.own_lo = (gsize)sc.by_owner [0]->owner;
++		sc.own_hi = (gsize)sc.by_owner [sc.n - 1]->owner;
++		sc.code_lo = (gsize)sc.by_code [0];
++		sc.code_hi = (gsize)(sc.by_code [sc.n - 1] + 1) + sc.by_code [sc.n - 1]->bytes + 1;
++	}
++	t2 = mono_100ns_ticks ();
++	t3 = t4 = t2;
++	if (sc.n) {
++		if (!mono_shepherd_k144_negctl)
++			k144_scan_threads (&sc);
++		t3 = mono_100ns_ticks ();
++		/* what is still marked: how much kept memory the moves need, how many offset tables the let-go methods have */
++		int ncold = 0, nwarm = 0;
++		for (int i = 0; i < sc.n; i++) {
++			K144Hdr *h = sc.by_owner [i];
++			if (h->mark == 2) {
++				need += K144_ALIGN (h->bytes) + K144_ALIGN (mono_jit_info_size ((MonoJitInfoFlags)0, h->owner->jinfo->num_clauses, 0));
++				nwarm++;
++			} else if (h->mark == 1)
++				ncold++;
++		}
++		/* one chunk a sweep, for the process. Verify round: when newlib refuses it (no piece that large, its top cannot grow by that
++		 * much) the blocks to move each get a chunk of their own (a hole can hold one), and a block that cannot even have that is let go
++		 * instead (exact either way: the strict arms let go entered blocks all the time; it comes back on its next call). The blocks
++		 * never stay in their slabs for want of kept memory -- that would hold whole slabs, the design this row replaced. */
++		guint8 *kept = need && !mono_shepherd_k144_nokept ? (guint8*)g_try_malloc (need) : NULL;
++		if (need && !kept)
++			kept_refused_kib = (int) MAX ((need + 1023) / 1024, 1);
++		int ntab_cap = ncold + (need && !kept ? nwarm : 0);   /* (with the chunk refused, a block to move may be let go too) */
++		tabs = ntab_cap ? (gpointer*)g_try_malloc (2 * (gsize) ntab_cap * sizeof (gpointer)) : NULL;
++		mono_os_mutex_lock (&k144_mutex);
++		K144Hdr **link = (K144Hdr**)&k144_list;
++		for (K144Hdr *h = k144_list; h; ) {
++			K144Hdr *next = h->next;
++			InterpMethod *m = h->owner;
++			int out_of_list = 0;
++			if (h->mark == 2) {
++				int jsz = mono_jit_info_size ((MonoJitInfoFlags)0, m->jinfo->num_clauses, 0);
++				guint32 sz = K144_ALIGN (h->bytes) + K144_ALIGN (jsz);
++				guint8 *to = NULL;
++				if (kept) {
++					to = kept;
++					kept += sz;
++				} else if (mono_shepherd_k144_nokept < 2) {
++					to = (guint8*)g_try_malloc (sz);   /* (the one chunk was refused: this block's own, kept for the process) */
++					if (to)
++						each++;
++				}
++				if (to) {
++					k144_move (h, to, (MonoJitInfo*)(to + K144_ALIGN (h->bytes)), jsz);
++					kept_bytes += (int) sz;
++					moved++;
++					moved_bytes += (int) h->bytes;
++					out_of_list = 1;
++				} else {
++					h->mark = 1;   /* no kept memory at all: let go instead (below) */
++					letgo_short++;
++				}
++			}
++			if (h->mark == 1) {
++				/* let go: the method back to "not transformed". Its two offset tables are malloc chunks unless kit 14.1's bit 4 put
++				 * them in the memory manager (then they stay): taken here, with the world stopped, freed after the restart -- or freed
++				 * now when the list that carries them was refused (verify round; free is as safe as malloc here, above) */
++				m->transformed = FALSE;
++				m->code = NULL;
++				m->k144_code = 0;
++				m->k144_again = 1;
++				if (!(mono_vita_k141_interp & 4)) {
++					gpointer t [2] = { m->local_offsets, m->clause_data_offsets };
++					m->local_offsets = NULL;
++					m->clause_data_offsets = NULL;
++					for (int i = 0; i < 2; i++) {
++						if (!t [i])
++							continue;
++						if (tabs)
++							tabs [ntabs++] = t [i];
++						else {
++							g_free (t [i]);
++							tabs_inplace++;
++						}
++					}
++				}
++				let_go++;
++				code_bytes += (int) h->bytes;
++				out_of_list = 1;
++			}
++			if (out_of_list) {
++				if (mono_shepherd_k144_poison)
++					for (guint32 i = 0; i + 1 < h->bytes; i += 2)
++						((guint16*)(h + 1)) [i / 2] = 0xfffe;
++				*link = next;
++				h->next = gone;
++				gone = h;
++			} else {
++				link = &h->next;
++			}
++			h = next;
++		}
++		/* the blocks leave their slabs; a slab with none left goes back to newlib */
++		while (gone) {
++			K144Hdr *next = gone->next;
++			mono_atomic_dec_i32 (&mono_shepherd_k144_live);
++			mono_atomic_fetch_add_i32 (&mono_shepherd_k144_live_bytes, -(gint32) gone->bytes);
++			k144_slab_unref (gone->slab);
++			gone = next;
++		}
++		mono_os_mutex_unlock (&k144_mutex);
++		mono_memory_barrier ();
++		t4 = mono_100ns_ticks ();
++	}
++	mono_restart_world (MONO_THREAD_INFO_FLAGS_NO_GC);
++	for (int i = 0; i < ntabs; i++)
++		g_free (tabs [i]);
++	g_free (tabs);
++	g_free (sc.by_owner);
++	t5 = mono_100ns_ticks ();
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k144_freed, let_go);
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k144_freed_bytes, code_bytes);
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k144_freed_tabs, ntabs + tabs_inplace);
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k144_moved, moved);
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k144_moved_bytes, moved_bytes);
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k144_kept_bytes, kept_bytes);
++	mono_atomic_inc_i32 (&mono_shepherd_k144_sweeps);
++	if (kept_refused_kib)
++		mono_atomic_inc_i32 (&mono_shepherd_k144_kept_short);
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k144_kept_each, each);
++	mono_atomic_fetch_add_i32 (&mono_shepherd_k144_kept_letgo, letgo_short);
++	if (tabs_inplace)
++		mono_atomic_inc_i32 (&mono_shepherd_k144_tabs_inplace);
++	if (lists_short)
++		mono_atomic_inc_i32 (&mono_shepherd_k144_lists_short);
++	MONO_EXIT_GC_UNSAFE;
++	if (out) {
++		out [0] = seen; out [1] = cold; out [2] = warm; out [3] = sc.held; out [4] = let_go; out [5] = code_bytes; out [6] = ntabs + tabs_inplace;
++		out [7] = moved; out [8] = moved_bytes; out [9] = sc.words; out [10] = sc.threads * 1000 + sc.whole; out [11] = slabs0 - mono_shepherd_k144_slabs;
++		out [12] = (int) ((t1 - t0) / 10); out [13] = (int) ((gct1 - gct0) / 10); out [14] = gcs1 - gcs0; out [15] = (int) ((t2 - t1) / 10);
++		out [16] = (int) ((t3 - t2) / 10); out [17] = (int) ((t4 - t3) / 10); out [18] = (int) ((t5 - t4) / 10);
++		out [19] = kept_refused_kib; out [20] = each; out [21] = letgo_short; out [22] = tabs_inplace; out [23] = lists_short;
++	}
++	return let_go;
++}
++#endif /* HOST_VITA (kit 14.4 runonce) */
+diff --git a/src/mono/mono/mini/interp/transform.c b/src/mono/mono/mini/interp/transform.c
+index 5db7415..eac2531 100644
+--- a/src/mono/mono/mini/interp/transform.c
++++ b/src/mono/mono/mini/interp/transform.c
+@@ -8748,6 +8748,19 @@ generate_compacted_code (InterpMethod *rtm, TransformData *td)
+ 	}
+ #endif
+ 	// Generate the compacted stream of instructions
++#ifdef HOST_VITA
++	/* SHEPHERD-VITA kit 14.4, track runonce (vita/patches/k144-runonce.patch): with the row on, first-tier code is a block in the row's own slabs with
++	 * a K144Hdr in front (zeroed, as the memory manager's is), so a sweep can let it go or move it (interp.c's last section). The same code bytes. */
++	gboolean k144 = mono_shepherd_k144_on && !td->optimized && !td->rtm->method->dynamic && (guint) size * sizeof (guint16) >= mono_shepherd_k144_min_bytes
++		&& (!td->rtm->k144_again || mono_shepherd_k144_on > 1);   /* (a method let go once keeps its next code for the process; > 1 = the test arm) */
++	if (k144) {
++		td->k144_hdr = mono_shepherd_k144_alloc ((guint) size * sizeof (guint16));
++		k144 = td->k144_hdr != NULL;
++	}
++	if (k144)
++		td->new_code = ip = (guint16*)((K144Hdr*)td->k144_hdr + 1);
++	else
++#endif
+ 	td->new_code = ip = (guint16*)imethod_alloc0 (td, size * sizeof (guint16));
+ 
+ #ifdef HOST_VITA
+@@ -8803,6 +8816,9 @@ generate_compacted_code (InterpMethod *rtm, TransformData *td)
+ 	td->new_code_end = ip;
+ 	td->in_offsets [td->header->code_size] = GPTRDIFF_TO_INT (td->new_code_end - td->new_code);
+ #ifdef HOST_VITA
++	if (k144) {   /* kit 14.4 runonce: the block cut to the code emitted (the estimate takes every branch as long) */
++		mono_shepherd_k144_trim ((K144Hdr*)td->k144_hdr, (guint) (ip - td->new_code) * sizeof (guint16));
++	} else
+ 	if (k141_trim) {   /* kit 14.1 rtmem row E: the estimate's unused tail given back */
+ 		guint est = (guint) size * sizeof (guint16), used = (guint) (ip - td->new_code) * sizeof (guint16);
+ 		if (used < est && mono_mem_manager_shrink_last (td->mem_manager, td->new_code, est, used))
+@@ -11335,6 +11351,9 @@ retry:
+ 	rtm->clauses = (MonoExceptionClause*)imethod_alloc0 (td, header->num_clauses * sizeof (MonoExceptionClause));
+ 	memcpy (rtm->clauses, header->clauses, header->num_clauses * sizeof(MonoExceptionClause));
+ 	rtm->code = (gushort*)td->new_code;
++#ifdef HOST_VITA
++	rtm->k144_code = td->k144_hdr != NULL;   /* kit 14.4 runonce */
++#endif
+ 	rtm->init_locals = header->init_locals;
+ 	rtm->num_clauses = header->num_clauses;
+ 	for (guint i = 0; i < header->num_clauses; i++) {
+@@ -11408,6 +11427,14 @@ exit:
+ #ifdef HOST_VITA
+ 	for (GSList *l = td->k14_inline_headers; l; l = l->next)
+ 		mono_metadata_free_mh ((MonoMethodHeader *)l->data);
++	/* kit 14.4 runonce: a transform that failed or starts over never hands its code block out */
++	if (td->k144_hdr && (retry_compilation || !is_ok (error))) {
++		mono_shepherd_k144_discard ((K144Hdr*)td->k144_hdr);
++		td->k144_hdr = NULL;
++		rtm->k144_code = FALSE;
++	}
++	if (!retry_compilation && is_ok (error) && td->new_code)
++		mono_shepherd_k144_count_code (rtm, (guint) ((guint8*)td->new_code_end - (guint8*)td->new_code), td->k144_hdr != NULL, rtm->k144_again);
+ #endif
+ 	g_free (td->in_offsets);
+ 	g_free (td->clause_indexes);
+@@ -11477,6 +11504,11 @@ mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, Mon
+ 	InterpMethod *real_imethod;
+ 
+ 	error_init (error);
++#ifdef HOST_VITA
++	/* kit 14.4 runonce: the time a method that had been let go takes to come back (its IL read again, the transform), for the host's line */
++	extern gint64 mono_100ns_ticks (void);   /* (mono/utils/mono-time.h) */
++	gint64 k144_t0 = imethod->k144_again && !imethod->transformed ? mono_100ns_ticks () : 0;
++#endif
+ 
+ 	mono_metadata_update_thread_expose_published ();
+ 
+@@ -11576,6 +11608,10 @@ mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, Mon
+ 	mono_metadata_free_mh (header);
+ 
+ 	return_if_nok (error);
++#ifdef HOST_VITA
++	if (k144_t0)
++		mono_atomic_fetch_add_i32 (&mono_shepherd_k144_again_us, (gint32) ((mono_100ns_ticks () - k144_t0) / 10));
++#endif
+ 
+ 	/* Copy changes back */
+ 	imethod = real_imethod;
+@@ -11586,7 +11622,15 @@ mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, Mon
+ 		// Ignore the first two fields which are unchanged. next_jit_code_hash shouldn't
+ 		// be modified because it is racy with internal hash table insert.
+ 		const int start_offset = 2 * sizeof (gpointer);
++#ifdef HOST_VITA
++		gboolean k144_again = imethod->k144_again;   /* kit 14.4 runonce: a sweep may have set it after this transform took its copy */
++#endif
+ 		memcpy ((char*)imethod + start_offset, (char*)&tmp_imethod + start_offset, sizeof (InterpMethod) - start_offset);
++#ifdef HOST_VITA
++		imethod->k144_again = k144_again;
++		if (imethod->k144_code)
++			mono_shepherd_k144_register (imethod);   /* on the list before the method can be entered */
++#endif
+ 		mono_memory_barrier ();
+ 		imethod->transformed = TRUE;
+ 		mono_interp_stats.methods_transformed++;
+@@ -11603,7 +11647,17 @@ mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, Mon
+ 		if (!seq_points || seq_points != imethod->jinfo->seq_points)
+ 			g_hash_table_replace (jit_mm->seq_points, imethod->method, imethod->jinfo->seq_points);
+ 	}
++#ifdef HOST_VITA
++	else if (tmp_imethod.k144_code) {
++		/* kit 14.4 runonce: another thread's transform of this method won; this one's code block was never handed out */
++		mono_shepherd_k144_discard ((K144Hdr*)tmp_imethod.code - 1);
++	}
++#endif
+ 	jit_mm_unlock (jit_mm);
++#ifdef HOST_VITA
++	if (G_UNLIKELY (mono_shepherd_k144_deep))
++		mono_shepherd_k144_deep_tick (imethod);   /* kit 14.4 runonce, test only: a sweep from inside the interpreter */
++#endif
+ 
+ 	if (mono_stats_method_desc && mono_method_desc_full_match (mono_stats_method_desc, imethod->method)) {
+ 		g_printf ("Printing runtime stats at method: %s\n", mono_method_get_full_name (imethod->method));
+diff --git a/src/mono/mono/mini/interp/transform.h b/src/mono/mono/mini/interp/transform.h
+index 212eaea..5d1fa14 100644
+--- a/src/mono/mono/mini/interp/transform.h
++++ b/src/mono/mono/mini/interp/transform.h
+@@ -273,6 +273,7 @@ typedef struct
+ 	guint has_inlined_one_call : 1;
+ #ifdef HOST_VITA
+ 	GSList *k14_inline_headers;   /* kit #14 newlib: the headers of the methods inlined here, freed at the end of the transform */
++	gpointer k144_hdr;            /* kit 14.4 runonce: this transform's code block when it is a K144 block (interp-internals.h) */
+ #endif
+ } TransformData;
+ 

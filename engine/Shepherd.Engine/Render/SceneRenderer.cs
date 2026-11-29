@@ -25,6 +25,10 @@ public static partial class SceneRenderer
         Diag.K7Prof.Push(Diag.K7Prof.ZRWaitRt);   // kit #7 profiler zones (SHEPHERD_K7_PROF; off: one bool test each)
         mt?.FrameStart();   // SHEPHERD_MT_RENDER=1 (Render/MtRender.cs): the render thread has finished the previous frame (and the GL/SDL thread has handed it to the API)
         Diag.K7Prof.Pop();
+        if (mt != null) t0 += Diag.VitaHost.AtJoin();   // kit 14.4 logic (SHEPHERD_K144_DIAG): this frame's heartbeat while the render thread is idle anyway (its time not in the render part); 0 = none
+        if (mt != null) { _litMtFog = mt.TakeLitFog(); if (Diag.K7Prof.Sub) { Diag.K7Prof.Count(Diag.K7Prof.CRtUs, mt.RtBusyUs()); if (K143Lit.Model != null) Diag.K7Prof.Count(Diag.K7Prof.CLitGpu, mt.TakeLitGpu()); } }   // kit 14.2 world: the render thread's lit counts of the frame before (ShadingStats; 0 with the row off); profiler: its busy time
+        if (K141TexMem.On) K141TexMem.FrameStart();   // kit 14.1 texmem: idle pack textures' GPU copies released, the census (off: one bool test)
+        if (K142Pics.On) K142Pics.FrameStart();   // kit 14.2 pics (test arms, off by default): the DXT uploads' memory checks, the picture self-test (off: one bool test)
         Diag.K7Prof.Push(Diag.K7Prof.ZRLayout);
         Diag.K7Prof.Push(Diag.K7Prof.ZRLRoots);   // (kit #13 speed: the layout zone's three parts, nested; profiler off: one bool test each)
         LayoutRootCanvases();
@@ -33,11 +37,15 @@ public static partial class SceneRenderer
         Diag.K7Prof.Pop(); Diag.K7Prof.Push(Diag.K7Prof.ZRLWill);
         try { PreWill?.Invoke(null, null); Will?.Invoke(null, null); } catch (Exception e) { Log.Exception(e, "Canvas.SendWillRenderCanvases"); }
         Diag.K7Prof.Pop();
+        if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
         if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: Canvas.willRenderCanvases)
 #endif
         Diag.K7Prof.Pop();
         if (K11World.Any) K11World.BeginFrame();   // kit #11 gpu1: its counters (no switch on: no call)
+        K141Say();   // kit 14.1 render: the rows' line, once, in every arm
+        K142Menu.Say();   // kit 14.2 menu: the rows' line, once, in every arm
+        if (K141Render.SceneWalk) SwDropStale();   // kit 14.1 render: walk lists that can no longer be used let go
         LastDraws = 0; LastTris = 0; _culled = 0; Emit0.ClipTris = Emit0.DropTris = 0; _rtCams = _rtSkipped = 0; _fxSkips = _fxBlends = _fxGlows = _fxGrabs = _fxRtZero = 0;
         _mtDefer = mt != null && !RenderCheck.On;   // SHEPHERD_MT_RENDER=1: the screen cameras' vertex builds go to the render thread (RenderCheck's re-run needs this frame's stream now)
         var cams = HotCfg.On ? CameraIcalls.AllCamerasInto(_cams) : CameraIcalls.AllCameras().ToList();   // (menu-speed: the same list, reused)
@@ -55,15 +63,22 @@ public static partial class SceneRenderer
         // no Stylizer pass. The lit model takes this frame's light, ambient and fog (GL, gameplay scenes only).
         _lit = DerivedRender.Lighting; _post = DerivedRender.Post; _litOn = false;
         _litFrame = _lit != null && _lit.BeginFrame();   // (integration with menu-speed, Api 3: inactive = no per-draw calls into the owner-local module)
+        if (_litFrame) K142Frame(mt != null);   // kit 14.2 world: may this frame's lit draws go to the render thread (off: _litMt null)
         RenderCheck.BeginFrame();   // SHEPHERD_RENDER_CHECK=1 only: record this frame's draw stream
         Diag.K7Prof.Push(Diag.K7Prof.ZRWorld);
-        foreach (var (cam, rt) in _rtCamList) { try { RenderToTarget(cam, rt); } catch (Exception e) { Log.Exception(e, $"DrawWorld (target) '{cam.Go?.Name}'"); G.SetTarget(_curTarget = IntPtr.Zero); } }
+        foreach (var (cam, rt) in _rtCamList)
+        {
+            int zd = Diag.K7Prof.StackDepth; Diag.K7Prof.SubPush(Diag.K7Prof.ZRWRt);   // (kit 14.1 render: one zone per target camera, its pass's sub-zones nested)
+            try { RenderToTarget(cam, rt); } catch (Exception e) { Diag.K7Prof.UnwindTo(zd + 1); Log.Exception(e, $"DrawWorld (target) '{cam.Go?.Name}'"); G.SetTarget(_curTarget = IntPtr.Zero); }
+            Diag.K7Prof.SubPop();
+        }
         foreach (var cam in _screenCams)
         {
             int clear = cam.Get("clearFlags") is { } cf ? Convert.ToInt32(cf) : 1;
             if (cam != first && (clear == 1 || clear == 2)) { var col = cam.Get("backgroundColor") is Color bc ? bc : Color.black; FillScreen(col); }
             mt?.BeginScope();   // SHEPHERD_MT_RENDER=1: an exception when this camera's recorded calls run drops the rest of them, as this try block does
-            try { DrawWorld(cam, CameraIcalls.PixelRectF(cam), G.H); } catch (Exception e) { Log.Exception(e, $"DrawWorld '{cam.Go?.Name}'"); }
+            int zd = Diag.K7Prof.StackDepth;
+            try { DrawWorld(cam, CameraIcalls.PixelRectF(cam), G.H); } catch (Exception e) { Diag.K7Prof.UnwindTo(zd); Log.Exception(e, $"DrawWorld '{cam.Go?.Name}'"); }
             mt?.EndScope();
         }
         if (Runtime.Visibility.On) Runtime.Visibility.FrameEnd();   // kit #8 (opt-in): OnBecameInvisible for those no camera kept this frame
@@ -84,7 +99,7 @@ public static partial class SceneRenderer
         mt?.BeginScope();
         try { G.EndWorldPass(); } catch (Exception e) { Log.Exception(e, "Stylizer"); }   // SDL: the CPU Stylizer; GL: the post effects + the GPU Stylizer (owner-local; MT: their parameter lookups run here, their passes are recorded)
         mt?.EndScope();
-#if !SHEPHERD_NO_K8
+#if !SHEPHERD_NO_K8VIDEO
         if (Runtime.K8Video.On && Runtime.K8Video.Visible(_screenCams))
         {   // kit #8 (Runtime/K8Video.cs): a playing clip's picture where Unity draws a CameraNearPlane video -- over the top camera's world pass,
             // under the overlay canvases (off, or no picture this frame: no call -- kit #7's frames)
@@ -110,6 +125,8 @@ public static partial class SceneRenderer
         Diag.K7Prof.Push(Diag.K7Prof.ZREnd);
         if (RenderCheck.HashFile != null && !_mtDefer) RenderCheck.HashFrame(Runtime.Time.FrameCount);   // menu-speed: SHEPHERD_STREAM_HASH (output-identity A/B)
         if (RenderCheck.On) RenderCheck.EndFrame(cams, DerivedRender.Stylizer);   // the pre-stage-2 renderer, re-run and compared
+        if (K142Pics.On && K142Pics.Drawing) { mt?.BeginScope(); try { if (_curTarget != IntPtr.Zero) G.SetTarget(_curTarget = IntPtr.Zero); G.NoClip(); K142Pics.FrameEndDraws(G); } catch (Exception e) { Log.Exception(e, "K142Pics"); } mt?.EndScope(); }   // kit 14.2 pics: the self-test's draws + read-backs (test only; off: one bool test)
+        if (Emit0.GuardDraws != 0) { K15Guard.Note(Runtime.Time.FrameCount, Emit0.GuardTris, Emit0.GuardDraws); Emit0.GuardTris = Emit0.GuardDraws = 0; }   // kit 15 fixes: the guard band's census (the frame's own draws)
         if (mt == null) { G.EndFrame(); LastClipTris = Emit0.ClipTris; LastDropTris = Emit0.DropTris; }
         else mt.FrameEnd(Runtime.Time.FrameCount, Emit0.ClipTris, Emit0.DropTris, RenderCheck.HashFile != null && _mtDefer);   // G.EndFrame, then the frame goes to the render thread (which sets LastDraws / LastTris / LastClipTris / LastDropTris and hashes the stream when it is done)
         _mtDefer = false;
@@ -119,6 +136,9 @@ public static partial class SceneRenderer
         LastFrameTicks = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
         if (K11World.Any) K11World.EndFrame();
         BlackFrame.EndFrame();
+        if (K141Render.SceneWalk && Runtime.Time.FrameCount % 1000 == 0 && SwUsed1 + SwUsed2 + SwBuilt1 > 0) Log.Info("[k141] f" + Runtime.Time.FrameCount + " " + SwStats());   // kit 14.1 render: every 1000 frames
+        if (K142Menu.UiMove && Runtime.Time.FrameCount % 1000 == 0) Log.Info("[k142] f" + Runtime.Time.FrameCount + " animated UI: " + K142Menu.UiPatches + " kept blocks patched in place so far (" + K142Menu.UiPatchVerts + " vertices; " + LastK142Patches + " in the last UI pass)" + (K142Menu.UiCheck ? "; check: " + K142Menu.UiChecked + " compared, " + K142Menu.UiCheckDiff + " differ" : ""));   // kit 14.2 menu
+        if (K142Menu.Batch && Runtime.Time.FrameCount % 1000 == 0) Log.Info("[k142] f" + Runtime.Time.FrameCount + " canvas batching: " + GlBackend.K142Joined + " draws joined an earlier batch so far, " + GlBackend.K142Looks + " looked back over " + GlBackend.K142Steps + " batches (" + GlBackend.K142LastJoined + " joined in the last frame that had one)" + (K142Menu.NegCtl.Length > 0 ? "; negative control: " + GlBackend.K142NegPassed + " meeting batches passed" : ""));   // kit 14.2 menu
     }
 
     // ---------- render targets (polish round 2, survey item 4) ----------
@@ -448,6 +468,7 @@ public static partial class SceneRenderer
                 if (mi == null) { if (K9Memo.On) break; continue; }
                 if (!sent) { sent = true; if (_nrcFast) NrcSnap(); }   // (menu-speed: the queued walk's snapshot, taken before game code first runs)
                 try { mi.Invoke(m.Managed, null); } catch (Exception e) { Log.Exception(e, "OnRectTransformDimensionsChange"); }
+                if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                 if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: OnRectTransformDimensionsChange)
 #endif
@@ -565,6 +586,7 @@ public static partial class SceneRenderer
         if (tint.a <= 0.001f) return;
         var root = RenderIcalls.RootCanvasOf(cr.Go);
         var m = root != null ? M.Mul(CanvasToScreen(root), cr.Go.Transform.LocalToWorld) : cr.Go.Transform.LocalToWorld;
+        if (Runtime.K15Quote.Of(cr) is var qz && qz != 1f) Runtime.K15Quote.Apply(ref m, qz, G.W, G.H);   // kit 15 fixes: the loading quotes' zoom (1: no change)
         var sh = ShaderOf(mat?.ShaderName ?? "UI/Default");
         // polish round 2: the BlendModes grab shaders (ShaderPolicy), and an RT known to hold only (0,0,0,0) under an alpha-weighted blend,
         // which changes nothing (EyeTrailBlit's preview RawImage before the trail is ever drawn: the intro's #00FFFF frame)
@@ -600,12 +622,18 @@ public static partial class SceneRenderer
         var v = Verts(pos.Length); var col = cr.Col; var uv = cr.Uv0; float gh = G.H;
         bool premul = blend == BLENDMODE_BLEND_PREMULTIPLIED;
         var ramp = sh.Ramp ? RampOf(mat) : null; var looks = ramp != null ? DerivedRender.Looks : null;
+        var rl = ramp != null ? DerivedRender.RampLooks : null;   // kit 14.1 looks (SHEPHERD_K141_BACKDROP=1; off: null)
         for (int i = 0; i < pos.Length; i++)
         {
             var p = pos[i];
             float wx = m.m00 * p.x + m.m01 * p.y + m.m02 * p.z + m.m03, wy = m.m10 * p.x + m.m11 * p.y + m.m12 * p.z + m.m13;
             Vertex(ref v[i], wx, gh - wy, col, uv, i, tint, premul);
-            if (ramp != null) { if (looks != null) looks.RampVertex(ref v[i], uv, cr.Tan, i); else RampShown(ref v[i]); }
+            if (ramp != null && rl == null) { if (looks != null) looks.RampVertex(ref v[i], uv, cr.Tan, i); else RampShown(ref v[i]); }
+        }
+        if (rl != null)
+        {   // kit 14.1 looks: the provider's program first; declined = the ramp rule over the same vertices, then the old draw
+            if (K141Ramp(rl, mat, v, pos.Length, idx, idx.Length, false, uv, cr.Tan, ramp)) return;
+            for (int i = 0; i < pos.Length; i++) { if (looks != null) looks.RampVertex(ref v[i], uv, cr.Tan, i); else RampShown(ref v[i]); }
         }
         if (sh.Custom && SubmitUiCustom(mat, v, pos.Length, idx, tex, blend)) return;   // kit #11 gpu2: an owner-local UI program (opt-in)
         Submit(v, pos.Length, idx, ramp ?? tex, blend, sh.Sdf);
@@ -647,6 +675,29 @@ public static partial class SceneRenderer
         finally { _k12CoverOk = false; }
     }
     static bool _k12CoverOk;
+
+    /// <summary>Kit 14.1 looks (K141Looks.Backdrop): a ramp panel handed to the provider's program (IRampLooks) with the vertices before the ramp
+    /// rule and the mesh's own uv0 / tangents; the index list is filtered as Submit filters it (<paramref name="filtered"/>: already, the retained
+    /// pass's blocks). Not on a frame already covered by a black hold (the GPU-mesh path leaves those to the CPU path, whose box the black-frame
+    /// watch sees). False = drawn as before (the caller applies the ramp rule).</summary>
+    static bool K141Ramp(IRampLooks rl, NMaterial mat, Vertex[] v, int nv, int[] idx, int nIdx, bool filtered, Vector4[] uv, Vector4[] tan, NTexture ramp)
+    {
+        if (mat == null) { K141Looks.RampCount(0); return false; }
+        if (_curTarget == IntPtr.Zero && BlackFrame.CoveredSoFar) { K141Looks.RampCount(1); return false; }
+        int[] ib; int ni;
+        if (filtered) { ib = idx; ni = nIdx; }
+        else
+        {
+            if (Emit0.IBuf.Length < nIdx) Emit0.IBuf = new int[Math.Max(nIdx, Emit0.IBuf.Length * 2)];
+            ib = Emit0.IBuf; ni = 0;
+            for (int k = 0; k < nIdx; k++) { int ix = idx[k]; if (ix >= 0 && ix < nv) ib[ni++] = ix; }
+            ni -= ni % 3;
+        }
+        if (ni <= 0) { K141Looks.RampCount(2); return false; }
+        _k12Rp?.K12Break();   // kit #12 menusa (UIREPLAY): an owner-local UI draw -- the recording cannot follow it
+        if (rl.Draw(mat, v, nv, ib, ni, uv, tan, ramp)) { K141Looks.RampCount(-1); return true; }
+        K141Looks.RampCount(0); return false;
+    }
 
     /// <summary>Polish round 1: the menus' "UI/Watercolor-Background" (Lamb.UI.UIBackgroundMeshRenderer), drawn before as an untextured
     /// white sheet: the panel's colour is its 1-D ramp (_Texture1, clamped), opaque, the vertex rgb not used. How a vertex maps onto the
@@ -749,6 +800,7 @@ public static partial class SceneRenderer
 
     static void DrawWorld(NBehaviour cam, in RectF pr, float gh)
     {
+        Diag.K7Prof.SubPush(Diag.K7Prof.ZRWSetup);   // kit 14.1 render: the pass's sub-zones (profiler off or SHEPHERD_K141_ZONES=0: one bool test each; on: ~6 zones a pass + one per lit run / looks run)
         int mask = cam.Get("cullingMask") is { } cm ? Convert.ToInt32(cm is UnityEngine.LayerMask lm ? lm.value : cm) : -1;
         var view = CameraIcalls.View(cam); var proj = CameraIcalls.Proj(cam); var vp = M.Mul(proj, view);
         FrustumPlanes(in vp); if (_litFrame) _lit.BeginCamera(in vp);
@@ -759,11 +811,90 @@ public static partial class SceneRenderer
         _k11Ortho = K11World.Tie && CameraIcalls.B(cam, "orthographic", false);   // kit #11 gpu1 (SHEPHERD_K11_TIE=unity): Unity's orthographic sort key
         if (_k11Ortho) { _k11Fwd = cam.Go.Transform.Rotation * Vector3.forward; K11World._orthoCams++; }
         bool groups = Registry.SortingGroups.Count > 0; _sgCam = camPos;
-        if (groups) StampGroups();
-        foreach (var o in Registry.WorldRenderers.Snapshot())   // the SpriteRenderer / MeshRenderer records, in Objects.All order
+        Diag.K7Prof.SubPop();
+        if (groups) { Diag.K7Prof.SubPush(Diag.K7Prof.ZRWGroups); StampGroups(); Diag.K7Prof.SubPop(); }
+        Diag.K7Prof.SubPush(Diag.K7Prof.ZRWWalk);
+        int walked = 0, inMask = 0, culled0 = _culled, noScene = 0, inactive = 0;
+        // kit 14.1 render (SHEPHERD_K141_SCENEWALK, SceneRenderer.K141.cs): the snapshot as before; with the row its records are read through the
+        // active list (mode 2) or the in-scene list (mode 1) when valid, else all of them (mode 0: the full walk, which builds the lists). Off: the
+        // full walk, every record read, as before (the snapshot's own enumerator: the same records, order and disposal)
+        var snap = Registry.WorldRenderers.Snapshot();   // the SpriteRenderer / MeshRenderer records, in Objects.All order
+        int swm = K141Render.SceneWalk ? SwMode() : 0; NObj[] wl0 = swm == 2 ? _l2 : _l1; int[] wp0 = swm == 2 ? _p2 : _p1; int wn0 = swm == 2 ? _n2 : _n1;
+        if (K141Render.SceneWalk) { SwBegin(swm, snap.Count); if (swm == 2) SwUsed2++; else if (swm == 1) SwUsed1++; if (K141Render.SceneWalkCheck && swm > 0) SwCheck(in snap, swm); }
+        int si = 0, fj = -1, fi = -1, ep0 = NGameObject.SceneEpoch, ea0 = NGameObject.ActiveEpoch; bool fell = false;
+#if !SHEPHERD_EBOOT
+        // (Mac tests: SHEPHERD_K141_SWFALL=1 moves an epoch at list record swFallAt -- 0 .. the list's length, changing from pass to pass -- so the
+        //  walk takes its fallback; =check marks every record read, for the after-walk check)
+        int swFallAt = K141Render.SwFallTest && swm > 0 ? (int)((SwUsed1 + SwUsed2) * 7919L % (wn0 + 1)) : -1; bool forced = false;
+        bool[] swRead = K141Render.SceneWalkCheck && swm > 0 ? SwReadMarks(snap.Count) : null;
+#endif
+        var wen = snap.GetEnumerator();
+        // kit 14.3 prep (SceneRenderer.K143Prep.cs): the walk's reads made by fork-join jobs, chunk by chunk, each record then taking its re-checked
+        // answer here, in order (off: false, nothing below runs)
+        // kit 14.4 cprep (SceneRenderer.K144CPrep.cs): a walk list's records read and applied by the engine's C code in runs; the walk below reads
+        // only the records the C code leaves (off, or a snapshot walk: false, nothing of it runs)
+#if !SHEPHERD_NO_K144CPREP
+        bool cw = CwBegin(mask, groups, camPos, swm);
+#else
+        const bool cw = false;
+#endif
+#pragma warning disable CS0162   // (without the native prep's code cw is a constant)
+        bool pp = !cw && PrepBegin(mask, groups, camPos, swm, wl0, in snap);
+#pragma warning restore CS0162
+        int ppLen = swm == 0 ? snap.Count : wn0;
+        try {
+        while (true)
         {
-            if (o is not NComponent r || r.Destroyed || r.Go == null || r.Go.Scene == 0 || !r.Go.ActiveInHierarchy) continue;
+            if (pp && _pcOn) PrepCheckAfter(inMask, noScene, inactive, n, seq);   // (=check: the walk's answer for the record before)
+#if !SHEPHERD_NO_K144CPREP
+            if (cw && _ccOn) CwCheckAfter(inMask, noScene, inactive, n, seq);   // (kit 14.4 cprep =check: the same)
+#endif
+            NObj o;
+            if (swm == 0) { if (!wen.MoveNext()) break; o = wen.Current; fi++; }
+            else if (fj < 0)
+            {
+#if !SHEPHERD_EBOOT
+                if (si == swFallAt) { if (swm == 2) NGameObject.ActiveEpoch++; else NGameObject.SceneEpoch++; swFallAt = -1; forced = true; SwFallForced++; }
+#endif
+                if (NGameObject.SceneEpoch != ep0 || (swm == 2 && NGameObject.ActiveEpoch != ea0))
+                {   // a scene / an activeness moved under the walk: the rest of the snapshot from here, every record read (and nothing is built)
+                    fj = si > 0 ? wp0[si - 1] + 1 : 0; fell = true; SwFell++; continue;
+                }
+                if (si >= wn0) break;
+#if !SHEPHERD_NO_K144CPREP
+                if (cw)
+                {   // (the scene / activeness epochs were just tested: no managed code runs inside a native run, so they hold for all of it)
+                    if (K144CPrep.Check) CwCheckBefore(wl0, wp0, si, inMask, noScene, inactive, n, seq);   // (=check: the C code's dry answer; the walk below reads the record)
+                    else { int k = CwRun(wl0, wp0, si, wn0, ref inMask, ref noScene, ref inactive, ref n, ref seq); walked += k - si; si = k; if (si >= wn0) break; }
+                }
+#endif
+                o = wl0[si]; fi = wp0[si]; si++;
+            }
+            else { if (fj >= snap.Count) break; fi = fj; o = snap[fj++]; }
+            walked++;
+#if !SHEPHERD_EBOOT
+            if (swRead != null) swRead[fi] = true;
+            if (K143Prep.Poke > 0 && (swm == 0 || fj < 0)) PrepPoke(swm == 0 ? fi : si - 1, ppLen, wl0, in snap, swm == 0);   // (Mac test: both arms)
+#endif
+            if (pp)
+            {
+                if (swm != 0 && fj >= 0) { pp = false; PrepEnd(); _pcOn = false; }   // (the walk went on in the snapshot: the slots' places no longer match)
+                else
+                {
+                    int q = swm == 0 ? fi : si - 1;
+                    if (q >= _ppHi) PrepChunk(q, ppLen);
+                    if (K143Prep.Check) PrepCheckBefore(q, o, fi, inMask, noScene, inactive, n, seq);   // (=check: the ON arm's apply on copies, undone; the walk below reads the record)
+                    else if (PrepApply(q, o, fi, ref inMask, ref noScene, ref inactive, ref n, ref seq)) continue;
+                }
+            }
+            if (o is not NComponent r || r.Destroyed) continue;
+            if (r.Go == null) { if (K141Render.SceneWalk) { SwAdd1(o, fi); SwAdd2(o, fi); } continue; }   // (kept in the lists: a component bound during a load gets its GameObject later)
+            if (r.Go.Scene == 0) { noScene++; continue; }
+            if (K141Render.SceneWalk) SwAdd1(o, fi);
+            if (!r.Go.ActiveInHierarchy) { inactive++; continue; }
+            if (K141Render.SceneWalk) SwAdd2(o, fi);
             if ((mask & (1 << r.Go.Layer)) == 0) continue;
+            inMask++;
             // menu-speed (top hotspots): a renderer record keeps its property-bag reads while its bag is unchanged (SceneRenderer.WorldCache.cs)
             var nr = HotCfg.On ? r as NRenderer : null; var wc = nr == null ? null : nr.WC ??= new WCache();
             if (wc != null ? !wc.Enabled(nr) : r.Get("enabled") is { } en && !(en is bool eb ? eb : (bool)Conv.To(en, typeof(bool)))) continue;   // a boxed bool is what Conv.To returns as is
@@ -841,22 +972,57 @@ public static partial class SceneRenderer
                 it.Groups = grp;
             }
         }
+        if (pp && _pcOn) PrepCheckAfter(inMask, noScene, inactive, n, seq);
+#if !SHEPHERD_NO_K144CPREP
+        if (cw && _ccOn) CwCheckAfter(inMask, noScene, inactive, n, seq);
+        } finally { wen.Dispose(); if (pp) { PrepEnd(); _pcOn = false; } if (cw) { CwEnd(); _ccOn = false; } }
+#else
+        } finally { wen.Dispose(); if (pp) { PrepEnd(); _pcOn = false; } }
+#endif
+        if (K141Render.SceneWalk) SwEnd(fell);
+#if !SHEPHERD_EBOOT
+        if (swRead != null) SwCheckRead(in snap, swRead, swm, fell, fell && !(forced && NGameObject.SceneEpoch - ep0 + NGameObject.ActiveEpoch - ea0 == 1));
+#endif
+        int swSkipped = swm > 0 ? snap.Count - walked : 0; SwSkipped += swSkipped;
         if (Runtime.Visibility.On) Runtime.Visibility.AfterCameraCull();   // kit #8 (opt-in): OnBecameVisible for the renderers this camera made visible
+        Diag.K7Prof.SubPop();
+        if (Diag.K7Prof.Sub) { Diag.K7Prof.Count(Diag.K7Prof.CWalked, walked); Diag.K7Prof.Count(Diag.K7Prof.CInMask, inMask); Diag.K7Prof.Count(Diag.K7Prof.CCulled, _culled - culled0); Diag.K7Prof.Count(Diag.K7Prof.CItems, n); Diag.K7Prof.Count(Diag.K7Prof.CPasses, 1); Diag.K7Prof.Count(Diag.K7Prof.CNoScene, noScene); Diag.K7Prof.Count(Diag.K7Prof.CInactive, inactive); Diag.K7Prof.Count(Diag.K7Prof.CSwSkipped, swSkipped); if (swm > 0) Diag.K7Prof.Count(Diag.K7Prof.CSwUsed, 1); if (_curTarget != IntPtr.Zero) Diag.K7Prof.Count(Diag.K7Prof.CRtPasses, 1); }
+        Diag.K7Prof.SubPush(Diag.K7Prof.ZRWSort);
         // the old items.OrderBy(Layer).ThenBy(Order).ThenByDescending(Dist).ThenBy(Seq): Seq is unique, so the order is the one total order
         // of these keys under float.CompareTo, whatever sort finds it
-        var ord = K9Sort ? SortWorldK9(n, cam) : SortWorld(n);   // kit #9 engine (SHEPHERD_K9_SORT / _HOT): the same order (below)
+#if !SHEPHERD_NO_K144CPREP
+        var ord = K144CPrep.SortOn ? SortWorldK144(n, cam) : K9Sort ? SortWorldK9(n, cam) : SortWorld(n);   // kit 14.4 cprep: kit #9's sort with its loops in C (the same permutation)
+#else
+        var ord = K9Sort ? SortWorldK9(n, cam) : SortWorld(n);
+#endif   // kit #9 engine (SHEPHERD_K9_SORT / _HOT): the same order (below)
         var wl = K13Looks.WcWorld || K13Looks.KeyArt ? DerivedRender.WorldLooks : null;   // kit #13 looks (off: null, no call below)
+        Diag.K7Prof.SubPop();
+        Diag.K7Prof.SubPush(Diag.K7Prof.ZRWDraw);
+        // (kit 14.1 render: one zone per RUN -- consecutive lit draws, the provider's consecutive sprites + their flush -- not per draw: the intro has
+        //  ~680 lit draws a frame, two timestamps each would cost ~2 ms a frame on the device. A lit run ends at the next draw that is not lit.)
+        bool prof = Diag.K7Prof.Sub, inLooks = false, inLit = false; int lits = 0, looks = 0, shapes = 0;
+        bool split = prof && K143Lit.Split, splitIn = false; long splitT = 0;   // kit 14.3 lit: the lit zone's split (off: one bool test a draw)
         for (int k = 0; k < n; k++)
         {
             ref var it = ref _wi[ord[k]];
             if (wl != null)
             {   // kit #13 looks (IWorldLooks): a claimed sprite goes to the provider; anything else first flushes what the provider has queued
-                if (!it.Mesh && it.Shape == null && it.Mat != null && K13WlClaims(wl, it.Mat) && !_litOn
-                    && wl.Sprite(new WorldSprite { Mat = it.Mat, Sprite = it.Sprite, Tint = it.Col, FlipX = it.Fx, FlipY = it.Fy, Mpb = it.R?.Get("__mpb") as Dictionary<int, object>, Lw = it.Lw, Vp = vp, View = view, Pr = Um.ToRect(in pr), Gh = gh, CamPos = camPos, Tex = it.Sprite.Texture, Blend = it.Blend }))
-                    continue;
-                if (wl.Pending) wl.Flush();
+                if (!it.Mesh && it.Shape == null && it.Mat != null && K13WlClaims(wl, it.Mat) && !_litOn)
+                {
+                    if (prof && !inLooks) { LitRunEnd(ref inLit); Diag.K7Prof.SubPush(Diag.K7Prof.ZRWLooks); inLooks = true; }
+                    if (wl.Sprite(new WorldSprite { Mat = it.Mat, Sprite = it.Sprite, Tint = it.Col, FlipX = it.Fx, FlipY = it.Fy, Mpb = it.R?.Get("__mpb") as Dictionary<int, object>, Lw = it.Lw, Vp = vp, View = view, Pr = Um.ToRect(in pr), Gh = gh, CamPos = camPos, Tex = it.Sprite.Texture, Blend = K141Looks.WorldBlend ? K141Looks.WorldBlendOf(it.Mat, it.Blend) : it.Blend }))   // (kit 14.1 looks: the pass's blend; off: the name rule)
+                    { looks++; continue; }
+                }
+                if (wl.Pending) { if (prof && !inLooks) { LitRunEnd(ref inLit); Diag.K7Prof.SubPush(Diag.K7Prof.ZRWLooks); inLooks = true; } wl.Flush(); }
+                if (inLooks) { Diag.K7Prof.Pop(); inLooks = false; }
             }
-            if (it.Shape != null) { SpriteShapes.Draw(it.Shape, it.Mats, it.Col, in it.Lw, in vp, in pr, gh); continue; }   // (built here, also with SHEPHERD_MT_RENDER=1)
+            if (it.Shape != null)
+            {
+                if (prof) { shapes++; LitRunEnd(ref inLit); Diag.K7Prof.SubPush(Diag.K7Prof.ZRWShape); }
+                SpriteShapes.Draw(it.Shape, it.Mats, it.Col, in it.Lw, in vp, in pr, gh);   // (built here, also with SHEPHERD_MT_RENDER=1)
+                if (prof) Diag.K7Prof.Pop();
+                continue;
+            }
             if (!it.Mesh)
             {
                 var ns = it.Sprite;
@@ -865,15 +1031,21 @@ public static partial class SceneRenderer
                 {   // (the common draw: the MT branch inline, so the single-threaded path makes no extra call.) Fidelity round 1: the owner-local
                     // lit model decides per draw (LitBegin); a lit draw is built here, never captured for the render thread -- its shading runs
                     // at the draw, on this thread, and its DrawAdd goes to the backend (MT: recorded, in order)
+                    if (split) { splitIn = inLit; splitT = System.Diagnostics.Stopwatch.GetTimestamp(); }   // kit 14.3 lit (SHEPHERD_K143_LITSPLIT=1, profiler on): the zone's split
                     LitBegin(it.Mat, in it.Lw, true);
+                    if (split) LitSplitBegin(splitIn, ref splitT);
+                    if (prof) LitRun(ref inLit, ref lits);   // (kit 14.1 render: a lit run's zone opens / closes here)
+                    if (split && !splitIn && inLit) splitT = System.Diagnostics.Stopwatch.GetTimestamp();   // (kit 14.3 lit, verify round: a run's first lit draw -- the zone's own push is not a capture)
                     if (K11World.NoPix && !_litOn && NoPixBuild(it.Col, it.Blend, ns.Texture)) K11World._noPixBuild++;   // kit #11 gpu1 (off: one bool test)
                     else if (_k11ProjOn && !_litOn && K11ProjSprite(ref it, ns, in vp)) { }   // kit #11 gpu1: projected on the GPU (SHEPHERD_K11_GPUPROJ=1)
                     else if (_k11Cur != null && !_litOn) K11Sprite(ref it, ns, in vp, in pr, gh);   // kit #11 gpu1: the change signature (SHEPHERD_K11_REUSE=1)
-                    else if (_litOn || !_mtDefer || !MtRender.Cur.Sprite(ns.Vertices, ns.Uv, ns.Triangles, it.Fx, it.Fy, in it.Lw, in vp, in pr, gh, ns.Texture, it.Col, it.Blend, ns.GeomShared))
+                    else if (_litOn ? !(_litMt != null && _mtDefer && LitCaptured(MtRender.Cur.Sprite(ns.Vertices, ns.Uv, ns.Triangles, it.Fx, it.Fy, in it.Lw, in vp, in pr, gh, ns.Texture, it.Col, it.Blend, ns.GeomShared, _litMt), prof))
+                                    : !_mtDefer || !MtRender.Cur.Sprite(ns.Vertices, ns.Uv, ns.Triangles, it.Fx, it.Fy, in it.Lw, in vp, in pr, gh, ns.Texture, it.Col, it.Blend, ns.GeomShared))   // (kit 14.2 world: a lit draw too)
                         Emit0.EmitSprite(ns.Vertices, ns.Uv, ns.Triangles, it.Fx, it.Fy, in it.Lw, in vp, in pr, gh, ns.Texture, it.Col, it.Blend);
+                    if (split && _litOn) _splitCap += System.Diagnostics.Stopwatch.GetTimestamp() - splitT;
                     LitEnd();
                 }
-                else { FxDraw(it.Mat, fx, fb); if (fx != ShaderPolicy.Kind.Skip) EmitSprite(ns, ns.Vertices, ns.Uv, ns.Triangles, it.Fx, it.Fy, in it.Lw, in vp, in pr, gh, ns.Texture, fx == ShaderPolicy.Kind.Grab ? GrabTint(it.Mat, it.Col) : it.Col, fb); }
+                else { if (prof) LitRunEnd(ref inLit); FxDraw(it.Mat, fx, fb); if (fx != ShaderPolicy.Kind.Skip) EmitSprite(ns, ns.Vertices, ns.Uv, ns.Triangles, it.Fx, it.Fy, in it.Lw, in vp, in pr, gh, ns.Texture, fx == ShaderPolicy.Kind.Grab ? GrabTint(it.Mat, it.Col) : it.Col, fb); }
             }
             else
             {
@@ -891,31 +1063,61 @@ public static partial class SceneRenderer
                         case ShaderPolicy.Kind.Normal:
                         {
                             uint bs = ShaderOf(mat?.ShaderName ?? "").BlendSpine;
+                            if (split) { splitIn = inLit; splitT = System.Diagnostics.Stopwatch.GetTimestamp(); }   // kit 14.3 lit: as for sprites
                             LitBegin(mat, in it.Lw, false);   // (fidelity round 1: a lit draw is built here, as for sprites)
+                            if (split) LitSplitBegin(splitIn, ref splitT);
+                            if (prof) LitRun(ref inLit, ref lits);
+                            if (split && !splitIn && inLit) splitT = System.Diagnostics.Stopwatch.GetTimestamp();   // (as for sprites)
                             bool skip0 = it.Spine && !_litOn;   // kit #7 spine: never a lit draw (the lit model adds light whatever the vertex colour)
                             // (kit #7 integration: `sub` = the probes track's G6 triangle list -- culled triangles as -1, dropped by Emit's index filter before
                             //  the spine track's colour-0 filter sees the indices)
                             if (K11World.NoPix && !_litOn && NoPixBuild(tint, bs, tex)) K11World._noPixBuild++;   // kit #11 gpu1 (off: one bool test)
                             else if (_k11ProjOn && !_litOn && K11ProjMesh(ref it, s, sub, tex, tint, bs, skip0, in vp)) { }   // kit #11 gpu1 (SHEPHERD_K11_GPUPROJ=1)
                             else if (_k11Cur != null && !_litOn) K11Mesh(ref it, s, sub, tex, tint, bs, skip0, in vp, in pr, gh);   // kit #11 gpu1 (SHEPHERD_K11_REUSE=1)
-                            else if (_litOn || !_mtDefer || !MtRender.Cur.Mesh(it.Pos, it.MCol, it.Uv, sub, in it.Lw, in vp, in pr, gh, tex, tint, bs, skip0))
+                            else if (_litOn ? !(_litMt != null && _mtDefer && LitCaptured(MtRender.Cur.Mesh(it.Pos, it.MCol, it.Uv, sub, in it.Lw, in vp, in pr, gh, tex, tint, bs, skip0, _litMt), prof))
+                                            : !_mtDefer || !MtRender.Cur.Mesh(it.Pos, it.MCol, it.Uv, sub, in it.Lw, in vp, in pr, gh, tex, tint, bs, skip0))   // (kit 14.2 world: a lit draw too)
                                 Emit0.EmitMesh(it.Pos, it.MCol, it.Uv, sub, in it.Lw, in vp, in pr, gh, tex, tint, bs, skip0);
+                            if (split && _litOn) _splitCap += System.Diagnostics.Stopwatch.GetTimestamp() - splitT;
                             LitEnd();
                             break;
                         }
-                        case ShaderPolicy.Kind.Skip: FxDraw(mat, fx, fb); break;
+                        case ShaderPolicy.Kind.Skip: if (prof) LitRunEnd(ref inLit); FxDraw(mat, fx, fb); break;
                         case ShaderPolicy.Kind.Glow:   // fidelity round 1: the owner-local post effects may draw it (their sphere glow, built and submitted here); else the engine's
-                            FxDraw(mat, fx, fb); if (_post == null || !_post.AdditiveGlow(it.MeshRec, mat, mpb, it.Subs[s], in it.Lw, in vp, Um.ToRect(in pr), gh, camPos, tint)) EmitGlow(it.MeshRec, it.Subs[s], in it.Lw, in vp, in pr, gh, tint, camPos, fb); break;
-                        default: FxDraw(mat, fx, fb); EmitMesh(it.Pos, it.MCol, it.Uv, sub, in it.Lw, in vp, in pr, gh, tex ?? WhiteTex(), fx == ShaderPolicy.Kind.Grab ? GrabTint(mat, tint) : tint, fb); break;
+                            if (prof) LitRunEnd(ref inLit); FxDraw(mat, fx, fb); if (_post == null || !_post.AdditiveGlow(it.MeshRec, mat, mpb, it.Subs[s], in it.Lw, in vp, Um.ToRect(in pr), gh, camPos, tint)) EmitGlow(it.MeshRec, it.Subs[s], in it.Lw, in vp, in pr, gh, tint, camPos, fb); break;
+                        default: if (prof) LitRunEnd(ref inLit); FxDraw(mat, fx, fb); EmitMesh(it.Pos, it.MCol, it.Uv, sub, in it.Lw, in vp, in pr, gh, tex ?? WhiteTex(), fx == ShaderPolicy.Kind.Grab ? GrabTint(mat, tint) : tint, fb); break;
                     }
                 }
             }
         }
-        if (wl != null) { if (wl.Pending) wl.Flush(); wl.PassEnd(); }   // kit #13 looks: the provider's queued draws, before the pass ends; its per-pass tick
+        if (prof) LitRunEnd(ref inLit);
+        if (wl != null)
+        {   // kit #13 looks: the provider's queued draws, before the pass ends; its per-pass tick
+            if (wl.Pending) { if (prof && !inLooks) { Diag.K7Prof.SubPush(Diag.K7Prof.ZRWLooks); inLooks = true; } wl.Flush(); }
+            if (inLooks) { Diag.K7Prof.Pop(); inLooks = false; }
+            wl.PassEnd();
+        }
+        Diag.K7Prof.SubPop();
+        if (prof) { Diag.K7Prof.Count(Diag.K7Prof.CLit, lits); Diag.K7Prof.Count(Diag.K7Prof.CLooks, looks); Diag.K7Prof.Count(Diag.K7Prof.CShapes, shapes); }
+        if (split) { Diag.K7Prof.Count(Diag.K7Prof.CLitBeginUs, _splitBegin * 1000000 / System.Diagnostics.Stopwatch.Frequency); Diag.K7Prof.Count(Diag.K7Prof.CLitCapUs, _splitCap * 1000000 / System.Diagnostics.Stopwatch.Frequency); _splitBegin = _splitCap = 0; }
+        if (prof && K144Render.LitMemo != 0) K144Render.ProfCounts();   // kit 14.4 render: the lit model's kept / decided answers in this pass
+        Diag.K7Prof.SubPush(Diag.K7Prof.ZRWEnd);
         if (_k11Cur != null) K11End();
         if (_k11ProjOn) { K11ProjEnd(); _k11ProjOn = false; }
         for (int k = 0; k < n; k++) { ref var it = ref _wi[k]; it.Sprite = null; it.Pos = null; it.MCol = null; it.Uv = null; it.Mats = null; it.Mpb = null; it.Groups = null; it.Mat = null; it.MeshRec = null; it.Shape = null; it.Go = null; it.R = null; if (it.Subs != null) Array.Clear(it.Subs); }   // keep nothing alive
+        Diag.K7Prof.SubPop();
     }
+    /// <summary>Kit 14.1 render (profiler on): after LitBegin, a lit draw opens the lit run's zone (if none is open), an unlit one closes it.</summary>
+    static void LitRun(ref bool inLit, ref int lits)
+    {
+        if (_litOn) { lits++; if (!inLit) { Diag.K7Prof.SubPush(Diag.K7Prof.ZRWLit); inLit = true; } }
+        else if (inLit) { Diag.K7Prof.Pop(); inLit = false; }
+    }
+    static void LitRunEnd(ref bool inLit) { if (inLit) { Diag.K7Prof.Pop(); inLit = false; } }
+    /// <summary>Kit 14.3 lit (SHEPHERD_K143_LITSPLIT=1, profiler on): after LitBegin -- its time joins the split when the lit zone was open around it
+    /// (a run's first Begin is outside the zone); t becomes now (a lit draw's capture is timed from here; at a run's first lit draw from after
+    /// LitRun's zone push, verify round: the push is the profiler's, neither the decision nor a capture).</summary>
+    static long _splitBegin, _splitCap;
+    static void LitSplitBegin(bool zoneOpen, ref long t) { long n = System.Diagnostics.Stopwatch.GetTimestamp(); if (zoneOpen) _splitBegin += n - t; t = n; }
     /// <summary>Kit #11 gpu1, SHEPHERD_K11_NOPIX=1: a normal unlit world draw whose every vertex comes out fully transparent -- the tint's alpha
     /// is 0, and every vertex colour is (vertex colour or white) x tint -- under a blend that then keeps the pixel (K11World.ClearBlend) is not
     /// built at all (the animation that set the tint keeps running: it is game code). The premultiplied blends need the vertex rgb 0 as well:
@@ -945,7 +1147,21 @@ public static partial class SceneRenderer
     // ---------- fidelity round 1: the lit model's hooks (the model itself is owner-local: Render/DerivedRender.cs ILitShading) ----------
     static ILitShading _lit; static IPostEffects _post; static bool _litOn, _litFrame;
     /// <summary>Last frame's lit draws and fogged vertices (the [render] frame line; 0 without the owner-local lit model).</summary>
-    internal static (int Lit, int Fog) ShadingStats => _lit?.LastStats ?? default;
+    internal static (int Lit, int Fog) ShadingStats { get { var s = _lit?.LastStats ?? default; return (s.Lit, s.Fog + (int)_litMtFog); } }   // (kit 14.2 world: + the render thread's)
+    // ---------- kit 14.2 world (Render/K142World.cs): lit draws captured for the render thread ----------
+    /// <summary>This frame's lit model as ILitShadingMt when its lit draws may be captured (SHEPHERD_MT_RENDER=1, the row on, a provider of api 8 that
+    /// implements it), else null; the screen cameras' passes capture only while _mtDefer (a target camera's pass builds here).</summary>
+    static ILitShadingMt _litMt; static long _litMtFog;
+    static void K142Frame(bool mt)
+    {
+        var m = DerivedRender.ProviderApi >= 8 ? _lit as ILitShadingMt : null;
+        K142World.Say(m != null, mt);
+        _litMt = K142World.LitMt && mt ? m : null;
+        K143Lit.Frame(_lit, _litMt != null, MtRender.Inner(G));   // kit 14.3 lit: the GPU form's line, once (and the model the render thread asks for)
+        K144Render.Say();   // kit 14.4 render: the kept-decision row's line, once
+    }
+    /// <summary>The capture's answer, counted for the profiler (a lit draw that went to the render thread).</summary>
+    static bool LitCaptured(bool captured, bool prof) { if (captured && prof) Diag.K7Prof.Count(Diag.K7Prof.CLitMt, 1); return captured; }
     /// <summary>Before a normal world draw: the lit model decides whether this draw is lit (then SubmitFiltered hands it the triangles).</summary>
     internal static void LitBegin(NMaterial mat, in Matrix4x4 lw, bool sprite) => _litOn = _litFrame && _lit.Begin(mat, in lw, sprite);   // (an inactive frame: Begin would return false)
     internal static void LitEnd() { if (_litOn) { _litOn = false; _lit.End(); } }
@@ -1159,6 +1375,7 @@ public static partial class SceneRenderer
     public static int LastCulled, LastClipTris, LastDropTris;
     internal static void FrustumPlanes(in Matrix4x4 m)
     {
+        _fpEpoch++;   // (kit 14.3 prep: a render prep slot's cull / sort answers were read under the planes of one epoch -- SceneRenderer.K143Prep.cs)
         for (int k = 0; k < 6; k++)
         {
             int row = k >> 1; float s = (k & 1) == 0 ? 1f : -1f;   // left/right (row 0), bottom/top (row 1), near/far (row 2)
@@ -1242,7 +1459,7 @@ public static partial class SceneRenderer
     {
         if (ni - ni % 3 < 3) return;
         ni -= ni % 3;
-        if (_curTarget == IntPtr.Zero && !_k12NoColour) BlackFrame.Draw(v, nv, ni, tex, blend, G.W, G.H);   // kit #4 M1 (reads the draw, changes nothing; every screen draw: one drawn on top of a cover counts -- text, Spine, any mesh -- k4 review; kit #12: not a draw that writes no colour)
+        if (_curTarget == IntPtr.Zero && !_k12NoColour) BlackFrame.Draw(v, nv, ni, tex, blend, G.W, G.H, !sdf && !_litOn);   // kit #4 M1 (reads the draw, changes nothing; every screen draw: one drawn on top of a cover counts -- text, Spine, any mesh -- k4 review; kit #12: not a draw that writes no colour; kit 15 mem: the plain path's colour is texture x vertex colour -- BlackFrame.BlackOnBlack)
         var h = Handle(tex, sdf);
         if (sdf && K13Looks.Sdf && _k13SdfCr != null && K13SdfSubmit(v, nv, ib, ni, h, blend)) return;   // kit #13 looks: TMP's distance field exactly (off: one bool test)
         if (_litOn && !sdf) { LitDraw(v, nv, ib, ni, h, blend); return; }   // fidelity round 1: lit shaders (owner-local; world draws only)
@@ -1270,6 +1487,7 @@ public static partial class SceneRenderer
         if (tl == null || mat == null || G is not IK13Sdf gs || UiCap != null || _k12Rp != null || RenderCheck.On) return false;
         if (blend != BLENDMODE_BLEND && blend != BLENDMODE_BLEND_PREMULTIPLIED) return false;
         var uv1 = K13Looks.CrUv1(cr); if (uv1 == null || uv1.Length < nv) return false;
+        if (Runtime.K15Quote.Of(cr, false) is var qz && qz != 1f) uv1 = K15QuoteUv1(uv1, nv, qz);   // kit 15 fixes: a zoomed quote's glyph scale x the zoom (TMP's own rule for a scaled text)
         int f = Runtime.Time.FrameCount;
         if (f != _k13SdfFrame)
         {   // a new frame: arrays more than twice the largest draw of the last frame (and over 4096 vertices: 192 KiB) go back to that size
@@ -1288,6 +1506,15 @@ public static partial class SceneRenderer
         K13Looks.SdfDraws++; LastDraws++; LastTris += ni / 3;
         if (RenderCheck.Live is { } live) { live.Draw(h, xb, true, vs, ix); live.PerspF(pv); }
         return true;
+    }
+    static Vector2[] _k15Uv1 = new Vector2[0];
+    /// <summary>Kit 15 fixes (Runtime/K15Quote.cs): a zoomed text's second uv channel with the glyph scale (y) times the zoom -- what TMP writes for a
+    /// text whose transform is scaled by it (its scale follows the lossy scale), so the exact distance field keeps its edge ~1 px wide on screen.</summary>
+    static Vector2[] K15QuoteUv1(Vector2[] uv1, int nv, float z)
+    {
+        if (_k15Uv1.Length < nv) _k15Uv1 = new Vector2[Math.Max(nv, _k15Uv1.Length * 2)];
+        for (int i = 0; i < nv; i++) { var u = uv1[i]; u.y *= z; _k15Uv1[i] = u; }
+        return _k15Uv1;
     }
     /// <summary>Kit #13 looks (RenderKit.GpuMeshOk): SubmitGpuMesh's refusal tests, without a draw.</summary>
     internal static bool GpuMeshOk => G is IGpuMesh && !RenderCheck.On && UiCap == null && !_litOn && !(_curTarget == IntPtr.Zero && BlackFrame.CoveredSoFar && !_k12CoverOk);
@@ -1329,7 +1556,25 @@ public static partial class SceneRenderer
     }
     /// <summary>Fidelity round 1 (main's SubmitFiltered): the draw of v[0..nv) with Emit0.IBuf[0..ni) -- what the owner-local code's draws go
     /// through (RenderKit.Submit) and SpriteShapes.Draw: built on this thread, submitted like any world draw (the lit path while a lit draw is open).</summary>
-    internal static void SubmitFiltered(Vertex[] v, int nv, int ni, NTexture tex, uint blend, bool sdf) => SubmitIdx(v, nv, Emit0.IBuf, ni, tex, blend, sdf);
+    internal static void SubmitFiltered(Vertex[] v, int nv, int ni, NTexture tex, uint blend, bool sdf)
+    {
+        // kit 15 fixes (verify round; Render/K15Guard.cs): a draw whose polygons the guard band clipped goes with its clip w (perspective-correct, as
+        // Unity's GPU draws it) -- sprite shapes and the owner-local draws otherwise go affine; every other draw exactly as before
+        bool band = Emit0.TakeBand();
+#if !SHEPHERD_EBOOT
+        if (band && K15Guard.DumpOn(Runtime.Time.FrameCount)) K15Guard.DumpDraw(Runtime.Time.FrameCount, v, Emit0.IBuf, ni - ni % 3);   // (Mac: SHEPHERD_K15_GUARD_DUMP)
+#endif
+        // kit 15.1 (owner 28 Nov, the intro bridge: "it stretches"): a shape / owner-local draw whose depth spans a lot (its nearest corner much
+        // closer than its farthest: a piece reaching from near the camera into the distance) is drawn with its w too -- the affine mapping smears
+        // its texture there (the bridge's stretched strip and thin lines, kit 15 STEP 3). Every other draw exactly as before.
+        // SHEPHERD_K151_SHAPEPERSP=0 = kit 15 (only band-clipped draws), SHEPHERD_K151_SHAPEPERSP_RATIO=<r> (default 1.25).
+        bool span = !band && ShapePersp && K13Looks.Persp && !sdf && Emit0.WSpanOver(nv, ShapePerspRatio);
+        if ((band || span) && K13Looks.Persp && !sdf && Emit0.PerspWOf(nv) is { } w) { if (span) ShapePerspDraws++; SubmitIdxW(v, nv, Emit0.IBuf, ni, tex, blend, w); return; }
+        SubmitIdx(v, nv, Emit0.IBuf, ni, tex, blend, sdf);
+    }
+    internal static readonly bool ShapePersp = Environment.GetEnvironmentVariable("SHEPHERD_K151_SHAPEPERSP") != "0";
+    static readonly float ShapePerspRatio = float.TryParse(Environment.GetEnvironmentVariable("SHEPHERD_K151_SHAPEPERSP_RATIO"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var spr) && spr >= 1f ? spr : 1.25f;
+    internal static long ShapePerspDraws;
     /// <summary>Kit #6 gpulight (RenderKit.SubmitGpuMesh): a static-mesh draw whose vertices the GPU makes (IGpuMesh), with SubmitIdx's
     /// bookkeeping: the texture handle (uploaded on demand), the draw counters (LastTris: every triangle of the range, culled ones included)
     /// and the stream-hash record (kind 7). False -- nothing done, the caller builds the draw on the CPU -- when the backend has no such
@@ -1352,17 +1597,24 @@ public static partial class SceneRenderer
     }
     /// <summary>The index buffer of the lit draw being shaded (RenderKit.Indices while ILitShading.Draw runs; else Emit0.IBuf).</summary>
     internal static int[] LitIdx;
+    /// <summary>Kit 14.2 world, SHEPHERD_STREAM_HASH_ADD=1 (Mac tests): the added colours the lit model's Draw handed DrawAdd (MtBackendGpu keeps a copy).</summary>
+    internal static FColor[] HashAddBuf = new FColor[0]; internal static int HashAddN = -1;
     /// <summary>A lit draw: the owner-local model shades v[0..nv) in place and draws it through IAddDraw (the backend: SHEPHERD_MT_RENDER=1, the
     /// proxy records it with its added colours). The draw's index buffer is handed over as RenderKit.Indices (a world draw's is Emit0.IBuf;
     /// passing it explicitly keeps the contract exact for any caller). SHEPHERD_STREAM_HASH: the shaded vertices and indices are hashed as a
     /// lit draw (kind 6; its per-vertex added colours stay inside the owner-local code: MtCheck compares them when the switch is on).</summary>
     static void LitDraw(Vertex[] v, int nv, int[] ib, int ni, IntPtr h, uint blend)
     {
-        LitIdx = ib;
+        if (Diag.K7Prof.Sub) Diag.K7Prof.Count(Diag.K7Prof.CLitVerts, nv);   // (kit 14.1 render: the vertices the lit model shades on this thread)
+        LitIdx = ib; if (K142World.HashAdd) HashAddN = -1;
         try { _lit.Draw(v, nv, ni, h, blend); }
         finally { LitIdx = null; }
         LastDraws++; LastTris += ni / 3;
-        if (RenderCheck.Live is { } live && !RenderCheck.On) live.Lit(h, blend, new Span<Vertex>(v, 0, nv), new Span<int>(ib, 0, ni));
+        if (RenderCheck.Live is { } live && !RenderCheck.On)
+        {
+            live.Lit(h, blend, new Span<Vertex>(v, 0, nv), new Span<int>(ib, 0, ni));
+            if (K142World.HashAdd && HashAddN >= 0) live.PerspF(new ReadOnlySpan<FColor>(HashAddBuf, 0, HashAddN));   // (kit 14.2 world, Mac tests: the added colours in the stream)
+        }
     }
 
     /// <summary>Handle's side-effect-free part (menu-speed, multicore stage): true with the handle Handle(t, sdf) returns when it would return it
@@ -1375,12 +1627,13 @@ public static partial class SceneRenderer
         if (t == null || t.Destroyed) return true;
         if (t.IsRenderTexture || !t.Loaded) return false;
         if ((Assets.Diet.KeepRgba ? t.Rgba == null : t.Rgba == null && (t.Src == null || t.DecodeFailed)) || t.Width <= 0) return true;
-        if (sdf ? t.CachedSdf && t.CacheVSdf == t.Version : t.Cached && t.CacheV == t.Version) { h = sdf ? t.CacheHSdf : t.CacheH; return true; }
+        if (sdf ? t.CachedSdf && t.CacheVSdf == t.Version : t.Cached && t.CacheV == t.Version) { h = sdf ? t.CacheHSdf : t.CacheH; t.TmDrawn = Runtime.Time.FrameCount; return true; }   // (kit 14.1 texmem: a draw asked for it)
         return false;
     }
     internal static IntPtr Handle(NTexture t, bool sdf)
     {
         if (t == null || t.Destroyed) return IntPtr.Zero;
+        t.TmDrawn = Runtime.Time.FrameCount;   // kit 14.1 texmem (K141TexMem): the last frame a draw asked for this texture
         if (t.IsRenderTexture) { t.RtSampled = Runtime.Time.FrameCount; return RtHandle(t); }   // polish round 2: the RT's render target
         if (!t.Loaded) RenderIcalls.Tex(t.Managed);
         // V3 diet: a pristine asset texture has no RGBA copy between uploads -> decode for the upload, then let it go
@@ -1390,22 +1643,37 @@ public static partial class SceneRenderer
         bool found = sdf ? t.CachedSdf : t.Cached; var e = sdf ? (h: t.CacheHSdf, ver: t.CacheVSdf) : (h: t.CacheH, ver: t.CacheV);
         if (found && e.ver == t.Version) return e.h;
         if (Assets.PackRecorder.On) Assets.PackRecorder.Texture(t, sdf ? 1 : 0);
-        if (t.Rgba == null && t.Src?.Image is { TopDown: true })   // V3 pack: GPU image (reduced DXT / RGBA), uploaded as stored
+        // kit 14.1 texmem row A (K141TexMem.ReleasedSrc): a copy row A released comes back from the pack source it was made from while the
+        // texture is unchanged (its Version), whatever CPU pixels the game read or wrote since -- kit 14 kept serving that copy (off: one bool test)
+        var k141src = K141TexMem.On ? K141TexMem.ReleasedSrc(t, sdf) : null;
+        if (k141src != null || (t.Rgba == null && t.Src?.Image is { TopDown: true }))   // V3 pack: GPU image (reduced DXT / RGBA), uploaded as stored
         {
-            var hp = Assets.PackAssets.Upload(t, sdf, G);
+            long k141s = k141src != null ? K141TexMem.SyncBeforeReupload() : 0;   // (SHEPHERD_MT_RENDER=1: the frame's recorded commands run first, outside the timing)
+            long k141t = System.Diagnostics.Stopwatch.GetTimestamp();
+            var src0 = t.Src; if (k141src != null) t.Src = k141src;
+            IntPtr hp;
+            bool k142z = Diag.K7Prof.Sub; if (k142z) Diag.K7Prof.Push(Diag.K7Prof.ZUpload);   // kit 14.2 menu: the upload's own zone + count rows (profiler only)
+            try { hp = Assets.PackAssets.Upload(t, sdf, G); }
+            finally { t.Src = src0; if (k142z) { Diag.K7Prof.Pop(); Diag.K7Prof.Count(Diag.K7Prof.CUploads, 1); Diag.K7Prof.Count(Diag.K7Prof.CUploadKiB, ((k141src ?? src0)?.Image?.Length ?? 0) / 1024); } }
+            long k141e = System.Diagnostics.Stopwatch.GetTimestamp();
             if (e.h != IntPtr.Zero) G.DestroyTexture(e.h);
-            Cache(t, sdf, hp); return hp;
+            Cache(t, sdf, hp);
+            if (K141TexMem.On) K141TexMem.Uploaded(t, hp, sdf, k141src, k141e - k141t, k141s);   // kit 14.1 texmem: row A's list (off: one bool test)
+            if (K142Pics.Verify) K142Pics.Uploaded(t, sdf, hp, k141src != null, (k141src ?? src0)?.Image);   // kit 14.2 pics (test arm): the upload's memory check (off: one bool test)
+            return hp;
         }
         if (G is ICompressedUpload { Dxt: true } cu && !sdf && GlTextures.Compressed(t, cu) is var hc && hc != IntPtr.Zero)   // SHEPHERD_GL_DXT=1 only
         {
             if (e.h != IntPtr.Zero) G.DestroyTexture(e.h);
             Cache(t, sdf, hc); return hc;
         }
+        bool k142u = Diag.K7Prof.Sub; if (k142u) Diag.K7Prof.Push(Diag.K7Prof.ZUploadPx);   // kit 14.2 menu: a CPU-pixel texture's (re-)upload -- a font atlas the game filled, a texture it wrote (profiler only)
         Assets.PackRecorder.InUpload = true;
-        var px = RenderIcalls.Pixels(t, keep: false); Assets.PackRecorder.InUpload = false; if (px == null) return IntPtr.Zero;
+        var px = RenderIcalls.Pixels(t, keep: false); Assets.PackRecorder.InUpload = false; if (px == null) { if (k142u) Diag.K7Prof.Pop(); return IntPtr.Zero; }
         if (e.h != IntPtr.Zero) G.DestroyTexture(e.h);
         // sdf: the backend renders the distance field (SDL bakes it into a copy on upload, GL applies it in the shader)
         var h = G.CreateTexture(t.Width, t.Height, px, t.FilterMode != 0, sdf, owned: !ReferenceEquals(px, t.Rgba));
+        if (k142u) { Diag.K7Prof.Pop(); Diag.K7Prof.Count(Diag.K7Prof.CUploadsPx, 1); Diag.K7Prof.Count(Diag.K7Prof.CUploadPxKiB, (long)t.Width * t.Height * 4 / 1024); }
         Cache(t, sdf, h); return h;
     }
     static void Cache(NTexture t, bool sdf, IntPtr h)

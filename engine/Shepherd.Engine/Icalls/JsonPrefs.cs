@@ -30,14 +30,39 @@ static class JsonIcalls
     }
     static object FromJson(string json, object target, Type type)
     {
+        // kit 14.3 boot (Runtime/JsonMemo.cs): while a recorded run of documents is armed on this thread, a new object's fill comes from the recording
+        // (no parse); while the pack builder records, the fill below reports what it set. Not armed (every other call): one test.
+        bool memo = target == null && JsonMemo.Active;
+        if (memo && JsonMemo.TryFill(json, type, New, out var made)) return made;
+        if (!memo) return FromJsonParse(json, target, type, false);
+        JsonMemo.CallBegin(json, type);
+        bool ok = false;
+        try { var r = FromJsonParse(json, target, type, true); ok = true; return r; }
+        finally { JsonMemo.CallEnd(ok); }
+    }
+    static object FromJsonParse(string json, object target, Type type, bool memo)
+    {
         using var doc = JsonDocument.Parse(json, new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
         if (target == null)
         {
             if (typeof(UObject).IsAssignableFrom(type)) throw new ArgumentException("Cannot deserialize JSON to new instances of type '" + type.Name + ".'");
             target = New(type);
         }
-        Fill(target, target.GetType(), doc.RootElement, 0);
+        if (memo) FillRecorded(target, target.GetType(), doc.RootElement);
+        else Fill(target, target.GetType(), doc.RootElement, 0);
         return target;
+    }
+    /// <summary>Fill at the root, each set reported to the recorder (the same statements as Fill's; JsonMemo.Set takes the value handed to SetValue).</summary>
+    static void FillRecorded(object target, Type t, JsonElement e)
+    {
+        if (e.ValueKind != JsonValueKind.Object) { JsonMemo.Fail(); return; }
+        var fs = SerRules.Fields(t);
+        for (int i = 0; i < fs.Length; i++)
+        {
+            var f = fs[i];
+            if (e.TryGetProperty(f.Name, out var v)) { try { var val = Value(v, f.FieldType, 1, f.GetValue(target)); f.SetValue(target, val); JsonMemo.Set(i, f, val); } catch (Exception ex) { JsonMemo.Fail(); Log.Warn($"JsonUtility {t.Name}.{f.Name}: {ex.Message}"); } }
+        }
+        if (target is ISerializationCallbackReceiver r) r.OnAfterDeserialize();
     }
     static object New(Type t) => t.IsValueType ? Activator.CreateInstance(t) : t.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, Type.EmptyTypes) is { } c ? c.Invoke(null) : System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(t);
     static void Fill(object target, Type t, JsonElement e, int depth)

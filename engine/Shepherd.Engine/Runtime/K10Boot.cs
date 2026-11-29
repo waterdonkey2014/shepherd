@@ -58,11 +58,49 @@ public static unsafe class K10Boot
     public static void Tick(int frame)
     {
         if (!On) return;
-        if (!_ended && frame >= 1 && !K12BootSeq.HoldsBootScreen) End(K12BootSeq.On ? "the Main Menu (kit #12 boot sequence: the loading screen until the menu)" : "the game's first frame: every frame from here is the game's own", frame);
-        if (!_lined) foreach (var s in Scenes.All.Values) if (s.Name == "Main Menu") { BootLine(frame); break; }
+        if (!_ended && frame >= 1 && !K12BootSeq.HoldsBootScreen && !HeldBlack(frame))
+            End(_heldFell ? "the hold's fallback after " + _heldBlack.ToString() + " all-black frame(s)"
+                : _heldBlack > 0 ? (K12BootSeq.On ? "the first frame not all black after the sequence's hold" : "the game's first frame not all black") + " (" + _heldBlack.ToString() + " all-black frame(s) held)"
+                : K12BootSeq.On ? "the Main Menu (kit #12 boot sequence: the loading screen until the menu)" : "the game's first frame: every frame from here is the game's own", frame);
+        if (_menuFrame < 0) foreach (var s in Scenes.All.Values) if (s.Name == "Main Menu") { _menuFrame = frame; _menuMs = Diag.K7.Ms(Stopwatch.GetTimestamp()); break; }
+        if (!_lined && _menuFrame >= 0 && (_ended || !HoldBlack)) BootLine(_menuFrame);   // (the screen held through all-black frames: the line once it ended, the menu's own time kept)
     }
+    static int _menuFrame = -1;
+    static double _menuMs;
+
+    /// <summary>The boot screen through the game's first ALL-BLACK frames: where the boot screen would end, a game frame that is all black by its
+    /// own draws (Render/BlackFrame.cs LastAllBlack: a black cover at full alpha with nothing drawn over it -- a frame it calls black has no pixel
+    /// above 0) is not shown: the boot screen stays on the display over it and ends at the first frame that is not all black. A display choice
+    /// only: the game's frames are drawn as before (the host holds their flips while its screen shows, as for every frame before the end). A
+    /// fallback ends the screen anyway after <see cref="HoldBlackMaxFrames"/> frames or <see cref="HoldBlackMaxS"/> s of real time held (a game
+    /// that stays black: the early frames of a start can take seconds each, so the clock is generous). SHEPHERD_K151_BOOTHOLD=0 = no hold: the end at the
+    /// frame the screen ended before (the game's first frame, or the frame the boot sequence's hold ended).</summary>
+    public static readonly bool HoldBlack = (Environment.GetEnvironmentVariable("SHEPHERD_K151_BOOTHOLD") ?? "").Trim() != "0";
+    const double HoldBlackMaxS = 300;
+    /// <summary>The fallback's frame limit; SHEPHERD_K151_BOOTHOLD_MAX=&lt;frames&gt; (TEST ONLY: the fallback's path under a short limit).</summary>
+    static readonly int HoldBlackMaxFrames = int.TryParse(Environment.GetEnvironmentVariable("SHEPHERD_K151_BOOTHOLD_MAX"), out int m) && m > 0 ? m : 1800;
+    static int _heldBlack, _heldFrom = -1;
+    static bool _heldFell;
+    static long _heldT0;
+    static bool HeldBlack(int frame)
+    {
+        if (!HoldBlack || !BlackFrame.LastAllBlack || BlackFrame.LastFrame != frame) return false;
+        if (_heldBlack == 0) { _heldFrom = frame; _heldT0 = Stopwatch.GetTimestamp(); }
+        else if (_heldBlack >= HoldBlackMaxFrames || (Stopwatch.GetTimestamp() - _heldT0) / (double)Stopwatch.Frequency >= HoldBlackMaxS)
+        {
+            _heldFell = true;
+            Log.Warn($"[k10] boot screen: FALLBACK at f{frame}: the game's frames were all black for {_heldBlack} frame(s) / {(Stopwatch.GetTimestamp() - _heldT0) / (double)Stopwatch.Frequency:0.0} s (real time) after the screen's end (from f{_heldFrom}; the limits {HoldBlackMaxFrames} / {HoldBlackMaxS:0} s) -- it ends now (SHEPHERD_K151_BOOTHOLD=0 = no hold)");
+            return false;
+        }
+        _heldBlack++;
+        return true;
+    }
+    /// <summary>One line when the screen ended (Boot.Run's log): the frames held, or that none was.</summary>
+    public static string HoldLine() => !HoldBlack ? "[k10] boot screen hold through all-black frames: off (SHEPHERD_K151_BOOTHOLD=0)"
+        : _heldBlack > 0 ? $"[k10] boot screen hold through all-black frames: {_heldBlack} game frame(s) held (f{_heldFrom}..f{_heldFrom + _heldBlack - 1}: a black cover at full alpha, nothing drawn over it); the screen ended at f{_endFrame}{(_heldFell ? " by the hold's FALLBACK" : "")} (SHEPHERD_K151_BOOTHOLD=0 = the end at f{_heldFrom})"
+        : $"[k10] boot screen hold through all-black frames: on, none held (the frame at the end, f{_endFrame}, was not all black)";
     /// <summary>The boot loop ended (Boot.BootGame): a boot screen still showing ends here.</summary>
-    public static void Finish(int frame) { if (On && !_ended) End("the boot loop ended (no content seen)", frame); }
+    public static void Finish(int frame) { if (On && !_ended) End("the boot loop ended (no content seen)", frame); if (On && !_lined && _menuFrame >= 0) BootLine(_menuFrame); }
 
     static void End(string why, int frame)
     {
@@ -70,6 +108,7 @@ public static unsafe class K10Boot
         _ended = true; _endFrame = frame; _endWhy = why; _contentMs = Diag.K7.Ms(Stopwatch.GetTimestamp());
         try { HostEnd(why, frame); } catch (Exception e) { Log.Warn("[k10] boot screen end: " + e.GetBaseException().Message); }
         Log.Info("[k10] boot screen " + (_showing ? "ended" : "(not shown: never flashed) measured to") + " at f" + frame.ToString() + " (" + why + ") -- the game's own frames from here");
+        Log.Info(HoldLine());
     }
 
     static string S(int ms) => ms < 0 ? "?" : (ms / 1000.0).ToString("F2");
@@ -78,11 +117,11 @@ public static unsafe class K10Boot
         _lined = true;
         var v = new int[12];
         try { fixed (int* p = v) HostInfo(p, v.Length); } catch (Exception) { return; }
-        double menuMs = Diag.K7.Ms(Stopwatch.GetTimestamp());
+        double menuMs = _menuFrame >= 0 ? _menuMs : Diag.K7.Ms(Stopwatch.GetTimestamp());
         int logo0 = v[8], logo1 = v[9], rel = v[10], bs0 = v[2], bs1 = v[3];
         // the black stretches the owner saw: before the launcher's logo, between it and the boot screen, after the boot screen
         string black = "";
-        if (logo1 >= 0 && bs0 > 0) black += (K12BootSeq.On ? " | the Massive Monster clip (kit #12 boot sequence) + black between the launcher's logo and the boot screen " : " | black between the launcher's logo and the boot screen ") + S(bs0 - logo1) + " s";
+        if (logo1 >= 0 && bs0 > 0) black += (K12BootSeq.On ? " | the boot sequence's second clip (kit #12) + black between the launcher's first clip and the boot screen " : " | black between the launcher's logo and the boot screen ") + S(bs0 - logo1) + " s";
         else if (logo1 >= 0 && _contentMs >= 0) black += " | black between the launcher's logo and the game's first content " + S((int)_contentMs - logo1) + " s (no boot screen)";
         string probe = Environment.GetEnvironmentVariable("SHEPHERD_FAST_TLS") == "probe"
             ? " | WARNING SHEPHERD_FAST_TLS=probe: this start's boot times are NOT comparable (every thread-local read takes the checked slow path: kit #9's MT launcher boot +5 % vs kit #8 was this probe -- kit10-boot.md)"

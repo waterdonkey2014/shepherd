@@ -16,6 +16,26 @@ and menu-frame checks as skipped (`out/shepherd_gltest.vpk`, SHPD00007). `GLTEST
 opt-in) builds them in -- that VPK holds derived code, so it is `out/shepherd_gltest-OWNER-ONLY.vpk` with the owner-only title ID
 SHPD00092: install it on the owner's Vita only, never share it.
 
+## The blend probe (kit 14.2): "Shepherd Blend Probe", SHPP00007
+`GLTEST_BLENDPROBE=1 ./build.sh` builds the same program as a hardware probe: `out/shepherd_blend_probe.vpk` (title SHPP00007, the probes'
+block). It checks one thing, on vitaGL with the GL calls GlBackend makes: every blend mode `GlBackend.SetBlend` uses (NONE, BLEND, ADD, MOD,
+MUL, BLEND_PREMULTIPLIED, ADD_PREMULTIPLIED -- also the composed One One and the BlendModes added grab --, the composed DstColor SrcColor and
+OneMinusDstColor One) draws a known 64x64 source over a known 64x64 destination pattern, through both draw paths (the sprite batcher; a
+static-mesh program with vec4 attributes and two samplers, as `DrawGpuMeshTex` draws the menus' backdrop) and two sources (on the 8-bit
+grid / between levels), read back and compared per pixel with the blend's arithmetic; then SHEPHERD_K142_MODGRAB's grab path for MOD
+(the frame copied, the draw over white with no blend, the `k142-modgrab` program multiplies) against the same arithmetic and against the
+blend unit's own result; a negative control must be caught. Tracked programs only (never with GLTEST_OWNER_LOCAL); synthetic data only.
+- Run: install it, start **Shepherd Blend Probe**, wait (under a minute: dark blue, then GREEN or RED with a white bar at the top); it
+  closes by itself about 30 s later (or press X, O or START).
+- Log: `ux0:data/shepherd-probes/gpu-blend.txt` (the previous run: `gpu-blend.txt.prev`), read by `vita/tools/read-logs.sh` (section 5o).
+  `CASE` lines as it runs; then the `RESULT` lines, the answer first: `RESULT answer mod=exact|within1|WRONG mul=... modes_ok=N/36
+  fallback=... fallback_vs_blend_unit_px=... readback=ok negative_control=caught`; a WRONG case names the arithmetic it matches best
+  (`nearest=DST_UNCHANGED` = the multiply did not take; `nearest=NONE` = drawn opaque). Last line `PASS` (it ran) or `FAIL <reason>`.
+- MEASURED-M (the Mac self-check, desktop GL): 36/36 cases within 1 level (20 exact: every on-grid case; the between-levels ones are 1
+  level off the "source rounded to 8 bits first" arithmetic, because the Mac's blend unit keeps the source in float); the grab path 0
+  px from the blend unit on the grid, 1,256 of 4,096 px 1 level off between levels. The Vita's blend unit rounds the source to 8 bits
+  first (DEVICE, kit #11's framebuffer-fetch probe), so there the grab path is expected to equal the blend unit bit for bit.
+
 ## Before you run it
 - **libshacccg.suprx** must be on the console (vitaGL compiles shaders with it). If you ran the probe's GPU test you
   already have it. If not: on your own console install PSM Runtime 1.00, then 2.00, then 2.01, then run **ShaRKF00D**; it

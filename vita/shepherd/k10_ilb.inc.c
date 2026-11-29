@@ -57,6 +57,7 @@ static struct {
 	K10IlbEntry *e;                /* the index (newlib) */
 	volatile int *state;
 	void *volatile *buf;           /* the DLL's buffer once READY */
+	unsigned *kept;                /* kit 14.1 rtmem row C: the bytes kept of an ILZ entry once READY (its head: k141_ilz_trim; = size when whole) */
 	unsigned dirkey, okkey_bundle, okkey_dir;
 	SceUID thread, sema;
 	volatile int stop;
@@ -160,6 +161,7 @@ static int k10_ilb_main (SceSize args, void *argp)
 		unsigned done = 0;
 		if (b && sceIoLseek (fd, (SceOff) g_ilb.h.data_off + e->off, SCE_SEEK_SET) >= 0)
 			while (done < e->size) {
+				k143b_card_courtesy ();   /* kit 14.3 boot (b): behind the logos, not while the launcher loads its second clip (off: nothing) */
 				int r = sceIoRead (fd, b + done, e->size - done > 1048576u ? 1048576u : e->size - done);
 				if (r <= 0) break;
 				done += (unsigned) r;
@@ -167,6 +169,9 @@ static int k10_ilb_main (SceSize args, void *argp)
 		int ok = b && done == e->size && k10_ilb_fnv (b, e->size, 2166136261u) == e->fnv;
 		if (ok) {
 			b [e->size] = 0;
+			g_ilb.kept [i] = e->size;
+			if (e->reserved & K10ILB_F_ILZ)   /* kit 14.1 rtmem row C: checked whole, then only its head kept (k141_rtmem.inc.c; row off: no-op) */
+				k141_ilz_trim (&b, e->size, &g_ilb.kept [i]);
 			g_ilb.buf [i] = b;
 			g_ilb.read_n++; g_ilb.read_bytes += e->size;
 			__sync_synchronize ();
@@ -208,7 +213,8 @@ static void k10_ilb_start (void)
 		g_ilb.e = (K10IlbEntry *) malloc (g_ilb.h.count * sizeof (K10IlbEntry));
 		g_ilb.state = (volatile int *) calloc (g_ilb.h.count, sizeof (int));
 		g_ilb.buf = (void *volatile *) calloc (g_ilb.h.count, sizeof (void *));
-		if (!g_ilb.e || !g_ilb.state || !g_ilb.buf) bad = "no memory for the index";
+		g_ilb.kept = (unsigned *) calloc (g_ilb.h.count, sizeof (unsigned));
+		if (!g_ilb.e || !g_ilb.state || !g_ilb.buf || !g_ilb.kept) bad = "no memory for the index";
 		else if (sceIoRead (fd, g_ilb.e, g_ilb.h.count * 64u) != (int) (g_ilb.h.count * 64u) || k10_ilb_fnv (g_ilb.e, g_ilb.h.count * 64u, 2166136261u) != g_ilb.h.index_fnv)
 			bad = "index checksum (damaged)";
 		else
@@ -223,14 +229,14 @@ static void k10_ilb_start (void)
 	sceIoClose (fd);
 	if (bad) {
 		LOG ("K10 IL bundle: %s refused (%s): every DLL from its own file, as kit #9", g_ilb.path, bad);
-		free (g_ilb.e); free ((void *) g_ilb.state); free ((void *) g_ilb.buf); g_ilb.e = NULL; g_ilb.state = NULL; g_ilb.buf = NULL;
+		free (g_ilb.e); free ((void *) g_ilb.state); free ((void *) g_ilb.buf); free (g_ilb.kept); g_ilb.e = NULL; g_ilb.state = NULL; g_ilb.buf = NULL; g_ilb.kept = NULL;
 		return;
 	}
 	unsigned ndll = 0;
 	g_ilb.dirkey = k10_ilb_dirkey (&ndll);
 	if (ndll != g_ilb.h.count) {   /* (a bundled DLL is missing from the folder: the bundle is for another card) */
 		LOG ("K10 IL bundle: %s holds %u DLLs (%u in their compressed-IL form), managed/ has %u of them%s: not used (re-stage it); every DLL from its own file, as kit #9", g_ilb.path, g_ilb.h.count, g_ilb.ilz_entries, ndll, g_ilb.ilz_entries ? " or managed-ilz/ lacks one of the ILZ forms" : "");
-		free (g_ilb.e); free ((void *) g_ilb.state); free ((void *) g_ilb.buf); g_ilb.e = NULL; g_ilb.state = NULL; g_ilb.buf = NULL;
+		free (g_ilb.e); free ((void *) g_ilb.state); free ((void *) g_ilb.buf); free (g_ilb.kept); g_ilb.e = NULL; g_ilb.state = NULL; g_ilb.buf = NULL; g_ilb.kept = NULL;
 		return;
 	}
 	/* preload_hook looks in app0:managed (the VPK) FIRST: a bundled name the VPK also has must keep coming from the VPK -- one listing of
@@ -267,7 +273,7 @@ static void k10_ilb_start (void)
 		g_ilb.mode = g_ilb.verify_target ? 2 : 0;
 		if (!g_ilb.mode) {
 			LOG ("K10 IL bundle: every bundled DLL is also in the VPK: not used; every DLL as kit #9");
-			free (g_ilb.e); free ((void *) g_ilb.state); free ((void *) g_ilb.buf); g_ilb.e = NULL; g_ilb.state = NULL; g_ilb.buf = NULL;
+			free (g_ilb.e); free ((void *) g_ilb.state); free ((void *) g_ilb.buf); free (g_ilb.kept); g_ilb.e = NULL; g_ilb.state = NULL; g_ilb.buf = NULL; g_ilb.kept = NULL;
 			return;
 		}
 		LOG ("K10 IL bundle: VERIFY -- %s (%u DLLs, %u KiB) %s: this start reads every DLL from its own file and compares each the bundle holds; ALL %u equal = "
@@ -311,7 +317,7 @@ static void k10_ilb_start (void)
 			     other, ilz_on ? "ON" : "off", g_ilb.ilz_entries);
 		if (!usable) {
 			LOG ("K10 IL bundle: no bundled DLL is in the form this start reads: not used; every DLL from its own file, as kit #9 (re-make it with the card's managed-ilz/: stage-owner.sh STAGE_ILBUNDLE)");
-			free (g_ilb.e); free ((void *) g_ilb.state); free ((void *) g_ilb.buf); g_ilb.e = NULL; g_ilb.state = NULL; g_ilb.buf = NULL;
+			free (g_ilb.e); free ((void *) g_ilb.state); free ((void *) g_ilb.buf); free (g_ilb.kept); g_ilb.e = NULL; g_ilb.state = NULL; g_ilb.buf = NULL; g_ilb.kept = NULL;
 			return;
 		}
 	}
@@ -332,7 +338,17 @@ static void k10_ilb_start (void)
 
 /* preload_hook, before anything else for a name: 1 = *data / *size hold the DLL from the bundle (path = its loose file's, as Mono would
  * name it); 0 = not from the bundle (load it as kit #9 does). Called WITHOUT load_lock. */
-static int k10_ilb_take (const char *name, void **data, unsigned *size, char *path, size_t pathn, int *ilz)
+/* kit 14.3 boot (b): the reader thread has read its last entry and is about to exit (or there is none): from here it reads no card and calls no newlib */
+static void k10_ilb_wait_end (void)
+{
+	if (g_ilb.mode != 1 || g_ilb.thread < 0)   /* (1 = a started reader thread; the verify start and the off state have none) */
+		return;
+	SceUInt64 t0 = sceKernelGetProcessTimeWide ();
+	while (!g_ilb.t_end && sceKernelGetProcessTimeWide () - t0 < 60000000ull)
+		sceKernelDelayThread (2000);
+	sceKernelWaitThreadEnd (g_ilb.thread, NULL, NULL);
+}
+static int k10_ilb_take (const char *name, void **data, unsigned *size, unsigned *kept, char *path, size_t pathn, int *ilz)
 {
 	if (g_ilb.mode != 1 || g_k9_fpc_dir [0])   /* (integration review backstop: never with another DLL folder -- main decides it before the start) */
 		return 0;
@@ -360,12 +376,38 @@ static int k10_ilb_take (const char *name, void **data, unsigned *size, char *pa
 	__sync_synchronize ();
 	*data = g_ilb.buf [i];
 	*size = g_ilb.e [i].size;
+	*kept = g_ilb.kept [i];   /* (kit 14.1 rtmem row C: < size = only the head was kept) */
 	g_ilb.buf [i] = NULL;
 	__sync_fetch_and_add (&g_ilb.taken, 1u);
 	snprintf (path, pathn, GAME_MANAGED "/%s.dll", name);   /* (the ORIGINAL's path, as Mono names it: Assembly.Location; preload_hook checks the form) */
 	*ilz = (g_ilb.e [i].reserved & K10ILB_F_ILZ) ? 1 : 0;
 	return 1;
 }
+/* kit 14.1 rtmem row C: where entry `name` lies in the bundle (1 = *base = the offset of its first byte) */
+static int k10_ilb_where (const char *name, unsigned long long *base)
+{
+	int i = g_ilb.mode == 1 ? k10_ilb_find (name) : -1;
+	if (i < 0) return 0;
+	*base = (unsigned long long) g_ilb.h.data_off + g_ilb.e [i].off;
+	return 1;
+}
+/* kit 14.1 rtmem row C: a read of the bundle at off that failed -- the loose file of the entry holding it (an ILZ entry: managed-ilz/<name>.dll,
+ * which the bundle was verified equal to) and the offset there; 0 = not the bundle / no such entry */
+static int k10_ilb_loose_of (const char *path, unsigned long long off, char *loose, size_t cap, unsigned long long *loff)
+{
+	if (g_ilb.mode != 1 || strcmp (path, g_ilb.path)) return 0;
+	for (unsigned i = 0; i < g_ilb.h.count; i++) {
+		unsigned long long b = (unsigned long long) g_ilb.h.data_off + g_ilb.e [i].off;
+		if (off >= b && off - b < g_ilb.e [i].size && (g_ilb.e [i].reserved & K10ILB_F_ILZ)) {
+			snprintf (loose, cap, GAME_MANAGED "-ilz/%s.dll", g_ilb.e [i].name);
+			*loff = off - b;
+			return 1;
+		}
+	}
+	return 0;
+}
+/* kit 14.1 rtmem row C: is path the IL bundle the reader reads (its test hook) */
+static int k10_ilb_is_bundle (const char *path) { return g_ilb.mode == 1 && !strcmp (path, g_ilb.path); }
 static void k10_ilb_write_ok (void);
 /* kit #10 integration (boot x aot): preload_hook gave a taken entry back -- it is the other form than the loader reads this start */
 static void k10_ilb_other_form (void) { __sync_fetch_and_add (&g_ilb.form_other, 1u); __sync_fetch_and_sub (&g_ilb.taken, 1u); }

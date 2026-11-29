@@ -217,6 +217,13 @@ public sealed unsafe class ShepPhys : IPhysCore
     delegate* unmanaged<InitDef*, int> _init;
     delegate* unmanaged<int> _shutdown, _nop, _traceEnd;
     delegate* unmanaged<IntPtr> _poolBase;
+    /// <summary>Kit 15 interp (row "More quick engine calls skip the safety handshake", vita/notes/kit15-interp.md): the pool-base read without
+    /// the coop GC-safe transition. sp_pool_base is `return g_up ? g_pool.base : nullptr;` (shim/sp_core.cpp): two loads, no wait, lock,
+    /// allocation or call back -- and every mirror read (<see cref="MirrorAt"/>, <see cref="ReadHeader"/>) makes it: 40 a frame on the walk + first
+    /// fight (VLX census), each paying the transition's stack snapshot and state switch. The same function is called and the same pointer
+    /// comes back. SHEPHERD_K15_NOTRANS=0 = with the transition, as kit 14.4.</summary>
+    delegate* unmanaged[SuppressGCTransition]<IntPtr> _poolBaseS;
+    internal static readonly bool K15NoTrans = !(Environment.GetEnvironmentVariable("SHEPHERD_K15_NOTRANS") is { } n15 && n15.Trim() == "0");
     delegate* unmanaged<int, int> _poolAlloc, _poolFree;
     delegate* unmanaged<PoolInfo*, int> _poolStats;
     delegate* unmanaged<Settings*, SettingsRow*, int, int> _settings;
@@ -283,7 +290,7 @@ public sealed unsafe class ShepPhys : IPhysCore
             c._init = (delegate* unmanaged<InitDef*, int>)Proc("sp_init");
             c._shutdown = (delegate* unmanaged<int>)Proc("sp_shutdown");
             c._nop = (delegate* unmanaged<int>)Proc("sp_nop");
-            c._poolBase = (delegate* unmanaged<IntPtr>)Proc("sp_pool_base");
+            c._poolBase = (delegate* unmanaged<IntPtr>)Proc("sp_pool_base"); c._poolBaseS = (delegate* unmanaged[SuppressGCTransition]<IntPtr>)c._poolBase;
             c._poolAlloc = (delegate* unmanaged<int, int>)Proc("sp_pool_alloc");
             c._poolFree = (delegate* unmanaged<int, int>)Proc("sp_pool_free");
             c._poolStats = (delegate* unmanaged<PoolInfo*, int>)Proc("sp_pool_get_stats");
@@ -360,7 +367,7 @@ public sealed unsafe class ShepPhys : IPhysCore
     [MethodImpl(MethodImplOptions.NoInlining)] public int JobsSet(int key, int value) => _jobsSet != null ? _jobsSet(key, value) : -2;
     [MethodImpl(MethodImplOptions.NoInlining)] public int JobsGet(int key) => _jobsGet != null ? _jobsGet(key) : -2;
     [MethodImpl(MethodImplOptions.NoInlining)] public int Shutdown() => _shutdown();
-    public IntPtr PoolBase { [MethodImpl(MethodImplOptions.NoInlining)] get => _poolBase(); }
+    public IntPtr PoolBase { [MethodImpl(MethodImplOptions.NoInlining)] get => K15NoTrans ? _poolBaseS() : _poolBase(); }
     [MethodImpl(MethodImplOptions.NoInlining)] public int PoolAlloc(int bytes) => _poolAlloc(bytes);
     [MethodImpl(MethodImplOptions.NoInlining)] public int PoolFree(int offset) => _poolFree(offset);
     [MethodImpl(MethodImplOptions.NoInlining)] public int PoolStats(out PoolInfo s) { PoolInfo t; int r = _poolStats(&t); s = t; return r; }

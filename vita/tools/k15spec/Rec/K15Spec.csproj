@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- kit 15 studies (Mac only, never in an eboot): the recorder the instrumented copy of the game's scripts calls. No package references. -->
+  <PropertyGroup><TargetFramework>net8.0</TargetFramework><AssemblyName>K15Spec</AssemblyName><Nullable>disable</Nullable><ImplicitUsings>disable</ImplicitUsings><AllowUnsafeBlocks>true</AllowUnsafeBlocks><Optimize>true</Optimize><DebugType>none</DebugType><GenerateDependencyFile>false</GenerateDependencyFile></PropertyGroup>
+  <!-- UnityEngine (Time.frameCount, Transform.parent) from the managed set the Mac engine runs: -p:UnityManaged=<that folder>. A reference only: nothing is copied. -->
+  <ItemGroup><Reference Include="UnityEngine.CoreModule"><HintPath>$(UnityManaged)/UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference></ItemGroup>
+</Project>

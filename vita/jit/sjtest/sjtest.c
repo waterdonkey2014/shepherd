@@ -42,7 +42,13 @@
  * at each wrap (a stale island from before the wrap passed the old check); a recompile whose window fails must keep its old code, which
  * is then checked against the walker like any other (PASS needs such a case); every 8th recompile request meets a FULL block (shrunk for
  * that drain) and must keep its old code too, and an entry point that turns hot with the block full must be refused before its record.
- * usage (vlx): ux0:data/sjtest.txt = "<programs> <seed> [heap|heap-inject|k9|k9heap|calls|callsheap|calls-inject|publish|publishheap|publish-inject|publish-inject-wrap]" (run.sh writes it);
+ * KIT 15 MODES (vita/notes/kit15-evict.md): "evict" = JIT eviction driven through the runtime's own paths -- 96 programs live in a 24 KiB
+ * block, eviction passes of every mode between drives (programs held by a stack word must stay) and from inside the mock callee (the program
+ * in progress, found on the harness's real C stack, must stay), poisoned ranges, holes reused, the block tiled exactly; "evict-inject" =
+ * the negative control (the stacks not read), which must be detected. The comment above evict_main says what is checked. (Verify round)
+ * MONITOR traces are armed and evicted too (each armed trace's arm_fn the fn its state goes with), and a pass newlib refuses its lists
+ * serves nothing and is asked again after its back-off (phase 3).
+ * usage (vlx): ux0:data/sjtest.txt = "<programs> <seed> [heap|heap-inject|k9|k9heap|calls|callsheap|calls-inject|publish|publishheap|publish-inject|publish-inject-wrap|evict|evict-inject]" (run.sh writes it);
  * prints one summary line ("SJTEST PASS" / "SJTEST FAIL ...").
  */
 #define SJ_HARNESS 1
@@ -71,10 +77,13 @@ static ThreadContext *mock_ctx;
 static const guint16 *mock_code, *mock_code_end;
 static guint64 mock_calls, mock_bad_args, mock_stops;
 static int mock_sets_resume;   /* (publish modes) a resume stop also sets the context's resume state, as the interpreter's handler body does */
+static void (*mock_hook) (void);   /* (kit 15, the evict modes: an eviction pass from inside the callee) */
 static int
 mock_jit_call (InterpFrame *frame, ThreadContext *context, const guint16 *ip, unsigned char *locals)
 {
 	mock_calls++;
+	if (mock_hook)
+		mock_hook ();
 	gboolean bad = frame != mock_frame || context != mock_ctx || ip < mock_code || ip >= mock_code_end || *ip != MINT_JIT_CALL || locals != (unsigned char *) frame->stack;
 	if (bad)
 		mock_bad_args++;
@@ -414,6 +423,715 @@ emit_op (guint16 *code, int pos, int op, int nops_left)
 	return len;
 }
 
+/* ------------------------------------------------------------------ KIT 15 (vita/notes/kit15-evict.md): the EVICTION modes
+ * "evict": EV_NPROG random programs live at once in a block too small for them (24 KiB), each behind a seed of the runtime's own
+ * (sj_seed_new), driven the way MINT_SJ_ENTRY / MINT_SJ_ENTER drive an entry point -- the count, mono_shepjit_queue (the lazy trace, the
+ * record), seed->fn (the recording walker, the monitor, the armed wrapper, the code), the slow exit -- with the compiler thread's work
+ * done by the harness (sj_compile_one / sj_publish / sj_reclaim: windows and poison windows fail on purpose now and then). Every run of
+ * compiled code is compared with the interpreter's walker (exit, frame, odd bit), as in the publish modes. Eviction passes of every mode
+ * run (a) between drives, with up to three other programs "on a stack" (a word inside their code, their SjTrace or their SjTraceK9 handed
+ * to the pass: those must stay, the rest go as the mode says), and (b) from INSIDE the mock callee -- while a framed trace's call, the
+ * walker's or the recorder's is in progress, read off the harness's own real C stack and registers: the program in progress must stay.
+ * After every pass and reclaim: each evicted entry point is as the transform left it (COUNTING, fn the skip, the opcode MINT_SJ_ENTRY, no
+ * trace), its code range poisoned once the poison window passed; every published trace's bytes equal the copy taken when its window
+ * closed (a later trace placed into a hole never touches a neighbour); the live code, the free / dirty / retired lists and the veneer
+ * islands tile the block below the bump pointer exactly. PASS needs every path to have run. "evict-inject" = the negative control
+ * (SHEPHERD_JIT_EVICT_NEGCTL: the stacks are not read): the program in progress or one held on purpose IS evicted, and the harness must
+ * see it. */
+#define EV_NPROG 96
+#define EV_CODE 512
+#define EV_BLOCK (24 * 1024)
+typedef struct {
+	guint16 code [EV_CODE];
+	int end, len;
+	InterpMethod im;
+	MonoJitInfo ji;
+	SjSeed *sd;
+	gpointer sh_code; guint8 *sh; guint32 sh_len; guint32 sh_id;   /* the published code as it was when its window closed */
+	int in_hole;                                                   /* (verify round) that code was placed into a hole (below the bump pointer of its drain) */
+	guint32 serial;   /* (kit 15 cardstore: the card modes' programs are a function of their serial number alone) */
+} EvProg;
+static EvProg *ev_prog;
+static int ev_cur = -1, ev_in_trace, ev_negctl, ev_nfake, ev_frame;
+static gsize *ev_stack_top;
+static gsize ev_fake [8];
+static guint64 ev_inner, ev_inner_bad, ev_inner_code_held, ev_bad, ev_cmp, ev_cmp_bad, ev_odd_bad, ev_shadow_bad, ev_tile_bad, ev_poison_bad, ev_poison_ok,
+	ev_seed_bad, ev_passes, ev_held_ok, ev_evicted_seen, ev_drains, ev_gens, ev_slow, ev_unexpected_left, ev_detected;
+static guint64 ev_arm_checked, ev_arm_bad, ev_mon_armed, ev_mon_evicted;   /* (verify round) */
+static guint64 ev_cmp_framed, ev_cmp_framed_hole, ev_cmp_relife;            /* (verify round) compared runs of framed traces (in a hole: its BLs re-aimed), of later lives */
+static guint32 ev_b0;   /* (verify round) the bump pointer when a drain began: code published by it below that went into a hole */
+
+/* KIT 15 cardstore (vita/notes/kit15-cardstore.md): the CARD modes run the eviction harness above with the card code store on.
+ *   card-bake    the run with the bake on: every compile's record goes to ux0:data/sjcard.sjb (the Mac tool turns it into the blob);
+ *   card-load    ANOTHER PROCESS -- the programs at other addresses, their data items another table at another address (the first
+ *                process's statics hold other values now), the block filled in another order -- opens ux0:data/sjcard.sjc: an entry point
+ *                that turns hot is attached from the blob (relocated here), run against the walker like any compiled trace, trapped,
+ *                recompiled by the JIT, evicted and attached again;
+ *   card-verify  the same with the runtime's VERIFY (each attach compared with the JIT's own compile from the blob's record: 0 different);
+ *   card-stale   the programs are OTHER programs under the same keys (a build that changed): nothing may attach (the IR hash);
+ *   card-inject  the negative control: the same with the IR hash not compared -- the harness must see the wrong code.
+ * In the card modes a program is a function of its serial number (so both processes make the same ones, whatever else differs) and some
+ * of its instructions load a static through a data item (a data relocation), beside the calls (the ip relocation, the BL). */
+static int ev_card;   /* 0 the evict modes; 1 bake, 2 load, 3 verify, 4 stale, 5 inject */
+static guint32 ev_seed0, ev_salt, ev_serial;
+static gpointer *ev_items;
+static guint32 ev_key (InterpMethod *im) { EvProg *p = (EvProg *) ((char *) im - G_STRUCT_OFFSET (EvProg, im)); return (p->serial * 2654435761u) | 1u; }
+
+static void
+ev_scan (SjScan *sc, gpointer self_from)
+{
+	if ((gsize *) self_from < ev_stack_top)
+		sj_scan_range (sc, self_from, ev_stack_top);
+	sj_scan_range (sc, ev_fake, ev_fake + ev_nfake);
+}
+
+static void
+ev_gen (EvProg *p)
+{
+	guint16 *code = p->code;
+	guint32 rng_keep = rng_s;
+	if (ev_card) {
+		p->serial = ++ev_serial;
+		rng_s = (ev_seed0 * 2654435761u) ^ (p->serial * 0x9e3779b1u) ^ ev_salt;
+		if (!rng_s) rng_s = 1;
+		rnd (); rnd ();
+	}
+	int pos = 0, starts [72], nst = 0, k = 4 + (int) (rnd () % 28);
+	code [pos++] = MINT_SJ_ENTRY; code [pos++] = 0; code [pos++] = 0;
+	for (int i = 0; i < k; i++) {
+		starts [nst++] = pos;
+		if (ev_card && rnd () % 6 == 0) {
+			/* a static's load: the initialised vtable (item 0) and the static's address (items 2..17) are data relocations */
+			int op = rnd () % 2 ? MINT_LDSFLD_I4 : MINT_LDSFLD_I8;
+			code [pos] = (guint16) op; code [pos + 1] = vslot (); code [pos + 2] = 0; code [pos + 3] = (guint16) (2 + rnd () % 16);
+			pos += mono_interp_oplen [op];
+			continue;
+		}
+		if (rnd () % 5 == 0) {
+			code [pos] = MINT_JIT_CALL; code [pos + 1] = vslot (); code [pos + 2] = vslot (); code [pos + 3] = (guint16) (CALLEE_ITEM + rnd () % 2);
+			pos += 4;
+			continue;
+		}
+		pos += emit_op (code, pos, pure_ops [rnd () % npure], k - i);
+	}
+	starts [nst++] = pos;
+	code [pos++] = MINT_SUB1_I4; code [pos++] = LOOP_SLOT; code [pos++] = LOOP_SLOT;
+	starts [nst++] = pos;
+	code [pos++] = MINT_BGT_I4_SP; code [pos++] = LOOP_SLOT; code [pos++] = ZERO_SLOT; code [pos] = (guint16) (gint16) (3 - pos + 3); pos++;
+	int end = pos;
+	code [pos++] = MINT_NIY; code [pos++] = MINT_NIY;
+	for (int s = 0; s < nst - 2; s++) {
+		int at_ = starts [s], op = code [at_], len = mono_interp_oplen [op];
+		MintOpArgType ty = mono_interp_opargtype [op];
+		if (ty != MintOpShortBranch && ty != MintOpShortAndShortBranch && ty != MintOpBranch)
+			continue;
+		int choice = (int) (rnd () % (nst - 1 - s));
+		int target = s + 1 + choice < nst - 1 ? starts [s + 1 + choice] : end;
+		if (rnd () % 8 == 0) target = end + 1;
+		int off = target - at_;
+		if (ty == MintOpBranch) { code [at_ + len - 2] = (guint16) off; code [at_ + len - 1] = (guint16) ((guint32) off >> 16); }
+		else code [at_ + len - 1] = (guint16) (gint16) off;
+	}
+	p->end = end; p->len = pos;
+	memset (&p->im, 0, sizeof p->im); memset (&p->ji, 0, sizeof p->ji);
+	p->ji.code_start = code; p->ji.code_size = (guint32) (pos * 2);
+	p->im.jinfo = &p->ji; p->im.alloca_size = FRAME; p->im.data_items = ev_card ? ev_items : items;
+	p->sd = sj_seed_new (SJ_K_ENTRY, 0, 0, 0);
+	p->sd->threshold = 1 + (gint32) (rnd () % 3);
+	if (ev_card)
+		rng_s = rng_keep;
+	g_free (p->sh); p->sh = NULL; p->sh_code = NULL; p->sh_len = 0; p->sh_id = 0;
+	ev_gens++;
+}
+
+static inline guint32 ev_id (SjSeed *sd, SjTrace *t) { return ((guint32) sd->evictions << 16) | ((guint32) t->x->recompiles << 8) | 1u; }
+
+/* after a window: the copy of every newly published code; before a run: the code against its copy */
+static void
+ev_shadows (void)
+{
+	for (int s = 0; s < EV_NPROG; s++) {
+		EvProg *p = &ev_prog [s];
+		SjTrace *t = p->sd->t;
+		if (!t || !t->x || !t->code) {
+			g_free (p->sh); p->sh = NULL; p->sh_code = NULL; p->sh_id = 0;
+			continue;
+		}
+		if (p->sh_code == t->code && p->sh_id == ev_id (p->sd, t))
+			continue;
+		g_free (p->sh);
+		p->in_hole = (guint32) ((guint8 *) t->code - sj_block) < ev_b0;
+		p->sh_len = t->x->pub_bytes;
+		p->sh = (guint8 *) g_malloc (p->sh_len + 1);
+		memcpy (p->sh, t->code, p->sh_len);
+		p->sh_code = t->code; p->sh_id = ev_id (p->sd, t);
+	}
+}
+static void
+ev_shadow_check (void)
+{
+	for (int s = 0; s < EV_NPROG; s++) {
+		EvProg *p = &ev_prog [s];
+		SjTrace *t = p->sd->t;
+		if (t && t->x && t->code && p->sh && p->sh_code == t->code && p->sh_id == ev_id (p->sd, t) && memcmp (p->sh, t->code, p->sh_len))
+			ev_shadow_bad++;
+	}
+}
+
+typedef struct { guint32 off, len; } EvR;
+static int ev_cmp_r (const void *a, const void *b) { guint32 x = ((const EvR *) a)->off, y = ((const EvR *) b)->off; return x < y ? -1 : x > y; }
+/* the block below the bump pointer: live code + free + dirty + retired + the veneer islands, no overlap, no hole */
+static void
+ev_tile (void)
+{
+	static EvR r [EV_NPROG * 4 + 4096];
+	int n = 0;
+	for (SjSeedChunk *c = sj_seeds; c; c = c->next)
+		for (gint32 i = 0; i < c->n; i++) {
+			SjTrace *t = c->seeds [i].t;
+			if (t && t->x && t->code && n < (int) G_N_ELEMENTS (r) - 8) { r [n].off = (guint32) ((guint8 *) t->code - sj_block); r [n++].len = t->x->pub_bytes; }
+		}
+	SjRanges *ls [3] = { &sj_free_l, &sj_dirty_l, &sj_retired_l };
+	for (int l = 0; l < 3; l++)
+		for (int i = 0; i < ls [l]->n && n < (int) G_N_ELEMENTS (r) - 8; i++) { r [n].off = ls [l]->r [i].off; r [n++].len = ls [l]->r [i].len; }
+	qsort (r, (size_t) n, sizeof (EvR), ev_cmp_r);
+	guint32 at = 0, gaps = 0, bump = sj_stage_base + sj_stage_used;
+	for (int i = 0; i < n; i++) {
+		if (r [i].off < at) { ev_tile_bad++; return; }   /* two ranges overlap */
+		if (r [i].off > at) gaps += r [i].off - at;
+		at = r [i].off + r [i].len;
+	}
+	if (at > bump) { ev_tile_bad++; return; }
+	gaps += bump - at;
+	/* the only bytes in no list: the veneer island (8) and the islands lost with a failed window (8 each) */
+	if (gaps != 8u * (1u + sj_st.veneer_restaged) && !(sj_veneer_off == 0xffffffffu && gaps == 8u * sj_st.veneer_restaged))
+		ev_tile_bad++;
+}
+
+static void
+ev_drain (int fail_window)
+{
+	ev_b0 = sj_stage_base;
+	while (sj_qhead != sj_qtail) {
+		SjTrace *q = sj_q [sj_qhead++ % SJ_QCAP];
+		sj_stage_veneers ();
+		sj_compile_one (q);
+		/* (each queue request posted the compiler thread's semaphore; the harness is that thread) */
+		mono_os_sem_timedwait (&sj_sem, 0, MONO_SEM_FLAGS_NONE);
+	}
+	if (fail_window)
+		sj_harness_fail_open = 1;
+	sj_publish ();
+	sj_reclaim ();
+	sj_harness_fail_open = 0;
+	sj_room_update ();
+	ev_shadows ();
+	ev_drains++;
+}
+
+/* an eviction pass from inside the mock callee: the program in progress must stay as it is */
+static void
+ev_hook (void)
+{
+	if (ev_cur < 0 || rnd () % 150)
+		return;
+	EvProg *p = &ev_prog [ev_cur];
+	SjSeed *sd = p->sd;
+	SjTrace *t = sd->t;
+	gpointer code = t ? t->code : NULL;
+	int st = sd->state, o [SJ_EV_OUT_N];
+	ev_nfake = 0;
+	sj_evict_pass (SJ_EV_ALL, o);
+	ev_inner++;
+	if (ev_in_trace && o [8])
+		ev_inner_code_held++;
+	if (sd->t != t || sd->state != st || (t && t->code != code)) {
+		if (ev_negctl) {
+			sj_out ("SJTEST PASS: evict-inject (the negative control: SHEPHERD_JIT_EVICT_NEGCTL, the stacks not read) -- INJECTED FAULT DETECTED, as it must be: "
+				"a pass from inside the mock callee evicted the program in progress (state %d -> %d, trace %p -> %p) after %llu passes\n",
+				st, sd->state, (void *) t, (void *) sd->t, (unsigned long long) (ev_inner + ev_passes));
+			exit (0);
+		}
+		ev_inner_bad++;
+	}
+	sj_reclaim ();   /* (what the pass evicted is poisoned at once: a trace wrongly evicted would run into it on its return) */
+	sj_room_update ();
+}
+
+/* a pass between drives: up to three programs held by a word a stack could hold; what must stay stays, what went is as the transform left it */
+static MONO_NEVER_INLINE void
+ev_pass (int mode, int arm)
+{
+	static struct { SjTrace *t; gpointer code; int st, held, was; guint32 off, len; } sn [EV_NPROG];
+	for (int s = 0; s < EV_NPROG; s++) {
+		SjSeed *sd = ev_prog [s].sd;
+		SjTrace *t = sd->t;
+		sn [s].t = t; sn [s].code = t ? t->code : NULL; sn [s].st = sd->state; sn [s].held = 0;
+		sn [s].was = t && t->x && t->code && (sd->state == SJ_S_LIVE || sd->state == SJ_S_MONITOR);
+		sn [s].off = sn [s].code ? (guint32) ((guint8 *) t->code - sj_block) : 0; sn [s].len = sn [s].code ? t->x->pub_bytes : 0;
+	}
+	ev_nfake = 0;
+	for (int j = 0; j < 3; j++) {
+		int s = (int) (rnd () % EV_NPROG);
+		if (!sn [s].was || sn [s].held)
+			continue;
+		SjTrace *t = sn [s].t;
+		switch (rnd () % 3) {
+		case 0: ev_fake [ev_nfake++] = ((gsize) t->code + 2 * (rnd () % (t->x->pub_bytes / 2))) | 1; break;   /* a return address / the fn */
+		case 1: ev_fake [ev_nfake++] = (gsize) t + (rnd () % sizeof (SjTrace)); break;
+		default: ev_fake [ev_nfake++] = (gsize) t->x + (rnd () % sizeof (SjTraceK9)); break;
+		}
+		sn [s].held = 1;
+	}
+	if (arm) {
+		sj_clock (ev_frame, TRUE);
+		/* (verify round) every compiled LIVE / MONITOR trace is armed now -- the harness has no other thread, so none is in another
+		 * wrapper's hands -- through the fn its state goes with: the monitor for a MONITOR trace, its code for a LIVE one */
+		for (int s = 0; s < EV_NPROG; s++) {
+			SjSeed *sd = ev_prog [s].sd;
+			SjTrace *t = sd->t;
+			if (!t || !t->x || !t->code || (sd->state != SJ_S_LIVE && sd->state != SJ_S_MONITOR))
+				continue;
+			ev_arm_checked++;
+			SjFn want = sd->state == SJ_S_MONITOR ? sj_monitor : sj_run_fn (t);
+			if (sd->fn != sj_touch || t->x->arm_fn != want)
+				ev_arm_bad++;
+			if (sd->state == SJ_S_MONITOR)
+				ev_mon_armed++;
+		}
+	}
+	if (arm == 2)
+		sj_area_frame = ev_frame;   /* (as a handoff's sweep: the area pass below takes what is armed up to it) */
+	sj_frame_now = ev_frame;
+	int o [SJ_EV_OUT_N];
+	sj_evict_pass (mode, o);
+	ev_passes++;
+	int gone = 0, left = 0;
+	for (int s = 0; s < EV_NPROG; s++) {
+		EvProg *p = &ev_prog [s];
+		SjSeed *sd = p->sd;
+		if (!sn [s].was)
+			continue;
+		gboolean evicted = sd->t == NULL && sd->state == SJ_S_COUNTING;
+		if (evicted) {
+			gone++;
+			if (sn [s].held) {
+				if (ev_negctl) {
+					ev_detected++;
+					sj_out ("SJTEST PASS: evict-inject (the negative control: SHEPHERD_JIT_EVICT_NEGCTL, the stacks not read) -- INJECTED FAULT DETECTED, as it must be: "
+						"a pass evicted a program a stack word held, after %llu passes\n", (unsigned long long) (ev_inner + ev_passes));
+					exit (0);
+				}
+				ev_bad++;
+			}
+			if (sd->fn != sj_skip || sd->hits != 0 || p->code [0] != MINT_SJ_ENTRY || sd->threshold != sj_ev_reheat || !sd->evictions)
+				ev_seed_bad++;
+			ev_evicted_seen++;
+			if (sn [s].st == SJ_S_MONITOR)
+				ev_mon_evicted++;
+		} else {
+			if (sd->t != sn [s].t || sd->state != sn [s].st || sn [s].t->code != sn [s].code)
+				ev_bad++;   /* (neither evicted nor as it was) */
+			if (sn [s].held)
+				ev_held_ok++;
+			else if (mode == SJ_EV_ALL)
+				left++;
+		}
+	}
+	if (gone != o [2])
+		ev_bad++;
+	/* ALL: whatever was left without a word of ours is one the pass says it found on the harness's real stack or in the queue */
+	if (mode == SJ_EV_ALL && left > o [1] - o [2] - o [4] - o [6]) {
+		ev_unexpected_left += (guint64) left;
+		ev_bad++;
+	}
+	int fail = rnd () % 7 == 0;
+	if (fail)
+		sj_harness_fail_open = 1;
+	sj_reclaim ();
+	sj_harness_fail_open = 0;
+	sj_room_update ();
+	if (!sj_dirty_l.n) {
+		/* the poison window passed: every range this pass gave back holds the poison */
+		for (int s = 0; s < EV_NPROG; s++) {
+			if (!sn [s].was || ev_prog [s].sd->t || ev_prog [s].sd->state != SJ_S_COUNTING)
+				continue;
+			const guint8 *c = sj_block + sn [s].off;
+			int ok = 1;
+			for (guint32 j = 0; j + 1 < sn [s].len && ok; j += 2)
+				ok = c [j] == 0xfe && c [j + 1] == 0xde;
+			if (ok) ev_poison_ok++; else ev_poison_bad++;
+		}
+	}
+	ev_shadows ();
+	ev_shadow_check ();
+	ev_tile ();
+}
+
+/* one dispatch of a program's entry opcode, as the interpreter's two handlers do it; a run of compiled code is compared with the walker */
+static MONO_NEVER_INLINE void
+ev_drive (int s, InterpFrame *fr, ThreadContext *ctx)
+{
+	EvProg *p = &ev_prog [s];
+	SjSeed *sd = p->sd;
+	fr->imethod = &p->im;
+	mock_code = p->code; mock_code_end = p->code + p->len;
+	ev_cur = s;
+	if (p->code [0] == MINT_SJ_ENTRY) {
+		if (++sd->hits >= sd->threshold && sd->state == SJ_S_COUNTING)
+			mono_shepjit_queue (sd, p->code, &p->im);
+		ev_cur = -1;
+		return;
+	}
+	if (p->code [0] != MINT_SJ_ENTER) {
+		ev_cur = -1;
+		return;   /* (MINT_SJ_NOP: switched off) */
+	}
+	SjTrace *t = sd->t;
+	SjFn f = sd->fn;
+	gboolean traced = f != sj_skip && f != sj_record;
+	fill_frame (FRAME, FALSE);
+	memcpy (fx, f0, FRAME);
+	ctx->has_resume_state = 0;
+	if (traced && p->sh && p->sh_code == t->code && p->sh_id == ev_id (sd, t) && memcmp (p->sh, t->code, p->sh_len))
+		ev_shadow_bad++;
+	ev_in_trace = traced;
+	ptrdiff_t rt = f (fr, fx, t, ctx);
+	ev_in_trace = 0;
+	if (!traced) {
+		if (rt & 1)
+			mono_shepjit_slow_exit (t, rt, fr, fx, ctx);   /* (the recorder's call left a resume state) */
+		mono_polling_required = 0;
+		ctx->has_resume_state = 0;
+		ev_cur = -1;
+		return;
+	}
+	memcpy (fb, fx, FRAME);
+	memcpy (fx, f0, FRAME);
+	ctx->has_resume_state = 0;
+	int wstop = 0;
+	const guint16 *wip = sj_walk9 (fr, fx, ctx, t, p->code, &wstop);
+	mono_polling_required = 0;
+	gboolean is_trap = FALSE;
+	for (int ti = 1; t->x->traps && ti <= t->x->traps [0].slot; ti++)
+		if (t->x->traps [ti].slot == (guint16) (wip - p->code))
+			is_trap = TRUE;
+	int bad = 0;
+	if (((rt & 1) != 0) != (wstop || is_trap)) {
+		ev_odd_bad++;
+		bad = 1;
+	}
+	if ((rt & ~(ptrdiff_t) 1) != (wip - p->code) * 2)
+		bad = 1;
+	for (int i = 0; i < FRAME && !bad; i++)
+		if (fx [i] != fb [i])
+			bad = 1;
+	ev_cmp++;
+	ev_cmp_bad += (guint64) bad;
+	if (t->x->cflags & SJ_C_FRAMED) {
+		ev_cmp_framed++;
+		if (p->in_hole && p->sh_code == t->code)
+			ev_cmp_framed_hole++;   /* (its BLs re-aimed at the hole's address) */
+	}
+	if (sd->evictions)
+		ev_cmp_relife++;
+	if ((rt & 1) && !wstop && is_trap) {
+		ctx->has_resume_state = 0;
+		mono_shepjit_slow_exit (t, rt, fr, fx, ctx);   /* (counted, its path recorded by the walker for real, requeued at the 4th exit) */
+		ev_slow++;
+	}
+	mono_polling_required = 0;
+	ctx->has_resume_state = 0;
+	ev_cur = -1;
+}
+
+static int
+evict_main (int programs, unsigned seed, const char *mode)
+{
+	gsize top_marker = 0;
+	ev_stack_top = &top_marker + 1;
+	ev_negctl = !strcmp (mode, "evict-inject");
+	ev_card = !strcmp (mode, "card-bake") ? 1 : !strcmp (mode, "card-load") ? 2 : !strcmp (mode, "card-verify") ? 3 : !strcmp (mode, "card-stale") ? 4 : !strcmp (mode, "card-inject") ? 5 : 0;
+	ev_seed0 = seed ? seed : 1;
+	ev_salt = ev_card >= 4 ? 0x5a17c0deu : 0;
+	rng_s = seed ? seed : 1;
+	if (ev_card >= 2)
+		rng_s ^= 0x00c0ffeeu;   /* (another process: another order of everything but the programs themselves) */
+	setenv ("SHEPHERD_JIT", "1", 1);
+	setenv ("SHEPHERD_JIT9", "1", 1);
+	setenv ("SHEPHERD_JIT_CALLS", "1", 1);
+	setenv ("SHEPHERD_JIT_INTRINSICS", "0", 1);
+	setenv ("SHEPHERD_JIT_MONITOR", "4", 1);
+	int uid = sceKernelAllocMemBlockForVM ("sjtest-code", 4 * 1024 * 1024);
+	void *base = NULL;
+	if (uid < 0 || sceKernelGetMemBlockBase (uid, &base) < 0) { sj_out ("SJTEST FAIL no ForVM block (0x%08x)\n", uid); return 1; }
+	mono_shepjit_set_block (uid, base, EV_BLOCK);
+	mono_shepjit_set_call_helper (mock_jit_call);
+	/* [0] on, poison, grace, clock, every, handoff, deep, negctl, side, reheat, low KiB, target KiB, ladder, idle */
+	int cfg [SJ_EV_CFG_N] = { 1, 1, 100, 200, 0, 1, 0, ev_negctl, 1, 2, 4, 8, 2, 400 };
+	mono_shepjit_evict_config (cfg, SJ_EV_CFG_N);
+	if (ev_card) {
+		int cc [SJ_CARD_CFG_N] = { ev_card >= 2, ev_card == 3, ev_card == 1, ev_card == 5 };
+		/* (the blob as the BOOT blob: the tier opens it itself at its init, as it opens an app's _boot.sjc) */
+		mono_shepjit_card_config (cc, SJ_CARD_CFG_N, "ux0:data/sjcard.sjb", "sjtest", ev_card >= 2 ? "ux0:data/sjcard.sjc" : NULL);
+		sj_harness_key = ev_key;
+	}
+	mono_shepjit_init ();
+	if (mono_shepjit_mode != 1 || !sj_evict_on || !sj_calls) { sj_out ("SJTEST FAIL the tier / eviction did not initialise\n"); return 1; }
+	int card_slot = 0, card_o [4] = { 0, 0, 0, 0 };
+	if (ev_card == 1 && !sj_card_baking) { sj_out ("SJTEST FAIL card-bake: the bake file could not be made\n"); return 1; }
+	if (ev_card >= 2) {
+		card_slot = mono_shepjit_card_boot (card_o);
+		if (!card_slot) { sj_out ("SJTEST FAIL %s: the blob ux0:data/sjcard.sjc was refused (reason %d)\n", mode, card_o [3]); return 1; }
+	}
+	if (ev_card) {
+		/* the statics and the vtable behind the data items. The bake's process: the harness's static heap. Another process: a table, a
+		 * vtable and statics somewhere else (the same values), and the static heap -- where the first process's addresses point -- holds
+		 * other values: a relocation that kept an old address loads those */
+		((MonoVTable *) vt_mem [0])->initialized = 1;
+		guint8 *st = heap + H_STATIC;
+		ev_items = items;
+		if (ev_card >= 2) {
+			(void) g_malloc (3072 + (seed % 61) * 16);   /* (the programs below land elsewhere) */
+			ev_items = g_new0 (gpointer, 2 + 16 + 4 + 5) + 5;
+			guint8 *vt = (guint8 *) g_malloc0 (sizeof (vt_mem [0]) + 24) + 8;
+			memcpy (vt, vt_mem [0], sizeof (vt_mem [0]));
+			st = (guint8 *) g_malloc0 (16 * 8 + 40) + 16;
+			ev_items [0] = vt;
+			for (int i = 0; i < 16; i++) { guint64 v = ~(0x0123456789abcdefull * (guint64) (i + 3)); memcpy (heap + H_STATIC + 8 * i, &v, 8); }
+			((MonoVTable *) vt_mem [0])->initialized = 0;   /* (a stale vtable address makes the trace leave at once: seen as a different exit) */
+		} else
+			ev_items [0] = vt_mem [0];
+		for (int i = 0; i < 16; i++) {
+			guint64 v = 0x0123456789abcdefull * (guint64) (i + 3);
+			memcpy (st + 8 * i, &v, 8);
+			ev_items [2 + i] = st + 8 * i;
+		}
+	}
+	sj_stage = (guint8 *) g_malloc (SJ_STAGE_CAP);
+	sj_scratch = (guint8 *) g_malloc (SJ_SCRATCH_CAP);
+	sj_batch = g_new0 (SjTrace *, SJ_BATCH_CAP);
+	sj_hseg = g_new0 (SjHoleSeg, SJ_BATCH_CAP);
+	sj_work_alloc ();
+	sj_thread_started = 1;
+	sj_want_cmap = 1;
+	mock_sets_resume = 1;
+	sj_harness_scan = ev_scan;
+	mock_hook = ev_hook;
+	for (int op = 0; op < MINT_LASTOP; op++)
+		if (sj_compiles (op) && is_pure (op) && npure < (int) G_N_ELEMENTS (pure_ops))
+			pure_ops [npure++] = op;
+	for (int i = 0; i < NCALLEE; i++) {
+		fake_method [i] = (MonoMethod *) fake_method_mem [i];
+		callee_im [i].method = fake_method [i];
+		items [CALLEE_ITEM + i] = &callee_im [i];
+		if (ev_card)
+			ev_items [CALLEE_ITEM + i] = &callee_im [i];
+	}
+	static InterpFrame fr;
+	static ThreadContext ctx;
+	fr.stack = (stackval *) fx;
+	mock_frame = &fr; mock_ctx = &ctx;
+	ev_prog = g_new0 (EvProg, EV_NPROG);
+	for (int s = 0; s < EV_NPROG; s++)
+		ev_gen (&ev_prog [s]);
+	int beats = 0, handoffs = 0;
+	guint64 beat_passes = 0;
+	for (int round = 0; round < programs; round++) {
+		int s = (int) (rnd () % 4 ? rnd () % (EV_NPROG / 3) : rnd () % EV_NPROG);
+		EvProg *p = &ev_prog [s];
+		/* a new program behind a new seed: where the old seed has no trace, or was switched off for good (too short, not worth it, its
+		 * window failed) -- the old seed stays in its chunk, and a switched-off trace's dead code waits for a pass */
+		if ((!p->sd->t && p->sd->state != SJ_S_RECORD && p->sd->state != SJ_S_QUEUED && rnd () % 12 == 0) || (p->code [0] == MINT_SJ_NOP && rnd () % 4 == 0))
+			ev_gen (p);
+		int reps = 1 + (int) (rnd () % 6);
+		for (int r = 0; r < reps; r++)
+			ev_drive (s, &fr, &ctx);
+		if (rnd () % 3 == 0)
+			ev_drain (rnd () % 29 == 0);
+		if (rnd () % 80 == 0) {
+			static const int modes [8] = { SJ_EV_ALL, SJ_EV_AREA, SJ_EV_IDLE, SJ_EV_COLD, SJ_EV_COLD, SJ_EV_PRESSURE, SJ_EV_PRESSURE, SJ_EV_DEAD };
+			int m = modes [rnd () % 8];
+			ev_pass (m, m == SJ_EV_ALL || m == SJ_EV_DEAD || rnd () % 3 ? 0 : 1 + (int) (rnd () % 2));
+		}
+		if (rnd () % 16 == 0) {
+			/* the host's heartbeat: the policy's own passes (the area's grace, the pressure pass, the ladder's step) and the clock */
+			int o [SJ_EV_OUT_N];
+			ev_frame += 50;
+			beats++;
+			ev_nfake = 0;
+			if (mono_shepjit_evict_beat (ev_frame, rnd () % 64 == 0 ? 3 : 0, o))
+				beat_passes++;
+			sj_reclaim ();
+			sj_room_update ();
+			ev_shadows ();
+			ev_shadow_check ();
+			ev_tile ();
+		}
+		if (rnd () % 400 == 0) {
+			int o [SJ_EV_OUT_N];
+			ev_nfake = 0;
+			mono_shepjit_evict_area (ev_frame, o);
+			handoffs++;
+		}
+	}
+	ev_drain (0);
+	ev_tile ();
+	ev_shadow_check ();
+	/* PHASE 2: no pass at all until the block is full. An entry point that turns hot then is NOT switched off (kit 14.4 switched it off for
+	 * the session): it counts on and asks for a pressure pass; the next heartbeat's pass (every running trace armed, none run since) makes
+	 * room, and the compiles go on */
+	int p2_ok = 0, p2_mode = 0, p2_evicted = 0;
+	if (!ev_negctl) {
+		guint32 fw0 = sj_st.ev_full_wait;
+		mock_hook = NULL;
+		for (int round = 0; round < 40000 && sj_st.ev_full_wait == fw0; round++) {
+			int s = (int) (rnd () % EV_NPROG);
+			if (ev_prog [s].code [0] == MINT_SJ_NOP)
+				ev_gen (&ev_prog [s]);
+			for (int r = 0; r < 3; r++)
+				ev_drive (s, &fr, &ctx);
+			if (rnd () % 3 == 0)
+				ev_drain (0);
+		}
+		ev_drain (0);
+		ev_tile ();
+		if (sj_st.ev_full_wait > fw0 && sj_pressure_req) {
+			int o [SJ_EV_OUT_N];
+			guint32 c0 = sj_st.compiled;
+			sj_clock (ev_frame, TRUE);
+			sj_ev_press_after = 0;
+			sj_area_pending = 0;
+			ev_nfake = 0;
+			ev_frame += 50;
+			p2_mode = mono_shepjit_evict_beat (ev_frame, 0, o);
+			p2_evicted = o [2];
+			sj_reclaim ();
+			sj_room_update ();
+			for (int round = 0; round < 4000; round++) {
+				int s = (int) (rnd () % EV_NPROG);
+				if (ev_prog [s].code [0] == MINT_SJ_NOP)
+					ev_gen (&ev_prog [s]);
+				for (int r = 0; r < 3; r++)
+					ev_drive (s, &fr, &ctx);
+				if (rnd () % 3 == 0)
+					ev_drain (0);
+			}
+			ev_drain (0);
+			ev_tile ();
+			ev_shadow_check ();
+			p2_ok = p2_mode == SJ_EV_PRESSURE + 1 && p2_evicted > 0 && sj_st.compiled > c0 && sj_st.full_off == 0;
+		}
+	}
+	/* PHASE 3 (verify round): a pass newlib refuses its lists serves nothing. The memory ladder at level 3 (its step: every armed trace
+	 * goes) and the next pass refused its lists: that heartbeat's cold pass judges nothing (out [20]), the level stays unserved, no pass
+	 * runs before the back-off, and the first heartbeat after it runs the cold pass -- the step is not lost */
+	int p3_ok = 0, p3_m1 = 0, p3_m2 = 0, p3_m3 = 0, p3_short = 0, p3_ev = 0;
+	if (!ev_negctl) {
+		int o [SJ_EV_OUT_N];
+		mock_hook = NULL;
+		ev_drain (0);
+		sj_clock (ev_frame, TRUE);
+		sj_area_pending = 0; sj_area_next = 0; sj_pressure_req = 0; sj_ev_level_served = 0;
+		sj_ev_press_after = ev_frame + 1000000;   /* (the pressure rule out of the way: this phase asks for the ladder's step) */
+		ev_nfake = 0;
+		guint32 r0 = sj_st.ev_retry;
+		ev_frame += 50;
+		sj_harness_lists_fail = 1;
+		p3_m1 = mono_shepjit_evict_beat (ev_frame, 3, o);
+		p3_short = o [20];
+		int served1 = sj_ev_level_served;
+		sj_reclaim (); sj_room_update ();
+		int back = sj_ev_retry_after - ev_frame;
+		ev_frame += back > 1 ? back / 2 : 0;
+		p3_m2 = back > 1 ? mono_shepjit_evict_beat (ev_frame, 3, o) : 0;
+		ev_frame = sj_ev_retry_after;
+		p3_m3 = mono_shepjit_evict_beat (ev_frame, 3, o);
+		p3_ev = o [2];
+		sj_reclaim (); sj_room_update ();
+		ev_tile ();
+		p3_ok = p3_m1 == SJ_EV_COLD + 1 && p3_short && served1 < 3 && back > 1 && p3_m2 == 0 && p3_m3 == SJ_EV_COLD + 1 && !o [20] && p3_ev > 0 &&
+			sj_ev_level_served == 3 && sj_st.ev_retry == r0 + 1 && !sj_harness_lists_fail;
+		sj_ev_press_after = 0;
+	}
+	char rep [4096];
+	mono_shepjit_report (rep, sizeof rep);
+	char *k15 = strstr (rep, "; kit 15 evict");
+	if (ev_card) {
+		/* the card modes' own verdict: nothing disagreed anywhere (every check of the eviction harness ran on attached code too), and the
+		 * store did what the mode asks */
+		char crep [2048];
+		mono_shepjit_card_end ();
+		mono_shepjit_card_report (crep, sizeof crep);
+		guint64 cm = ev_bad + ev_inner_bad + ev_cmp_bad + ev_odd_bad + ev_shadow_bad + ev_tile_bad + ev_poison_bad + ev_seed_bad + mock_bad_args;
+		guint64 rd = sj_cs.rel [SJR_DATA_LO] + sj_cs.rel [SJR_DATA_HI], ri = sj_cs.rel [SJR_IP_LO] + sj_cs.rel [SJR_IP_HI], rb = sj_cs.rel [SJR_BL];
+		int ok = 0;
+		const char *want = "";
+		switch (ev_card) {
+		case 1: ok = !cm && sj_cs.baked > 100 && !sj_cs.bake_failed && sj_st.ev_unhooked && sj_st.recompiled; want = "records baked, with evictions and recompiles under way"; break;
+		case 2: ok = !cm && sj_cs.attached > 100 && sj_cs.reattached > 0 && rd && ri && rb && sj_st.ev_reused && sj_st.ev_unhooked && sj_st.recompiled && !sj_cs.io && ev_slow;
+			want = "traces attached (data, ip and BL relocations; into holes; attached again after an eviction; trapped and recompiled by the JIT), none disagreed"; break;
+		case 3: ok = !cm && sj_cs.attached > 100 && sj_cs.verify_ok > 100 && !sj_cs.verify_bad && rd && ri && rb; want = "every attach byte for byte the JIT's own compile from the blob's record"; break;
+		case 4: ok = !cm && !sj_cs.attached && sj_cs.hash_miss > 100 && sj_st.compiled > 100; want = "other programs under the same keys: every entry refused by the IR hash, the JIT's own path taken"; break;
+		case 5:
+			if (cm && sj_cs.attached) {
+				sj_out ("SJTEST PASS: card-inject (the negative control: other programs under the same keys, the IR hash NOT compared) -- INJECTED FAULT DETECTED, as it must be: "
+					"%u records attached to programs they were not made of; %llu runs disagreed with the walker, %llu bad call arguments, %llu odd-bit errors\n",
+					sj_cs.attached, (unsigned long long) ev_cmp_bad, (unsigned long long) mock_bad_args, (unsigned long long) ev_odd_bad);
+				return 0;
+			}
+			sj_out ("SJTEST FAIL: card-inject (the negative control) -- INJECTED FAULT NOT DETECTED (%u attached, %llu disagreements): the harness's checks are broken\n",
+				sj_cs.attached, (unsigned long long) cm);
+			return 1;
+		}
+		sj_out ("SJTEST %s: %s, %d rounds, seed %u, %d programs live in a %d KiB block (%llu generated, blob %d entries); wanted: %s | %llu runs of compiled code against the "
+			"walker, %llu disagreed, %llu odd-bit errors, %llu bad call arguments; eviction's checks: %llu / %llu / %llu / %llu / %llu / %llu (held one evicted, in progress "
+			"evicted, published code changed, block not tiled, not poisoned, seed not reset); evicted %u, into holes %u, compiled by the JIT %u (recompiled %u), slow exits %llu\n",
+			ok ? "PASS" : "FAIL", mode, programs, (unsigned) seed, EV_NPROG, EV_BLOCK / 1024, (unsigned long long) ev_gens, card_o [0], want, (unsigned long long) ev_cmp,
+			(unsigned long long) ev_cmp_bad, (unsigned long long) ev_odd_bad, (unsigned long long) mock_bad_args, (unsigned long long) ev_bad, (unsigned long long) ev_inner_bad,
+			(unsigned long long) ev_shadow_bad, (unsigned long long) ev_tile_bad, (unsigned long long) ev_poison_bad, (unsigned long long) ev_seed_bad, sj_st.ev_unhooked,
+			sj_st.ev_reused, sj_st.compiled - sj_cs.attached, sj_st.recompiled, (unsigned long long) ev_slow);
+		sj_out ("SJTEST card runtime: %s\n", crep);
+		return ok ? 0 : 1;
+	}
+	if (ev_negctl) {
+		sj_out ("SJTEST FAIL: evict-inject (the negative control) -- INJECTED FAULT NOT DETECTED in %d rounds: the harness's checks are broken\n", programs);
+		return 1;
+	}
+	guint64 mism = ev_bad + ev_inner_bad + ev_cmp_bad + ev_odd_bad + ev_shadow_bad + ev_tile_bad + ev_poison_bad + ev_seed_bad + mock_bad_args + ev_arm_bad;
+	/* every path under test ran */
+	int ran = sj_st.ev_unhooked && sj_st.ev_reused && sj_st.ev_republished && sj_st.ev_held_code && sj_st.ev_held_data && sj_st.ev_dead && sj_st.ev_retired_bytes &&
+		sj_st.ev_poison_windows && sj_st.ev_poison_failed && sj_st.ev_full_wait && sj_st.ev_passes [SJ_EV_AREA] && sj_st.ev_passes [SJ_EV_PRESSURE] &&
+		sj_st.ev_passes [SJ_EV_COLD] && sj_st.ev_passes [SJ_EV_ALL] && sj_st.ev_passes [SJ_EV_IDLE] && sj_st.ev_touched && sj_st.ev_side_freed && sj_st.windows_failed && sj_st.recompiled &&
+		ev_inner && ev_inner_code_held && ev_held_ok && ev_poison_ok && ev_cmp && ev_slow && beat_passes && p2_ok &&
+		ev_arm_checked && ev_mon_armed && ev_mon_evicted && sj_st.ev_arm_mon_sum && p3_ok && ev_cmp_framed_hole && ev_cmp_relife;
+	if (!ran)
+		mism++;
+	sj_out ("SJTEST %s: evict, %d rounds, seed %u, %d programs live in a %d KiB block (%llu generated); %llu runs of compiled code against the walker, %llu disagreed, "
+		"%llu odd-bit errors, %llu bad call arguments; passes between drives %llu (held on purpose and kept %llu; evicted and checked %llu; a held one evicted or a "
+		"program neither evicted nor as it was %llu; seeds not as the transform left them %llu); passes from inside the mock callee %llu (the program in progress "
+		"evicted %llu; its code found on the real stack %llu times); poisoned ranges checked %llu (not poisoned %llu); published code changed under a trace %llu; "
+		"the block not tiled %llu; heartbeats %d (%llu passes of the policy's), handoffs %d; drains %llu; slow exits %llu; every path ran: %s\n",
+		mism ? "FAIL" : "PASS", programs, (unsigned) seed, EV_NPROG, EV_BLOCK / 1024, (unsigned long long) ev_gens, (unsigned long long) ev_cmp,
+		(unsigned long long) ev_cmp_bad, (unsigned long long) ev_odd_bad, (unsigned long long) mock_bad_args, (unsigned long long) ev_passes,
+		(unsigned long long) ev_held_ok, (unsigned long long) ev_evicted_seen, (unsigned long long) ev_bad, (unsigned long long) ev_seed_bad,
+		(unsigned long long) ev_inner, (unsigned long long) ev_inner_bad, (unsigned long long) ev_inner_code_held, (unsigned long long) ev_poison_ok,
+		(unsigned long long) ev_poison_bad, (unsigned long long) ev_shadow_bad, (unsigned long long) ev_tile_bad, beats, (unsigned long long) beat_passes, handoffs,
+		(unsigned long long) ev_drains, (unsigned long long) ev_slow, ran ? "yes" : "NO");
+	sj_out ("SJTEST evict phase 2 (no pass until the block is full): an entry point hot with the block full counts on and is not switched off, the heartbeat's "
+		"pressure pass (mode %d, %d traces evicted) makes room and the compiles go on: %s\n", p2_mode - 1, p2_evicted, p2_ok ? "yes" : "NO");
+	sj_out ("SJTEST evict (verify round): compared runs of framed traces %llu (placed into a hole, their BLs re-aimed: %llu), of a later "
+		"life %llu\n", (unsigned long long) ev_cmp_framed, (unsigned long long) ev_cmp_framed_hole, (unsigned long long) ev_cmp_relife);
+	sj_out ("SJTEST evict (verify round): armed traces checked %llu (not armed through the fn of their state %llu), MONITOR traces armed %llu and evicted %llu; "
+		"phase 3 (newlib refuses a pass its lists): the ladder's cold pass %d judged nothing %d, a heartbeat inside the back-off %d (0 = none), after it %d "
+		"(%d traces evicted), the level served %d: %s; a later life switched off %u (no 'N' written), compiled with no place %u\n",
+		(unsigned long long) ev_arm_checked, (unsigned long long) ev_arm_bad, (unsigned long long) ev_mon_armed, (unsigned long long) ev_mon_evicted,
+		p3_m1 - 1, p3_short, p3_m2, p3_m3 - 1, p3_ev, sj_ev_level_served, p3_ok ? "yes" : "NO", sj_st.ev_relife_off, sj_st.ev_noplace);
+	sj_out ("SJTEST evict runtime: compiled %u (recompiled %u), windows %u (%u failed), block full %u, short %u, not worth it %u%s\n", sj_st.compiled, sj_st.recompiled,
+		sj_st.batches, sj_st.windows_failed, sj_st.full_off, sj_st.short_off, sj_st.penalty_off, k15 ? k15 : "; NO kit 15 part in the report");
+	return mism ? 1 : 0;
+}
+
 int
 main (int argc, char **argv)
 {
@@ -429,6 +1147,8 @@ main (int argc, char **argv)
 	}
 	/* heap-inject: heap mode with a deliberate fault -- the field offset of the first STFLD_I4 in each trace is patched 4 bytes off after
 	 * compiling (the control: the heap comparison must report mismatches) */
+	if (!strncmp (mode, "evict", 5) || !strncmp (mode, "card-", 5))
+		return evict_main (programs, seed, mode);   /* kit 15 (card-*: the card code store, on the eviction harness) */
 	gboolean inject = !strcmp (mode, "heap-inject");
 	gboolean cinject = !strcmp (mode, "calls-inject");
 	/* (review 2) publish-inject-wrap: the same control, but the lost island is put back only after the first window that fails after a
@@ -536,6 +1256,7 @@ main (int argc, char **argv)
 	guint32 used = used0;
 	int shown = 0;
 	SjTrace t;
+	SjSeed ts;   /* (kit 14.4: fn / hits / state / threshold / kind live in the entry point's seed) */
 	SjTraceK9 tx;
 	/* publish modes' counts */
 	guint64 p_rec_runs = 0, p_recorded = 0, p_notqueued = 0, p_failed_progs = 0, p_short = 0, p_checked = 0, p_runs = 0, p_bad = 0, p_slow = 0;
@@ -548,14 +1269,87 @@ main (int argc, char **argv)
 	int p_queue_full_ok = 0;
 	if (pmode) {
 		static guint16 qcode [8] = { MINT_SJ_ENTRY, 0, 0, MINT_NIY };
-		SjTrace qt;
+		SjSeed qt;   /* (kit 14.4: the queue takes the seed; a refused entry point gets no trace at all) */
 		memset (&qt, 0, sizeof qt);
-		qt.ip = qcode; qt.state = SJ_S_COUNTING; qt.threshold = 1;
+		qt.state = SJ_S_COUNTING; qt.threshold = 1;
 		guint32 bu = sj_block_used, qh = sj_qtail;
 		sj_block_used = sj_block_size - 100;
-		mono_shepjit_queue (&qt);
+		mono_shepjit_queue (&qt, qcode, NULL);
 		sj_block_used = bu;
-		p_queue_full_ok = qt.state == SJ_S_OFF_FULL && qcode [0] == MINT_SJ_NOP && !qt.x && sj_qtail == qh;
+		p_queue_full_ok = qt.state == SJ_S_OFF_FULL && qcode [0] == MINT_SJ_NOP && !qt.t && sj_qtail == qh;
+	}
+	/* kit 14.4 verify round: the runtime's own seed chunks and lazy trace -- sj_seed_new (the transform's hand-out), sj_decay_walk over the
+	 * chunks, mono_shepjit_queue -> sj_body on a seed that has no trace yet (the record path and the queue path), and SHEPHERD_K144_JIT_LEAN=0's
+	 * trace made with its seed and reused (the programs below link a seed and a trace on the stack: they never reach these) */
+	int p_seeds_bad = 0, p_lazy_ok = 0, p_lean0_ok = 0, p_seed_chunks = 0, p_seeds_walked = 0;
+	if (pmode) {
+		enum { NSEEDS = 2 * SJ_SEED_CHUNK + 5 };
+		static SjSeed *sv [NSEEDS];
+		guint32 ch0 = sj_st.seed_chunks;
+		gboolean empty = sj_seeds == NULL;
+		for (int i = 0; i < NSEEDS; i++) {
+			SjSeed *s = sj_seed_new (i % 3, 0x5000u + (guint32) i, i, i % 7 == 0 ? 'H' : 0);
+			sv [i] = s;
+			if (!s || s->t || s->fn != sj_skip || s->state != SJ_S_COUNTING || s->kind != (guint16) (i % 3) || s->il_offset != i || s->hits != 0 ||
+			    s->threshold != (i % 7 == 0 ? 1 : mono_shepjit_threshold))
+				p_seeds_bad++;
+			/* side by side in a chunk, a new chunk every SJ_SEED_CHUNK seeds */
+			if (i > 0 && empty && (i % SJ_SEED_CHUNK ? s != sv [i - 1] + 1 : s == sv [i - 1] + 1))
+				p_seeds_bad++;
+		}
+		p_seed_chunks = (int) (sj_st.seed_chunks - ch0);
+		if (empty && p_seed_chunks != (NSEEDS + SJ_SEED_CHUNK - 1) / SJ_SEED_CHUNK)
+			p_seeds_bad++;
+		for (SjSeedChunk *c = sj_seeds; c; c = c->next) {
+			p_seeds_walked += c->n;
+			for (gint32 i = 0; i < c->n; i++)
+				c->seeds [i].hits = 64;
+		}
+		if (empty && p_seeds_walked != NSEEDS)
+			p_seeds_bad++;
+		/* the decay halves the COUNTING seeds with a threshold above 1 and nothing else */
+		sv [1]->state = SJ_S_LIVE;
+		sj_decay_walk (1);
+		for (int i = 0; i < NSEEDS; i++)
+			if (sv [i]->hits != (i == 1 || i % 7 == 0 ? 64 : 32))
+				p_seeds_bad++;
+		sv [1]->state = SJ_S_COUNTING; sv [1]->hits = 0;
+		/* the lazy trace: a seed hot for the first time gets its trace from the thread that wins its state (the record path) */
+		static guint16 lcode [8] = { MINT_SJ_ENTRY, 0, 0, MINT_NIY, MINT_NIY, MINT_NIY, MINT_NIY, MINT_NIY };
+		static guint16 qcode2 [8] = { MINT_SJ_ENTRY, 0, 0, MINT_NIY, MINT_NIY, MINT_NIY, MINT_NIY, MINT_NIY };
+		static guint16 zcode [8] = { MINT_SJ_ENTRY, 0, 0, MINT_NIY, MINT_NIY, MINT_NIY, MINT_NIY, MINT_NIY };
+		static InterpMethod lim; static MonoJitInfo lji;
+		lim.jinfo = &lji; lji.code_start = lcode; lji.code_size = (guint32) sizeof lcode;
+		guint32 b0 = sj_st.bodies;
+		SjSeed *ls = sv [5];
+		mono_shepjit_queue (ls, lcode, &lim);
+		SjTrace *lt = ls->t;
+		p_lazy_ok = sj_record_runs > 0 && ls->state == SJ_S_RECORD && lt && lt->s == ls && lt->ip == lcode && lt->imethod == &lim && lt->x && lt->x->seen &&
+			ls->fn == sj_record && lcode [0] == MINT_SJ_ENTER && lt->key != 0 && (sj_keep_names ? lt->name != NULL : lt->name == NULL) && sj_st.bodies == b0 + 1;
+		mono_shepjit_queue (ls, lcode, &lim);   /* (a second hit while it records: nothing new) */
+		p_lazy_ok = p_lazy_ok && ls->t == lt && sj_st.bodies == b0 + 1;
+		/* the queue path (no record): the trace made, queued once, the seed QUEUED */
+		int rr = sj_record_runs;
+		sj_record_runs = 0;
+		lji.code_start = qcode2;
+		guint32 qt0 = sj_qtail;
+		SjSeed *qs = sv [6];
+		mono_shepjit_queue (qs, qcode2, &lim);
+		SjTrace *q2 = qs->t;
+		p_lazy_ok = p_lazy_ok && qs->state == SJ_S_QUEUED && q2 && q2 != lt && q2->s == qs && q2->ip == qcode2 && q2->imethod == &lim && q2->x &&
+			sj_qtail == qt0 + 1 && sj_q [qt0 % SJ_QCAP] == q2 && sj_st.bodies == b0 + 2;
+		sj_qhead = sj_qtail;   /* (not compiled here: the programs below drain their own queue) */
+		/* SHEPHERD_K144_JIT_LEAN=0: the trace with its seed (the transform's key in it), reused when the entry point turns hot */
+		sj_lean = 0;
+		SjSeed *zs = sj_seed_new (0, 0x7777u, 3, 0);
+		SjTrace *zt = zs ? zs->t : NULL;
+		p_lean0_ok = zt && zt->s == zs && zt->key == 0x7777u && sj_st.bodies == b0 + 3;
+		sj_record_runs = rr;
+		lji.code_start = zcode;
+		mono_shepjit_queue (zs, zcode, &lim);
+		p_lean0_ok = p_lean0_ok && zs->t == zt && zt->ip == zcode && zt->imethod == &lim && zs->state == SJ_S_RECORD && zt->key == 0x7777u && sj_st.bodies == b0 + 3;
+		sj_lean = 1;
+		lji.code_start = lcode;
 	}
 	for (int p = 0; p < programs; p++) {
 		int k = 4 + (int) (rnd () % 45);
@@ -621,18 +1415,20 @@ main (int argc, char **argv)
 		ji.code_start = code; ji.code_size = (guint32) (pos * 2);
 		mock_code = code; mock_code_end = code + pos;
 		memset (&t, 0, sizeof t);
+		memset (&ts, 0, sizeof ts);
+		t.s = &ts; ts.t = &t;
 		memset (&tx, 0, sizeof tx);
 		t.x = &tx;
-		t.imethod = &im; t.ip = code; t.state = SJ_S_QUEUED;
+		t.imethod = &im; t.ip = code; ts.state = SJ_S_QUEUED;
 		if (pmode) {
 			/* the runtime's own record: sj_record runs the interpreter's walker (for real) on random frames, marking what it reaches, until
 			 * the SHEPHERD_JIT_RECORD-th run queues the trace */
 			guint32 span = (guint32) MIN (pos, SJ_SEEN_MAX);
 			memset (seenbuf, 0, sizeof seenbuf);
 			t.x->seen = seenbuf; t.x->seen_span = (guint16) span;
-			t.state = SJ_S_RECORD; t.fn = sj_record;
+			ts.state = SJ_S_RECORD; ts.fn = sj_record;
 			code [0] = MINT_SJ_ENTER;
-			for (int r = 0; r < 64 && t.state == SJ_S_RECORD; r++) {
+			for (int r = 0; r < 64 && ts.state == SJ_S_RECORD; r++) {
 				fill_frame (fsize, hmode);
 				memcpy (fx, f0, fsize);
 				if (hmode) memcpy (heap, heap0, HEAP_SIZE);
@@ -642,7 +1438,7 @@ main (int argc, char **argv)
 			}
 			mono_polling_required = 0;
 			ctx.has_resume_state = 0;
-			if (t.state != SJ_S_QUEUED || sj_qhead == sj_qtail) { p_notqueued++; sj_qhead = sj_qtail; continue; }
+			if (ts.state != SJ_S_QUEUED || sj_qhead == sj_qtail) { p_notqueued++; sj_qhead = sj_qtail; continue; }
 			p_recorded++;
 			bl_pend.code = bl_cur.code = NULL;   /* (review 2) this program's trace: no BL list yet */
 			/* the harness reuses the block: the allocator wraps before its end (the veneer island is staged again at its start; that window
@@ -683,13 +1479,13 @@ main (int argc, char **argv)
 				}
 				if (force_full) {
 					sj_block_size = bs_save;
-					if (t.code == old_code && t.x->pending_code == old_code && (t.state == SJ_S_LIVE || t.state == SJ_S_MONITOR) &&
+					if (t.code == old_code && t.x->pending_code == old_code && (ts.state == SJ_S_LIVE || ts.state == SJ_S_MONITOR) &&
 					    t.x->recompiles >= (guint8) sj_recompile_cap)
 						p_keptfull++;
 					else
 						p_keptfull_bad++;
 				}
-				if (old_code && t.x->pending_code != old_code && t.state == SJ_S_QUEUED) {
+				if (old_code && t.x->pending_code != old_code && ts.state == SJ_S_QUEUED) {
 					/* a recompile is staged: until its window the OLD code runs (its tables too) and must still agree; a trap exit now is only
 					 * counted (the trace is queued: no second requeue) */
 					for (int r = 0; r < 4; r++) {
@@ -719,12 +1515,12 @@ main (int argc, char **argv)
 					sj_veneer_off = voff0; sj_stage_used = 0; sj_block_used = sj_stage_base;
 					p_undone++;
 				}
-				if (t.state == SJ_S_OFF_FULL) {
+				if (ts.state == SJ_S_OFF_FULL) {
 					if (round) p_recomp_failed++; else p_failed_progs++;   /* (its window failed: the trace is off, as on the console) */
 					dead = TRUE;
 					break;
 				}
-				if (!t.code || t.state == SJ_S_OFF_SHORT) {
+				if (!t.code || ts.state == SJ_S_OFF_SHORT) {
 					p_short++;
 					dead = TRUE;
 					break;
@@ -901,6 +1697,7 @@ main (int argc, char **argv)
 		/* PASS: every run agreed, no odd-bit error, no bad call argument, no framed trace without its veneer -- and the paths under test ran:
 		 * failed windows (incl. one that held the veneer), the veneer staged again, slow exits, recompiles published and checked */
 		mism += p_bad + pub_odd_wrong + p_requeued_bad + mock_bad_args + p_bl_count_bad + p_bl_lost + p_keptfull_bad + !p_queue_full_ok;
+		mism += p_seeds_bad + !p_lazy_ok + !p_lean0_ok;   /* (kit 14.4 verify round) */
 		if (!pinject) {
 			mism += p_veneer_missing;
 			/* (review 2: also a recompile whose window failed -- its old code kept and checked -- and the decoded BLs) */
@@ -931,6 +1728,9 @@ main (int argc, char **argv)
 			(unsigned long long) p_bls_checked, (unsigned long long) p_bl_count_bad, (unsigned long long) p_bl_lost, (unsigned long long) p_recomp_keptfail,
 			(unsigned long long) p_keptfull, (unsigned long long) p_keptfull_bad, p_queue_full_ok ? "yes" : "NO",
 			sj_st.keep_full, sj_st.keep_window, sj_st.keep_off);
+		sj_out ("SJTEST kit 14.4 seeds: %d seeds handed out by sj_seed_new in %d chunks, %d walked, %d wrong (fields, places, the decay); the lazy trace "
+			"(record path, a second hit, the queue path): %s; SHEPHERD_K144_JIT_LEAN=0's trace made with its seed and reused: %s\n",
+			(int) (2 * SJ_SEED_CHUNK + 5), p_seed_chunks, p_seeds_walked, p_seeds_bad, p_lazy_ok ? "yes" : "NO", p_lean0_ok ? "yes" : "NO");
 		return mism ? 1 : 0;
 	}
 	if (k9) {

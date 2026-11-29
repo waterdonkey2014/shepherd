@@ -110,6 +110,9 @@ public static class K12PressX
     }
     /// <summary>The title's prompt in the current language, while waiting (the game's Localize component may set its own text again: re-applied).</summary>
     static NMono _tmp; static string _last;
+    /// <summary>Kit 15 memdive (Runtime/K15Dead.cs): Objects.Kill -- the cached prompt record is forgotten when it is destroyed (Prompt tests
+    /// "destroyed" and searches again, but only while the title waits: after it the dead record kept the title's destroyed scene).</summary>
+    internal static void K15Killed(NMono n) { if (ReferenceEquals(n, _tmp)) { _tmp = null; K15Dead.Prompts++; } }
     static void Prompt()
     {
         try

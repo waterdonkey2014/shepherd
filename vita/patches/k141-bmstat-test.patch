@@ -1,0 +1,174 @@
+diff -ruN a/src/mono/mono/metadata/class-setup-vtable.c b/src/mono/mono/metadata/class-setup-vtable.c
+--- a/src/mono/mono/metadata/class-setup-vtable.c	2026-11-11 05:54:06
++++ b/src/mono/mono/metadata/class-setup-vtable.c	2026-11-11 06:01:38
+@@ -178,6 +178,30 @@
+ 			bitmap [id >> 3] |= (1 << (id & 7));
+ 	}
+ }
++/* TEST ONLY (kit 14.1 rtmem, vita/patches/k141-bmstat-test.patch): SHEPHERD_K141_BMSTAT=1 = one stderr line per interface bitmap made:
++ * "K141BM <kind> <class> <bytes> <fnv-1a of the bytes> <the set bits' ids, comma-separated> <name>" -- kind e = at setup (BITMAP_ONLY or the row
++ * off), d = made on first read (vtable or C); vita/notes/kit14-1-rtmem.md row D reads them. And "K141VT <class>" for each class a vtable's
++ * creation needs a bitmap of (object.c). */
++int mono_vita_k141_bmstat = -1;
++void
++mono_vita_k141_bm_note (char kind, MonoClass *klass, const guint8 *bitmap, int bsize)
++{
++	if (mono_vita_k141_bmstat < 0) {
++		const char *e = g_getenv ("SHEPHERD_K141_BMSTAT");
++		mono_vita_k141_bmstat = e && !strcmp (e, "1");
++	}
++	if (!mono_vita_k141_bmstat || !bitmap)
++		return;
++	guint32 h = 2166136261u;
++	for (int i = 0; i < bsize; i++) { h ^= bitmap [i]; h *= 16777619u; }
++	GString *ids = g_string_new ("");
++	for (int i = 0; i < bsize; i++)
++		for (int b = 0; b < 8; b++)
++			if (bitmap [i] & (1 << b))
++				g_string_append_printf (ids, "%s%d", ids->len ? "," : "", i * 8 + b);
++	g_printerr ("K141BM %c %p %d %08x %s %s.%s\n", kind, (void *) klass, bsize, h, ids->len ? ids->str : "-", klass->name_space, klass->name);
++	g_string_free (ids, TRUE);
++}
+ #ifdef MONO_VITA_K14_AUDIT
+ static void
+ k14_bitmap_deferred (MonoClass *klass, guint32 max_iid)
+@@ -212,6 +236,7 @@
+ 	int bsize = k14_bitmap_size (max_iid);
+ 	guint8 *bitmap = (guint8 *)mono_class_alloc0 (klass, bsize);
+ 	k14_bitmap_fill (klass, bitmap);
++	mono_vita_k141_bm_note ('d', klass, bitmap, bsize);
+ #ifdef MONO_VITA_K14_AUDIT
+ 	if (mono_vita_k14_flags & MONO_VITA_K14_BITMAP_AUDIT) {
+ 		mono_os_mutex_lock (&k14_bm_audit_lock);
+@@ -439,6 +464,12 @@
+ 			klass->interfaces_packed = pk;
+ 			mono_memory_barrier ();
+ 			klass->interface_offsets_packed = po;
++			if (mono_vita_k141_bmstat > 0) {   /* TEST ONLY (k141-bmstat-test.patch): the packed arrays' content, for row D's sharing study */
++				guint32 h1 = 2166136261u, h2 = 2166136261u;
++				for (int i = 0; i < interface_offsets_count * (int) sizeof (MonoClass *); i++) { h1 ^= ((guint8 *) pk) [i]; h1 *= 16777619u; }
++				for (int i = 0; i < interface_offsets_count * 2; i++) { h2 ^= ((guint8 *) po) [i]; h2 *= 16777619u; }
++				g_printerr ("K141IP d %p %d %08x %08x\n", (void *) klass, interface_offsets_count, h1, h2);
++			}
+ #ifdef MONO_VITA_K14_AUDIT
+ 			if (!klass->interface_bitmap)
+ 				k14_bitmap_deferred (klass, max_iid);
+@@ -465,6 +496,15 @@
+ 				klass->interface_offsets_packed [i] = GINT_TO_UINT16 (interface_offsets_full [i]);
+ 			}
+ 		}
++#ifdef HOST_VITA
++		mono_vita_k141_bm_note ('e', klass, bitmap, bsize);
++		if (mono_vita_k141_bmstat > 0) {   /* TEST ONLY: the packed arrays' content (bitmap_only: no offsets) */
++			guint32 h1 = 2166136261u, h2 = 2166136261u;
++			for (int i = 0; i < interface_offsets_count * (int) sizeof (MonoClass *); i++) { h1 ^= ((guint8 *) klass->interfaces_packed) [i]; h1 *= 16777619u; }
++			for (int i = 0; !bitmap_only && i < interface_offsets_count * 2; i++) { h2 ^= ((guint8 *) klass->interface_offsets_packed) [i]; h2 *= 16777619u; }
++			g_printerr ("K141IP %c %p %d %08x %08x\n", bitmap_only ? 'b' : 'e', (void *) klass, interface_offsets_count, h1, h2);
++		}
++#endif
+ 		if (!klass->interface_bitmap) {
+ #ifdef COMPRESSED_INTERFACE_BITMAP
+ 			int i = mono_compress_bitmap (NULL, bitmap, bsize);
+diff -ruN a/src/mono/mono/metadata/object.c b/src/mono/mono/metadata/object.c
+--- a/src/mono/mono/metadata/object.c	2026-11-11 05:54:06
++++ b/src/mono/mono/metadata/object.c	2026-11-11 05:54:23
+@@ -2319,10 +2319,12 @@
+ 	 * class, at any rank (mini_emit_iface_class_cast, type-checking.c), a class that may have no vtable of its own. So a vtable makes its
+ 	 * class's bitmap and those of its element and cast classes, all the way down. */
+ 	vt->interface_bitmap = mono_vita_class_interface_bitmap (klass);
++	{ extern int mono_vita_k141_bmstat; if (mono_vita_k141_bmstat > 0) g_printerr ("K141VT %p\n", (void *) klass); }   /* (TEST ONLY: k141-bmstat-test.patch) */
+ 	if (m_class_get_rank (klass)) {
+ 		for (MonoClass *e = klass; m_class_get_rank (e); e = m_class_get_element_class (e)) {
+ 			mono_vita_class_interface_bitmap (m_class_get_element_class (e));
+ 			mono_vita_class_interface_bitmap (m_class_get_cast_class (e));
++			{ extern int mono_vita_k141_bmstat; if (mono_vita_k141_bmstat > 0) g_printerr ("K141VT %p\nK141VT %p\n", (void *) m_class_get_element_class (e), (void *) m_class_get_cast_class (e)); }
+ 		}
+ 	}
+ #else
+diff -ruN a/src/mono/mono/mini/interp/interp.c b/src/mono/mono/mini/interp/interp.c
+--- a/src/mono/mono/mini/interp/interp.c	2026-11-11 05:56:31
++++ b/src/mono/mono/mini/interp/interp.c	2026-11-11 05:56:31
+@@ -546,6 +546,24 @@
+ 		imethod->param_types = (MonoType**)m_method_alloc0 (method, sizeof (MonoType*) * sig->param_count);
+ 	for (i = 0; i < sig->param_count; ++i)
+ 		imethod->param_types [i] = mini_get_underlying_type (sig->params [i]);
++#ifdef HOST_VITA
++	{   /* TEST ONLY (kit 14.1 rtmem, k141-bmstat-test.patch): InterpMethods made, their param arrays, how many equal the signature's own params */
++		extern int mono_vita_k141_bmstat;
++		static guint64 n, pb, same_b, same_n, zero;
++		if (mono_vita_k141_bmstat > 0) {
++			int same = 1;
++			for (i = 0; i < sig->param_count; ++i)
++				if (imethod->param_types [i] != sig->params [i])
++					same = 0;
++			n++; pb += sig->param_count * sizeof (MonoType *);
++			if (!sig->param_count) zero++;
++			else if (same) { same_n++; same_b += sig->param_count * sizeof (MonoType *); }
++			if ((n % 2000) == 0)
++				g_printerr ("K141IM %llu param_bytes %llu same_as_sig %llu (%llu bytes) no_params %llu\n", (unsigned long long) n, (unsigned long long) pb,
++					    (unsigned long long) same_n, (unsigned long long) same_b, (unsigned long long) zero);
++		}
++	}
++#endif
+ 
+ 	jit_mm_lock (jit_mm);
+ 	InterpMethod *old_imethod;
+diff -ruN a/src/mono/mono/mini/interp/transform.c b/src/mono/mono/mini/interp/transform.c
+--- a/src/mono/mono/mini/interp/transform.c	2026-11-11 05:56:31
++++ b/src/mono/mono/mini/interp/transform.c	2026-11-11 05:56:31
+@@ -8704,6 +8704,22 @@
+ 	return patchpoint_data_index;
+ }
+ 
++#ifdef HOST_VITA
++/* TEST ONLY (kit 14.1 rtmem, vita/patches/k141-bmstat-test.patch, row E's study): SHEPHERD_K141_BMSTAT=1 also counts what every transform keeps,
++ * one stderr line every 1000 transforms: "K141IS <transforms> code_est <B> code <B> patchpoints <B> (<methods with them>) clauses <B> jinfo <B> data <B>
++ * local_offsets <B> clause_offsets <B> optimized <n>" */
++extern int mono_vita_k141_bmstat;
++static guint64 k141is_n, k141is_est, k141is_code, k141is_pp, k141is_ppn, k141is_cl, k141is_ji, k141is_di, k141is_lo, k141is_co, k141is_opt;
++static void
++k141is_line (void)
++{
++	if ((k141is_n % 1000) == 0)
++		g_printerr ("K141IS %llu code_est %llu code %llu patchpoints %llu (%llu) clauses %llu jinfo %llu data %llu local_offsets %llu clause_offsets %llu optimized %llu\n",
++			    (unsigned long long) k141is_n, (unsigned long long) k141is_est, (unsigned long long) k141is_code, (unsigned long long) k141is_pp, (unsigned long long) k141is_ppn,
++			    (unsigned long long) k141is_cl, (unsigned long long) k141is_ji, (unsigned long long) k141is_di, (unsigned long long) k141is_lo, (unsigned long long) k141is_co,
++			    (unsigned long long) k141is_opt);
++}
++#endif
+ // Generates the final code, after we are done with all the passes
+ static void
+ generate_compacted_code (InterpMethod *rtm, TransformData *td)
+@@ -8775,6 +8791,13 @@
+ 	}
+ 	td->new_code_end = ip;
+ 	td->in_offsets [td->header->code_size] = GPTRDIFF_TO_INT (td->new_code_end - td->new_code);
++#ifdef HOST_VITA
++	if (mono_vita_k141_bmstat > 0) {
++		k141is_est += (guint64) size * 2;
++		k141is_code += (guint64) (ip - td->new_code) * 2;
++		if (td->patchpoint_data_n) { k141is_pp += (guint64) (td->patchpoint_data_n * 2 + 1) * 4; k141is_ppn++; }
++	}
++#endif
+ 
+ 	// Patch all branches. This might be useless since we iterate once anyway to compute the size
+ 	// of the generated code. We could compute the native offset of each basic block then.
+@@ -11363,6 +11386,18 @@
+ 	}
+ 
+ 	save_seq_points (td, jinfo);
++#ifdef HOST_VITA
++	if (mono_vita_k141_bmstat > 0) {
++		k141is_n++;
++		k141is_cl += (guint64) header->num_clauses * sizeof (MonoExceptionClause);
++		k141is_ji += (guint64) jinfo_len;
++		k141is_di += (guint64) td->n_data_items * sizeof (gpointer);
++		k141is_lo += (guint64) header->num_locals * 4;
++		k141is_co += (guint64) header->num_clauses * 4;
++		k141is_opt += rtm->optimized ? 1 : 0;
++		k141is_line ();
++	}
++#endif
+ #ifdef ENABLE_EXPERIMENT_TIERED
+ 	/* debugging aid, it makes `mono_pmip` work. */
+ 	mono_jit_info_table_add (jinfo);

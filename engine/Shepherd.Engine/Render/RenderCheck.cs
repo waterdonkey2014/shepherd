@@ -62,7 +62,12 @@ public static class RenderCheck
             if (On) return;
             var bits = new int[u.Length * 4];
             for (int k = 0; k < u.Length; k++) { bits[k * 4] = BitConverter.SingleToInt32Bits(u[k].r); bits[k * 4 + 1] = BitConverter.SingleToInt32Bits(u[k].g); bits[k * 4 + 2] = BitConverter.SingleToInt32Bits(u[k].b); bits[k * 4 + 3] = BitConverter.SingleToInt32Bits(u[k].a); }
-            int id = _dataIds.IndexOf(data) + 1; if (id == 0) { _dataIds.Add(data); id = _dataIds.Count; }
+            int id = _dataIds.IndexOf(data) + 1;
+            if (id > 0 && id < _relOn.Length && _relOn[id]) { _relOn[id] = false; if (Sum(data) != _relSum[id]) { _dataIds[id - 1] = null; id = 0; } }   // (kit 14.1 render: a released array drawn again, Forget)
+            bool fresh = id == 0; if (fresh) { _dataIds.Add(data); id = _dataIds.Count; }
+#if !SHEPHERD_EBOOT
+            if (MeshSums) bits = WithSums(bits, data, id, fresh);
+#endif
             E.Add((7, tex, blend, false, null, bits, program, first, count, id));
 #if !SHEPHERD_EBOOT
             K11(7, tex, blend, false, default, default, count, program, first, count, id);
@@ -72,6 +77,45 @@ public static class RenderCheck
         /// texture: the handle as a first-seen id, the wrap bits, the unit). Only that opt-in draw records them: kit #10's streams are unchanged.</summary>
         public void GpuTex(IntPtr tex1, IntPtr tex2, int wrap) { if (On) return; E.Add((9, tex1, (uint)wrap, false, null, null, 1, 0, 0, 0)); E.Add((9, tex2, (uint)wrap, false, null, null, 2, 0, 0, 0)); }
         static readonly List<float[]> _dataIds = new();   // (first-seen ids; stream-hash runs only)
+#if !SHEPHERD_EBOOT
+        /// <summary>Kit 14.1 render, SHEPHERD_STREAM_HASH_MESH=1 (Mac tests, with SHEPHERD_STREAM_HASH): a static-mesh draw (kind 7) also hashes its
+        /// array's CONTENTS, twice -- as the GPU holds it (the array's bytes when its id was given: the backend uploads an array at its first draw
+        /// and again only after a release, and a release ends the id) and as it is now. A provider that rewrote an array without releasing it
+        /// (a stale GPU copy) or filled it with other vertices then changes the stream, which the first-seen id alone does not (off: kit 14's
+        /// records exactly).</summary>
+        static readonly bool MeshSums = Environment.GetEnvironmentVariable("SHEPHERD_STREAM_HASH_MESH") == "1";
+        static readonly List<ulong> _dataSums = new();
+        static int[] WithSums(int[] bits, float[] data, int id, bool fresh)
+        {
+            ulong now = Sum(data);
+            while (_dataSums.Count < id) _dataSums.Add(0);
+            if (fresh) _dataSums[id - 1] = now;
+            ulong up = _dataSums[id - 1];
+            var r = new int[bits.Length + 4]; Array.Copy(bits, r, bits.Length);
+            r[bits.Length] = (int)up; r[bits.Length + 1] = (int)(up >> 32); r[bits.Length + 2] = (int)now; r[bits.Length + 3] = (int)(now >> 32);
+            return r;
+        }
+#endif
+        /// <summary>Kit 14.1 render (RenderKit.ReleaseGpuMesh, the rows' master on): a released array's id is kept with its contents' sum. Drawn
+        /// again with the SAME contents it keeps its id, as before 14.1 (a provider's cache may draw a released copy again: the owner-local
+        /// glow spheres after the death scene -- the backend uploads it again; the id was always kept); drawn again with OTHER contents (a
+        /// provider refilled it: the Key Art's batches) it gets the next id, as the new array the row replaces would. The ids already given
+        /// keep their numbers. (Before this rule the refill's release ended the id outright, and the spheres' ids moved at the rebirth: the
+        /// route's stream differed from f12040 with every picture the same.)</summary>
+        public static void Forget(float[] data)
+        {
+            if (data == null) return; int id = _dataIds.IndexOf(data) + 1; if (id == 0) return;
+            if (id >= _relOn.Length) { int c = Math.Max(id + 1, _relOn.Length * 2); var a = new bool[c]; var b = new ulong[c]; Array.Copy(_relOn, a, _relOn.Length); Array.Copy(_relSum, b, _relSum.Length); _relOn = a; _relSum = b; }
+            _relOn[id] = true; _relSum[id] = Sum(data);
+        }
+        static bool[] _relOn = new bool[64]; static ulong[] _relSum = new ulong[64];   // (by id: released since its last draw, its contents' sum then)
+        /// <summary>FNV-1a 64 over an array's bytes (stream-hash runs only).</summary>
+        static unsafe ulong Sum(float[] a)
+        {
+            ulong h = 14695981039346656037UL;
+            fixed (float* p = a) { byte* b = (byte*)p; long n = (long)a.Length * 4; for (long i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211UL; }
+            return h;
+        }
         /// <summary>Kit #11 gpu1: a GPU-projected world draw (IK11Proj), for the stream hash only (kind 8): its world-space vertices, then as the
         /// index list its indices followed by the bits of every vertex's world z and of the pass (view-projection, pixel rect, target height).</summary>
         public void Proj(IntPtr tex, uint blend, Span<Vertex> v, Span<float> z, Span<int> idx, in K11ProjPass p)
@@ -99,10 +143,10 @@ public static class RenderCheck
             e.idx = bits; E[i] = e;
         }
         /// <summary>Kit #13 looks (SDF exact): the last draw's per-vertex parameters, recorded as Persp records floats (r, g, b, a per vertex).</summary>
-        public void PerspF(ReadOnlySpan<Sdl.FColor> p)
+        public void PerspF(ReadOnlySpan<Sdl.FColor> p, int at = -1)   // (kit 14.2 world: at = a slot the render thread filled; -1 = the last draw)
         {
             if (On || E.Count == 0) return;
-            int i = E.Count - 1; var e = E[i]; if (e.idx == null) return;
+            int i = at < 0 ? E.Count - 1 : at; var e = E[i]; if (e.idx == null) return;
             var bits = new int[e.idx.Length + p.Length * 4]; Array.Copy(e.idx, bits, e.idx.Length);
             for (int k = 0, o = e.idx.Length; k < p.Length; k++, o += 4)
             { var c = p[k]; bits[o] = BitConverter.SingleToInt32Bits(c.r); bits[o + 1] = BitConverter.SingleToInt32Bits(c.g); bits[o + 2] = BitConverter.SingleToInt32Bits(c.b); bits[o + 3] = BitConverter.SingleToInt32Bits(c.a); }
@@ -111,6 +155,8 @@ public static class RenderCheck
         /// <summary>SHEPHERD_MT_RENDER=1: the slot of a draw the render thread builds later (kind 99 = none: the build drew nothing; not hashed).</summary>
         public int Placeholder() { E.Add((99, IntPtr.Zero, 0, false, null, null, 0, 0, 0, 0)); return E.Count - 1; }
         public void Fill(int at, IntPtr tex, uint blend, bool sdf, Span<Vertex> v, Span<int> idx) => E[at] = (0, tex, blend, sdf, v.ToArray(), idx.ToArray(), 0, 0, 0, 0);
+        /// <summary>Kit 14.2 world: the slot of a lit draw the render thread built and shaded (kind 6, as <see cref="Lit"/> records it).</summary>
+        public void FillLit(int at, IntPtr tex, uint blend, Span<Vertex> v, Span<int> idx) => E[at] = (6, tex, blend, false, v.ToArray(), idx.ToArray(), 0, 0, 0, 0);
     }
     /// <summary>The live pass's stream for the current frame (SceneRenderer records into it while <see cref="On"/>).</summary>
     public static Rec Live;
@@ -143,6 +189,17 @@ public static class RenderCheck
     /// <summary>Backend handles as first-seen ids: SDL's are heap pointers (different every run), GL's are object names.</summary>
     static readonly Dictionary<IntPtr, int> _texIds = new();
     static int TexId(IntPtr t) { if (t == IntPtr.Zero) return 0; if (!_texIds.TryGetValue(t, out var id)) _texIds[t] = id = _texIds.Count + 1; return id; }
+#if !SHEPHERD_EBOOT
+    /// <summary>Kit 14.3 ui (Mac tests, with SHEPHERD_STREAM_HASH): SHEPHERD_STREAM_HASH_LOCAL=1 appends three columns to each frame's line -- the same
+    /// hash with each texture as its first-seen order within that frame (two runs whose backends name textures differently, e.g. one uploads a
+    /// texture the other never has, compare frame for frame), and how many of the frame's events use a texture the late-binding sprite atlases
+    /// bound (Assets/K143Atlas.cs; its textures' current handles, read when the line is made); a third: the hash with every textureless draw and
+    /// every event on a texture SHEPHERD_STREAM_HASH_LOCAL_TEX names (Diag/K6Probe.cs: the late atlases' textures, by name, in both runs) left out --
+    /// equal in two runs that differ only in those draws.</summary>
+    static readonly bool LocalCols = Environment.GetEnvironmentVariable("SHEPHERD_STREAM_HASH_LOCAL") == "1";
+    static readonly Dictionary<IntPtr, int> _frameTex = new();
+    static int LocalId(IntPtr t) { if (t == IntPtr.Zero) return 0; if (!_frameTex.TryGetValue(t, out var id)) _frameTex[t] = id = _frameTex.Count + 1; return id; }
+#endif
     public static void HashFrame(int frame)
     {
         if (HashFile == null || Live == null) return;
@@ -172,8 +229,42 @@ public static class RenderCheck
             }
             if (e.idx != null) { h = Mix(h, (ulong)e.idx.Length); foreach (var i in e.idx) h = Mix(h, (uint)i); }
         }
+        string extra = "";
+#if !SHEPHERD_EBOOT
+        if (LocalCols)
+        {   // (the same sequence as above, the texture as its order within the frame)
+            ulong h2 = 14695981039346656037UL; int late = 0; _frameTex.Clear(); var lateH = Assets.K143Atlas.TestTexHandles();
+            // (h3: the same with every event on a late-bound texture and every textureless draw left out, the texture ids counted over the rest:
+            // two runs whose only difference is those draws give the same h3)
+            ulong h3 = 14695981039346656037UL; var ids3 = new Dictionary<IntPtr, int>(); var named = new HashSet<IntPtr>();
+            foreach (var t in Diag.K6Probe.LateTex) { if (t.Cached && t.CacheH != IntPtr.Zero) named.Add(t.CacheH); if (t.CachedSdf && t.CacheHSdf != IntPtr.Zero) named.Add(t.CacheHSdf); }
+            foreach (var e in rec.E)
+            {
+                if (e.kind == 99) continue;
+                bool lt = e.tex != IntPtr.Zero && lateH.Contains(e.tex);
+                if (!(e.tex != IntPtr.Zero && named.Contains(e.tex)) && !(e.tex == IntPtr.Zero && e.v != null))
+                {
+                    int id3 = 0; if (e.tex != IntPtr.Zero && !ids3.TryGetValue(e.tex, out id3)) ids3[e.tex] = id3 = ids3.Count + 1;
+                    h3 = Mix(h3, (ulong)e.kind); h3 = Mix(h3, (ulong)id3); h3 = Mix(h3, e.blend); h3 = Mix(h3, e.sdf ? 1UL : 0UL);
+                    h3 = Mix(h3, (uint)e.x); h3 = Mix(h3, (uint)e.y); h3 = Mix(h3, (uint)e.w); h3 = Mix(h3, (uint)e.h);
+                    if (e.v != null) { h3 = Mix(h3, (ulong)e.v.Length); fixed (Vertex* pv = e.v) { byte* b = (byte*)pv; int n = e.v.Length * sizeof(Vertex); for (int i = 0; i < n; i++) h3 = (h3 ^ b[i]) * 1099511628211UL; } }
+                    if (e.idx != null) { h3 = Mix(h3, (ulong)e.idx.Length); foreach (var i in e.idx) h3 = Mix(h3, (uint)i); }
+                }
+                if (lt) late++;
+                h2 = Mix(h2, (ulong)e.kind); h2 = Mix(h2, (ulong)LocalId(e.tex)); h2 = Mix(h2, e.blend); h2 = Mix(h2, e.sdf ? 1UL : 0UL);
+                h2 = Mix(h2, (uint)e.x); h2 = Mix(h2, (uint)e.y); h2 = Mix(h2, (uint)e.w); h2 = Mix(h2, (uint)e.h);
+                if (e.v != null)
+                {
+                    h2 = Mix(h2, (ulong)e.v.Length);
+                    fixed (Vertex* pv = e.v) { byte* b = (byte*)pv; int n = e.v.Length * sizeof(Vertex); for (int i = 0; i < n; i++) h2 = (h2 ^ b[i]) * 1099511628211UL; }
+                }
+                if (e.idx != null) { h2 = Mix(h2, (ulong)e.idx.Length); foreach (var i in e.idx) h2 = Mix(h2, (uint)i); }
+            }
+            extra = $"\t{h2:x16}\t{late}\t{h3:x16}";
+        }
+#endif
         _hashOut ??= new StreamWriter(HashFile, false) { AutoFlush = true };
-        _hashOut.WriteLine($"{frame}\t{events}\t{draws}\t{verts}\t{h:x16}");
+        _hashOut.WriteLine($"{frame}\t{events}\t{draws}\t{verts}\t{h:x16}{extra}");
     }
 
     /// <summary>After the real frame's draws: replay the old renderer and compare.</summary>

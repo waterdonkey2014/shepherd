@@ -67,6 +67,12 @@ public static class PhysDispatch
         public NCollider2D A, B; public bool Sensor; public int Count; public long Serial; public bool Reported;
         public long SuppressedStays; public int LastPhase;
         internal bool WasReported;   // Reported at the start of this phase (the recreation carry-over reads the other kind's)
+        // kit 14.2 logic (K142Trig): the slept-Stays table's cell for this pair's key, and what the key was made from (both sides' GameObject
+        // name, layer, isTrigger, shape kind: everything Desc prints besides the fixed instance id)
+        internal long[] SleptCell; internal string KNameA, KNameB; internal int KLayerA, KLayerB; internal bool KTrigA, KTrigB;
+        internal PhysRecords.Kind2D KKindA, KKindB;
+        // kit 14.4 logic (K144Trig): the two colliders' attached bodies (PhysWorld.AttachedRecord's answers) as of PhysWorld.AttachVer = BodyVer
+        internal NRigidbody2D BodyA, BodyB; internal long BodyVer = -1;
     }
     static readonly Dictionary<(int, int, bool), Pair> _pairs = new();
     static readonly List<Pair> _gone = new();
@@ -75,6 +81,111 @@ public static class PhysDispatch
     struct Deliv { public Pair P; public int Kind; public long Key; public int Seq; }
     static readonly List<Deliv> _list = new();
     static readonly Dictionary<string, long> _slept = new();   // the pairs whose Stays stopped because their bodies slept (the summary)
+    /// <summary>Kit 14.2 logic, the trigger step (BRIEF-14-2 item 6; vita/notes/kit14-2-logic.md): the profiler's "Triggers2D.Step" zone is the
+    /// whole physics step at level 3+, and the step's dispatch is most of it (DEVICE, kit 14.1 STEP 2: flush 0.016 + native 0.080 + write-back
+    /// 0.023 + dispatch 0.571 ms a step). Each Stay held back because its bodies sleep (H-SLEEPSTAY=stop; ~24 a frame in the intro) formatted
+    /// both colliders' names, the shape kind (an enum's ToString) and a key string, then hashed it -- only for the exit summary's table. Now
+    /// the key is made once per pair (again only when one of its inputs changed) and the pair counts in its own cell of the same table: the
+    /// same keys, counts and first-seen order (the summary line is the same text); no game callback, order or physics value is touched. With
+    /// it, the time inside the game's handlers is measured apart (<see cref="HandlerTicks"/>: the k142 dispatch line). SHEPHERD_K142_TRIGSTEP=0:
+    /// kit 14.1 exactly (the per-Stay formatting, no handler timing, no line).</summary>
+    public static readonly bool K142Trig = Environment.GetEnvironmentVariable("SHEPHERD_K142_TRIGSTEP") != "0";
+    static readonly Dictionary<string, long[]> _sleptCells = new();   // K142Trig: the same table, one counter cell per key (a pair keeps its cell)
+    /// <summary>K142Trig with PhysWorld.NoteOn: Stopwatch ticks spent inside the game's trigger / collision handlers (the delegates and their
+    /// coroutine starts) called from the step's dispatch phase (the time PhysWorld.DispatchTicks contains), and the calls timed; and apart
+    /// (<see cref="OutTicks"/>) the handlers of the sync Exits delivered outside the step -- a Destroy / SetActive(false) / disable in the game's
+    /// Update, LateUpdate, coroutines or FixedUpdate (<see cref="Leaving"/> while not dispatching): their time is in no physics phase, so it is
+    /// never taken out of the dispatch's. Timing only.</summary>
+    public static long HandlerTicks, HandlerCalls, OutTicks, OutCalls;
+    /// <summary>Kit 14.4 logic, the trigger step (BRIEF-14-4 track logic row a; vita/notes/kit14-4-logic.md). The trigger GRID is not built: at level
+    /// 2+ the trigger pairs come from Box2D's broadphase (patch P1), which already tests only nearby shapes -- the profiler's "Triggers2D.Step"
+    /// zone is the whole physics step, and the dispatch's engine part is the most of it (DEVICE, kit 14.3 STEP 1: 0.374 of 0.648 ms a step).
+    /// Two exact cuts there instead: (1) every delivery asked PhysWorld.AttachedRecord for each side's body up to six times (SideMask x 4, the
+    /// body's own Send x 2), each a walk over every component of the collider's GameObject and of every ancestor until a live Rigidbody2D (to
+    /// the root for a body-less collider); the pair now keeps both answers while <see cref="PhysWorld.AttachVer"/> stands still -- every hook
+    /// that can change an answer moves it (a handler's reparent / AddComponent / DestroyImmediate inside the phase included), so a kept answer
+    /// is the walk's. (2) the listener mask of a GameObject (once a phase) read every behaviour's type in a dictionary; a behaviour already
+    /// known to have no trigger / collision handler (NBehaviour.TrigK, the byte Handlers sets) now answers 0 at once, and the mask marks the
+    /// ones it finds without any the same way Handlers would. The same events, order, handlers, arguments and counters.
+    /// SHEPHERD_K144_TRIGSTEP=0: kit 14.3 (a walk at every ask, every type looked up); =check: both, every kept answer compared with the walk
+    /// (a difference is an error line and the walk's answer is used).</summary>
+    public static readonly int K144Trig = Environment.GetEnvironmentVariable("SHEPHERD_K144_TRIGSTEP") switch
+    {
+        "0" => 0, "check" => 2,
+#if !SHEPHERD_EBOOT
+        "negctl" => 3,   // Mac negative control: a pair's bodies are never looked up again after the first time (the stamp ignored), every answer compared: must FAIL
+#endif
+        _ => 1
+    };
+    /// <summary>K144: the body walks made (both arms), the components they visited, the asks answered from the pair, the check's comparisons and
+    /// differences; the listener-mask components read by type and by the byte.</summary>
+    public static long BodyWalks, BodyVisits, BodyKept, BodyChecks, BodyDiffs, MaskTypeReads, MaskByteReads;
+    /// <summary>K144: refills after the stamp moved that found another body than the pair had kept (the stamp's moves the route really needed).</summary>
+    public static long BodyChanged;
+    /// <summary>The attached body of one side of a pair: PhysWorld.AttachedRecord's walk (counted), or with K144 the pair's kept answer.</summary>
+    static NRigidbody2D BodyOf(Pair p, NCollider2D c)
+    {
+        if (K144Trig == 0) return Walk(c);
+        long v = PhysWorld.AttachVer;
+        if (p.BodyVer != v && !(K144Trig == 3 && p.BodyVer >= 0))
+        {
+            var oa = p.BodyA; var ob = p.BodyB; bool had = p.BodyVer >= 0;
+            p.BodyA = Walk(p.A); p.BodyB = Walk(p.B); p.BodyVer = v;
+            if (had && (!ReferenceEquals(oa, p.BodyA) || !ReferenceEquals(ob, p.BodyB))) BodyChanged++;
+        }
+        else BodyKept++;
+        var r = ReferenceEquals(c, p.A) ? p.BodyA : ReferenceEquals(c, p.B) ? p.BodyB : Walk(c);
+        if (K144Trig >= 2)
+        {
+            var w = PhysWorld.AttachedRecord(c); BodyChecks++;
+            if (!ReferenceEquals(w, r)) { if (++BodyDiffs <= 10) Log.Error($"[phys] FAIL k144 trigger step f{Runtime.Time.FrameCount} step {PhysWorld.StepIndex}: the kept body of {Desc(c)} is {(r?.Go?.Name ?? "none")}, the walk says {(w?.Go?.Name ?? "none")}"); if (K144Trig == 2) r = w; }
+        }
+        return r;
+    }
+#if !SHEPHERD_EBOOT
+    /// <summary>Kit 14.4 logic, Mac test SHEPHERD_K144_TRIGTEST=&lt;frame&gt;: at the first phase from that frame (before its deliveries, where a
+    /// handler would act) a trigger collider of a pair being delivered now, with no attached body, is reparented (Transform.SetParent, world pose
+    /// kept) under a GameObject that has a live Rigidbody2D -- its attached body changes while the pair goes on, so the kept answers must follow
+    /// the stamp (the =check arm: 0 differences and "refills found another body" above 0; the =negctl arm: differences). The route diverges from
+    /// there: a test arm, never a gate run.</summary>
+    static readonly int TrigTestFrame = int.TryParse(Environment.GetEnvironmentVariable("SHEPHERD_K144_TRIGTEST"), out var ttf) ? ttf : -1;
+    static bool _trigTestDone;
+    static void TrigTest()
+    {
+        NCollider2D moved = null; NRigidbody2D host = null;
+        foreach (var d in _list) { if (d.P.Sensor && d.P.A.Go?.Transform != null && PhysWorld.AttachedRecord(d.P.A) == null) { moved = d.P.A; break; } }
+        if (moved == null) return;   // (none this phase: try the next one)
+        foreach (var q in _pairs.Values)
+            foreach (var c in new[] { q.A, q.B })
+                if (host == null && PhysWorld.AttachedRecord(c) is { } b && b.Go?.Transform is { } bt && !bt.IsChildOf(moved.Go.Transform)) host = b;
+        if (host == null) return;
+        _trigTestDone = true;
+        Log.Info($"[phys] k144 trigger test f{Runtime.Time.FrameCount}: '{moved.Go.Name}' ({Desc(moved)}, no attached body) reparented under '{host.Go.Name}' (its Rigidbody2D) inside a phase, its pair still delivered");
+        Impl.TransformIcalls.SetParent(moved.Go.Transform, host.Go.Transform, true);
+    }
+#endif
+    /// <summary>PhysWorld.AttachedRecord's walk, with its counts (the same code: the collider's GameObject, then each ancestor's, the first live
+    /// Rigidbody2D in component order).</summary>
+    static NRigidbody2D Walk(NCollider2D c)
+    {
+        BodyWalks++;
+        for (var t = c.Go?.Transform; t != null; t = t.Parent)
+            foreach (var k in t.Go.Components) { BodyVisits++; if (k is NRigidbody2D b && !b.Destroyed) return b; }
+        return null;
+    }
+    /// <summary>K142Trig: the pair's slept-table cell, its key made again only when an input of <see cref="Desc"/> changed (then the cell of the
+    /// new key: the table's text is what the per-Stay formatting gave).</summary>
+    static long[] SleptCell(Pair p)
+    {
+        var a = p.A; var b = p.B; var ga = a.Go; var gb = b.Go;
+        string na = ga?.Name, nb = gb?.Name; int la = ga?.Layer ?? 0, lb = gb?.Layer ?? 0;
+        if (p.SleptCell != null && ReferenceEquals(na, p.KNameA) && ReferenceEquals(nb, p.KNameB) && la == p.KLayerA && lb == p.KLayerB
+            && a.IsTrigger == p.KTrigA && b.IsTrigger == p.KTrigB && a.Kind == p.KKindA && b.Kind == p.KKindB) return p.SleptCell;
+        var sk = $"{Desc(a)} x {Desc(b)}";
+        if (!_sleptCells.TryGetValue(sk, out var cell)) _sleptCells[sk] = cell = new long[1];
+        p.SleptCell = cell; p.KNameA = na; p.KNameB = nb; p.KLayerA = la; p.KLayerB = lb; p.KTrigA = a.IsTrigger; p.KTrigB = b.IsTrigger; p.KKindA = a.Kind; p.KKindB = b.Kind;
+        return cell;
+    }
     static ShepPhys.Event2[] _ev = new ShepPhys.Event2[256];
     static bool _dispatching;
 
@@ -142,7 +253,12 @@ public static class PhysDispatch
             {   // (a recreated pair still touching in its kind, a body re-simulated before this phase: the pair goes on -- E1's RECREATE / ReEnable lane 2)
                 if (p.A.LeftMark == w || p.B.LeftMark == w) CancelledExits++;
                 if (Awake(p)) Add(p, KStay, ref seq);
-                else { p.SuppressedStays++; if (p.Sensor) StaysSlept++; else CStaysSlept++; var sk = $"{Desc(p.A)} x {Desc(p.B)}"; _slept[sk] = _slept.GetValueOrDefault(sk) + 1; }
+                else
+                {
+                    p.SuppressedStays++; if (p.Sensor) StaysSlept++; else CStaysSlept++;
+                    if (K142Trig) SleptCell(p)[0]++;   // kit 14.2 logic: the pair's own cell (its key made once)
+                    else { var sk = $"{Desc(p.A)} x {Desc(p.B)}"; _slept[sk] = _slept.GetValueOrDefault(sk) + 1; }
+                }
             }
             else if (!was && now)
             {
@@ -166,6 +282,9 @@ public static class PhysDispatch
         if (Triggers2D.ShadowOn) PhysShadow.Compare(_list.Where(d => d.P.Sensor).Select(d => (d.P.A, d.P.B, d.Kind)).ToList(), step);   // (the trigger group only: Stage 3 adds collisions)
 #endif
         Window = w + 1;
+#if !SHEPHERD_EBOOT
+        if (TrigTestFrame >= 0 && !_trigTestDone && Runtime.Time.FrameCount >= TrigTestFrame) TrigTest();   // kit 14.4 logic: SHEPHERD_K144_TRIGTEST (Mac test)
+#endif
         _dispatching = true;
         _masks.Clear();
         try
@@ -252,10 +371,10 @@ public static class PhysDispatch
     static void Deliver(Pair p, int kind)
     {
         int msg = p.Sensor ? kind : KColl + kind;   // (Stage 3: a solid pair's kind is a collision message)
-        if (CountOnly) { if (((SideMask(p.A) | SideMask(p.B)) & (1 << msg)) != 0 && kind == KStay && p.Sensor) StaysListened++; return; }
+        if (CountOnly) { if (((SideMask(p, p.A) | SideMask(p, p.B)) & (1 << msg)) != 0 && kind == KStay && p.Sensor) StaysListened++; return; }
         // contactCaptureLayers (E1's Capture scene): a collider leaving the other's layer out of it silences the pair on both sides
         if ((((p.A.ContactCaptureLayers >> ((p.B.Go?.Layer ?? 0) & 31)) & 1) == 0) || (((p.B.ContactCaptureLayers >> ((p.A.Go?.Layer ?? 0) & 31)) & 1) == 0)) { CaptureSkips++; return; }
-        if (!NoMasks && ((SideMask(p.A) | SideMask(p.B)) & (1 << msg)) == 0) { MaskSkips++; return; }
+        if (!NoMasks && ((SideMask(p, p.A) | SideMask(p, p.B)) & (1 << msg)) == 0) { MaskSkips++; return; }
         SendSide(p, p.A, p.B, msg);
         SendSide(p, p.B, p.A, msg);
     }
@@ -264,11 +383,11 @@ public static class PhysDispatch
         if (to.Destroyed || to.Managed == null || other.Managed == null) return;
         int ol = (other.Go?.Layer ?? 0) & 31;
         if (((to.CallbackLayers >> ol) & 1) == 0) { CallbackLayerSkips++; return; }   // H-CAPTURE=report-only: callbackLayers
-        if (!NoMasks && (SideMask(to) & (1 << msg)) == 0) { MaskSkips++; return; }
+        if (!NoMasks && (SideMask(p, to) & (1 << msg)) == 0) { MaskSkips++; return; }
         // the argument: the other collider (triggers), or a new Collision2D for this side (Stage 3; reuseCollisionCallbacks = 0)
         object arg = msg < KColl ? other.Managed : Collisions.Build(to, other, msg == KColl + KExit);
         Send(to.Go, arg, msg);
-        if (PhysWorld.AttachedRecord(to) is { } body && body.Go != null && !ReferenceEquals(body.Go, to.Go)) Send(body.Go, arg, msg);   // H-BODYMSG=collider+body (E1)
+        if (BodyOf(p, to) is { } body && body.Go != null && !ReferenceEquals(body.Go, to.Go)) Send(body.Go, arg, msg);   // H-BODYMSG=collider+body (E1) (kit 14.4: the pair's kept answer)
     }
     static void Send(NGameObject go, object arg, int msg)   // (no Unity physics type in a static signature: IcallRegistry's scan)
     {
@@ -280,16 +399,29 @@ public static class PhysDispatch
             var h = Handlers(m);
             var d = h?[msg];
             if (d == null) continue;
+            bool th = K142Trig && PhysWorld.NoteOn && _hDepth == 0;   // kit 14.2 logic: the outermost handler call timed (a sync Exit made inside a handler nests in it)
+            bool inStep = _dispatching;   // (review fix: inside the step's dispatch phase, or a sync Exit from the game's own code outside the step)
+            long h0 = th ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            _hDepth++;
             try { d.Invoke(m, arg); Sent++; if (msg >= KColl) CSent++; }
             catch (Exception e)
             {
                 HandlerExceptions++; Log.Exception(e is TargetInvocationException t ? t.InnerException ?? e : e, $"{Msgs[msg]} {m.Managed.GetType().Name} '{go.Name}'");
+                if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                 if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests' SHEPHERD_TEST_SPINE (kit #8: physics' callback site, threw; vita/tests/pct/spine-hooks.py)
 #endif
             }
+            finally { _hDepth--; }
+            if (th)
+            {
+                long dt = System.Diagnostics.Stopwatch.GetTimestamp() - h0;
+                if (inStep) { HandlerTicks += dt; HandlerCalls++; } else { OutTicks += dt; OutCalls++; }
+            }
         }
     }
+
+    static int _hDepth;   // kit 14.2 logic: handler calls in progress (the timing counts the outermost only)
 
     // ---- handlers: per type the methods, per component closed delegates (NMono.TrigD) ----
     /// <summary>A bound handler: a closed delegate over the component (MethodInfo.Invoke only when a delegate cannot be made).</summary>
@@ -303,6 +435,7 @@ public static class PhysDispatch
             if (A1 != null) A1((Collider2D)arg); else if (K1 != null) K1((Collision2D)arg); else if (A0 != null) A0();
             else if (C1 != null) e = C1((Collider2D)arg); else if (KC1 != null) e = KC1((Collision2D)arg); else if (C0 != null) e = C0();
             else { var r = Mi.Invoke(m.Managed, OneArg ? new object[] { arg } : null); e = r as IEnumerator; }
+            if (Shepherd.Engine.Runtime.K143Spine.Batch) Shepherd.Engine.Runtime.K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
             if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests' SHEPHERD_TEST_SPINE (kit #8: physics' 2D trigger / collision messages; vita/tests/pct/spine-hooks.py)
 #endif
@@ -367,15 +500,34 @@ public static class PhysDispatch
         if (go == null || go.Destroyed) return 0;
         if (_dispatching && _masks.TryGetValue(go, out var m)) return m;
         int mask = 0;
-        foreach (var c in go.Components) if (c is NMono n && !n.Destroyed && n.Managed != null) mask |= InfoOf(n.Managed.GetType()).Mask;
+        foreach (var c in go.Components) if (c is NMono n && !n.Destroyed && n.Managed != null) mask |= K144Trig != 0 ? MonoMask(n) : InfoOf(n.Managed.GetType()).Mask;
         if (_dispatching) _masks[go] = mask;
         return mask;
     }
-    /// <summary>The messages one side of a pair can hear: its collider's GameObject and (H-BODYMSG) its body's.</summary>
-    static int SideMask(NCollider2D c)
+    /// <summary>Kit 14.4 logic: one behaviour's handler bits -- 0 at once for a behaviour already marked as having none (the byte Handlers sets);
+    /// else its type's bits, and a type without any marks the behaviour exactly as Handlers would (TrigNone; with SHEPHERD_K10_RECORDS its shared
+    /// empty table).</summary>
+    static int MonoMask(NMono n)
+    {
+#if SHEPHERD_K10_RECORDS
+        if (ReferenceEquals(n.TrigD, _none)) { MaskByteReads++; return 0; }
+#else
+        if (n.TrigNone) { MaskByteReads++; return 0; }
+#endif
+        MaskTypeReads++;
+        int mk = InfoOf(n.Managed.GetType()).Mask;
+#if SHEPHERD_K10_RECORDS
+        if (mk == 0) n.TrigD = _none;
+#else
+        if (mk == 0) n.TrigNone = true;
+#endif
+        return mk;
+    }
+    /// <summary>The messages one side of a pair can hear: its collider's GameObject and (H-BODYMSG) its body's (kit 14.4: the pair's kept body).</summary>
+    static int SideMask(Pair p, NCollider2D c)
     {
         int m = GoMask(c.Go);
-        if (PhysWorld.AttachedRecord(c) is { } b && b.Go != null && !ReferenceEquals(b.Go, c.Go)) m |= GoMask(b.Go);
+        if (BodyOf(p, c) is { } b && b.Go != null && !ReferenceEquals(b.Go, c.Go)) m |= GoMask(b.Go);
         return m;
     }
 
@@ -400,7 +552,11 @@ public static class PhysDispatch
     static string ShadowSummary() => "";
 #endif
 
-    public static string Summary() =>
+#if SHEPHERD_EBOOT
+    public static string Summary() => string.Concat(SummaryPieces(new List<string>()));
+#else
+    public static string Summary() => !Diag.SimStats.K15 ? SummaryOld() : string.Concat(SummaryPieces(new List<string>()));
+    internal static string SummaryOld() =>
         $"[phys] stage 2 dispatch: {Phases} phases, {EventsIn} core events ({Unresolved} unresolved), pairs now {_pairs.Count} (peak {PeakPairs}); trigger callbacks: " +
         $"{Enters} Enter, {Stays} Stay, {Exits} Exit pair events ({StaysSlept} Stays not sent: all bodies asleep, H-SLEEPSTAY), {Sent} handler calls, {MaskSkips} skipped by listener masks" +
         $"{(NoMasks ? " (masks OFF)" : "")}, {CallbackLayerSkips} by callbackLayers (H-CAPTURE), {CaptureSkips} by contactCaptureLayers, {SyncExits} sync exits (+{AppendedExits} appended inside the phase), " +
@@ -410,7 +566,58 @@ public static class PhysDispatch
         ShadowSummary() +
         (PhysConfig.CheckBrute ? $"\n[phys] brute check: {BruteSteps} steps, {BrutePairsCore} touching trigger pairs compared, {BruteDiffs} differences; queries: {Physics2DQueries.BruteSummary()}" : "") +
         (_slept.Count > 0 ? $"\n[phys] stage 2 dispatch: {_slept.Count} pairs whose Stays stopped while their bodies slept (H-KINSLEEP={Hypotheses.Get("KINSLEEP")}, H-SLEEPSTAY={Hypotheses.Get("SLEEPSTAY")}), most: " +
-            string.Join("; ", _slept.OrderByDescending(k => k.Value).Take(40).Select(k => $"{k.Key} {k.Value}")) : "");
+            string.Join("; ", _slept.OrderByDescending(k => k.Value).Take(40).Select(k => $"{k.Key} {k.Value}")) : "") +
+        (_sleptCells.Count > 0 ? $"\n[phys] stage 2 dispatch: {_sleptCells.Count} pairs whose Stays stopped while their bodies slept (H-KINSLEEP={Hypotheses.Get("KINSLEEP")}, H-SLEEPSTAY={Hypotheses.Get("SLEEPSTAY")}), most: " +
+            string.Join("; ", _sleptCells.OrderByDescending(k => k.Value[0]).Take(40).Select(k => $"{k.Key} {k.Value[0]}")) : "") +   // (kit 14.2 logic: the same text from the cells)
+        K142Line() + K144Line();
+#endif
+    /// <summary>Kit 15 memdive (verify round, "End-of-run reports never run out of memory"): <see cref="Summary"/>'s text as pieces (concatenated
+    /// they are its string; the Mac's SHEPHERD_K15_REPORTS=check compares), each a small object -- the whole text is ~5,000 characters on the walk +
+    /// fight and its slept-pairs line ~3,400 (string.Join's growing buffer is a large object): at a full heap at the end of a walk it was refused
+    /// inside string.Join and the Vita runtime did not unwind that to the end report's guard (VLX vk-walk-fill8k: a red END).</summary>
+    internal static List<string> SummaryPieces(List<string> p)
+    {
+        p.Add($"[phys] stage 2 dispatch: {Phases} phases, {EventsIn} core events ({Unresolved} unresolved), pairs now {_pairs.Count} (peak {PeakPairs}); trigger callbacks: " +
+        $"{Enters} Enter, {Stays} Stay, {Exits} Exit pair events ({StaysSlept} Stays not sent: all bodies asleep, H-SLEEPSTAY), {Sent} handler calls, {MaskSkips} skipped by listener masks" +
+        $"{(NoMasks ? " (masks OFF)" : "")}, {CallbackLayerSkips} by callbackLayers (H-CAPTURE), {CaptureSkips} by contactCaptureLayers, {SyncExits} sync exits (+{AppendedExits} appended inside the phase), " +
+        $"{DeferredLeaves} deferred leaves (simulated) / {CancelledExits} cancelled, {Recreations} recreations ({CarriedOver} carried over silently), " +
+        $"{HandlerExceptions} handler exceptions; solid pairs seen {SolidPairsSeen} (their callbacks: {(Coll ? "delivered, Stage 3" : "Stage 3")}); hypotheses " +
+        string.Join(" ", new[] { "TRIGPHASE", "KINTRIG", "KINSLEEP", "SLEEPSTAY", "KINISLAND", "EXITSYNC", "REENABLE", "BODYMSG", "KINDORDER", "CBORDER", "RECREATE", "DROPQUEUED", "CAPTURE", "TIE" }.Select(n => $"H-{n}={Hypotheses.Get(n)}")) +
+        ShadowSummary() +
+        (PhysConfig.CheckBrute ? $"\n[phys] brute check: {BruteSteps} steps, {BrutePairsCore} touching trigger pairs compared, {BruteDiffs} differences; queries: {Physics2DQueries.BruteSummary()}" : ""));
+        if (_slept.Count > 0)
+        {
+            p.Add($"\n[phys] stage 2 dispatch: {_slept.Count} pairs whose Stays stopped while their bodies slept (H-KINSLEEP={Hypotheses.Get("KINSLEEP")}, H-SLEEPSTAY={Hypotheses.Get("SLEEPSTAY")}), most: ");
+            int k = 0; foreach (var e in _slept.OrderByDescending(x => x.Value).Take(40)) { if (k++ > 0) p.Add("; "); p.Add($"{e.Key} {e.Value}"); }
+        }
+        if (_sleptCells.Count > 0)
+        {
+            p.Add($"\n[phys] stage 2 dispatch: {_sleptCells.Count} pairs whose Stays stopped while their bodies slept (H-KINSLEEP={Hypotheses.Get("KINSLEEP")}, H-SLEEPSTAY={Hypotheses.Get("SLEEPSTAY")}), most: ");
+            int k = 0; foreach (var e in _sleptCells.OrderByDescending(x => x.Value[0]).Take(40)) { if (k++ > 0) p.Add("; "); p.Add($"{e.Key} {e.Value[0]}"); }
+        }
+        p.Add(K142Line()); p.Add(K144Line());
+        return p;
+    }
+    /// <summary>Kit 14.4 logic: what the trigger step's two cuts did (both arms print the walks: the OFF arm's are kit 14.3's work).</summary>
+    static string K144Line()
+    {
+        double ph = Math.Max(Phases, 1);
+        return $"\n[phys] k144 trigger step: {(K144Trig == 0 ? "OFF (SHEPHERD_K144_TRIGSTEP=0: kit 14.3 -- a body walk at every ask, every behaviour's type looked up)" : K144Trig >= 2 ? "CHECK (the pairs' kept bodies, each compared with the walk)" : "ON (each pair keeps its two attached bodies while the hierarchy stamp stands; behaviours without handlers answer from their byte)")}; " +
+               $"body walks {BodyWalks} ({BodyWalks / ph:F2} a step), {BodyVisits} components visited ({BodyVisits / ph:F2} a step), {BodyKept} asks answered from the pair, {BodyChanged} refills found another body; " +
+               $"listener masks: {MaskTypeReads} behaviours read by type, {MaskByteReads} by the byte; hierarchy stamp {PhysWorld.AttachVer}" +
+               (K144Trig >= 2 ? $"; {(K144Trig == 3 ? "NEGATIVE CONTROL (the stamp ignored) " : "")}check: {BodyChecks} kept answers compared with the walk, {BodyDiffs} differ{(BodyDiffs == 0 ? " -- PASS" : " -- FAIL")}" : "");
+    }
+    /// <summary>Kit 14.2 logic: the dispatch's time split -- the game's handlers vs the engine's own part (the physics step line's dispatch less them).</summary>
+    static string K142Line()
+    {
+        if (!K142Trig) return "";
+        if (!PhysWorld.NoteOn || Phases == 0) return "\n[phys] k142 trigger step: slept-Stay keys made once per pair (SHEPHERD_K142_TRIGSTEP=0: per Stay); no timing (SHEPHERD_PHYS_NOTE=0)";
+        double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency, disp = PhysWorld.DispatchTicks * f, hand = HandlerTicks * f;
+        double outh = OutTicks * f;
+        return $"\n[phys] k142 trigger step: slept-Stay keys made once per pair ({_sleptCells.Count} keys; SHEPHERD_K142_TRIGSTEP=0: per Stay); the dispatch {disp / Phases:F3} ms a step = " +
+               $"the game's handlers {hand / Phases:F3} ({HandlerCalls} calls, {(HandlerCalls > 0 ? hand / HandlerCalls : 0):F3} ms each) + the engine's part {(disp - hand) / Phases:F3} ms ({Phases} phases); " +
+               $"outside the step (the sync Exits of the game's own Destroy / SetActive / disable, in no physics phase): the game's handlers {outh:F1} ms in all ({OutCalls} calls)";
+    }
 
     /// <summary>Physics Stage 3: the collision group's counters (PhysWorld.Summary3).</summary>
     public static string Summary3() =>

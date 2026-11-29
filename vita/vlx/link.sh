@@ -46,6 +46,16 @@ GCGOV_LD=(); arm-vita-eabi-nm "$HOST" 2>/dev/null | grep -q ' T __wrap_ves_icall
 # in a launcher run the launcher's own splash calls go through the wrapper too -- it passes them on: the boot screen starts after the splash)
 # (grep without -q: with pipefail an early grep exit fails the pipeline through nm's SIGPIPE)
 arm-vita-eabi-nm "$HOST" 2>/dev/null | grep ' T __wrap_sceDisplaySetFrameBuf$' > /dev/null && GCGOV_LD+=(-Wl,--wrap=sceDisplaySetFrameBuf)
+# kit 14.3 pics: a GL build's own transfer layer (obj/k142_pics.o -- the fence, the staging of misaligned sources, the counters) linked as the eboot links
+# it (--wrap of sceGxmTransferCopy / vglSwapBuffers), with the recording GL stand-in only: glrec_vlx.c's xfercheck.inc.c stands in for vitaGL's side
+# (its data pool) and for the transfer unit (the device's alignment rule). VLX_K142PICS=0 = left out (kit 14.2's vlx link: no host transfer layer).
+PICS_OBJ=()
+if [[ $APP == menu && ${VLX_K142PICS:-1} != 0 && -f $W/obj/k142_pics.o && " ${VLX_EXTRA_OBJS:-} " == *glrec_vlx.o* ]]; then
+  PICS_OBJ=("$W/obj/k142_pics.o"); GCGOV_LD+=(-Wl,--wrap=sceGxmTransferCopy -Wl,--wrap=vglSwapBuffers)
+fi
+# kit 14.4 cprep: a GL build's native drawing prep (obj/k144_cprep.o: plain C over the engine's records, no Vita call) linked as the eboot links it --
+# the build's static P/Invoke table names its exports. VLX_K144CPREP=0 is refused when the table names them (the link would fail).
+K144_OBJ=(); [[ -f $W/obj/k144_cprep.o ]] && K144_OBJ=("$W/obj/k144_cprep.o")
 [[ -f $O/vlx.o ]] || zsh "$HERE/build.sh"
 case $APP in hello) MAP=$W/obj/hello.map ;; menu) MAP=$W/obj/shepherd_menu.map ;; esac
 LLVM=${VLX_LLVM:-auto}
@@ -84,7 +94,7 @@ fi
 # (--allow-multiple-definition: the whole-archive libpthread brings its own sem_post.o, which the eboot never links -- the shim
 #  archive's corrected sem_post, vita/runtime/system-native/vita_pthread_fix.c, comes first in the link and wins, as in the eboot)
 arm-vita-eabi-gcc -nodefaultlibs $NOSTART -Wl,--gc-sections -Wl,--undefined=sceUserMainThreadStackSize -Wl,-e,_lx_start -Wl,-Map="${OUT%.elf}.map" \
-  -o "$OUT" $CRT_PRE $LAUNCH_OBJS "$HOST" ${=VLX_EXTRA_OBJS:-} "$TABLES" "$W/obj/debugScreen.o" $AOT_OBJS ${=VLX_LDFLAGS:-} $GCGOV_LD \
+  -o "$OUT" $CRT_PRE $LAUNCH_OBJS "$HOST" ${=VLX_EXTRA_OBJS:-} $PICS_OBJ $K144_OBJ "$TABLES" "$W/obj/debugScreen.o" $AOT_OBJS ${=VLX_LDFLAGS:-} $GCGOV_LD \
   -Wl,--start-group $MONO_LIBS "$W/obj/libSystem.Native.vita.a" -Wl,--end-group $PHYS_LIBS "$O/vlx_entry.o" "$O/vlx.o" \
   $EXTRA -Wl,--allow-multiple-definition -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -lm -lc -lgcc -lc $CRT_POST 2> "${OUT%.elf}.link.log" \
   || { grep -o "undefined reference to \`[^']*'" "${OUT%.elf}.link.log" | sort -u | head -20; echo "(new imports: add them to vlx.c)"; exit 1; }
@@ -106,4 +116,4 @@ if [[ -f $VELF ]]; then
   if [[ -f $W/obj/launcher.velf && ${#LAUNCH_OBJS} -gt 0 ]]; then SP=$(( SP + $(span_of "$W/obj/launcher.velf") )); VELF="$VELF + $W/obj/launcher.velf"; fi
   (( SP > 0 )) && echo "$SP $VELF" > "${OUT%.elf}.eboot-span"
 fi
-echo "linked $OUT ($(stat -f %z "$OUT") bytes) from $W; runtime $RT; owner game modules: $NOWNER; libshepphys: $([[ ${#PHYS_LIBS} -gt 0 ]] && echo "the build's copy" || echo none); LLVM objects: $([[ $LLVM == 1 ]] && echo "adjacent to their modules" || echo none); $(arm-vita-eabi-nm "$OUT" | grep -c '_veneer$' || true) linker veneers; eboot span: $([[ -f ${OUT%.elf}.eboot-span ]] && cut -d' ' -f1 "${OUT%.elf}.eboot-span" || echo "unknown (no $VELF)")"
+echo "linked $OUT ($(stat -f %z "$OUT") bytes) from $W; runtime $RT; owner game modules: $NOWNER; host transfer layer: $([[ ${#PICS_OBJ} -gt 0 ]] && echo "the build's k142_pics.o" || echo none); libshepphys: $([[ ${#PHYS_LIBS} -gt 0 ]] && echo "the build's copy" || echo none); LLVM objects: $([[ $LLVM == 1 ]] && echo "adjacent to their modules" || echo none); $(arm-vita-eabi-nm "$OUT" | grep -c '_veneer$' || true) linker veneers; eboot span: $([[ -f ${OUT%.elf}.eboot-span ]] && cut -d' ' -f1 "${OUT%.elf}.eboot-span" || echo "unknown (no $VELF)")"

@@ -26,6 +26,14 @@
  *                                           draws -> 1). Records change.
  *   GL apps    SHEPHERD_K13_LOGO=1          looks: the logo's LogoDesaturate (owner-local Derived). Records change.
  *   GL apps    SHEPHERD_K13_BARS=1          looks: Settings' Cutscene Bars offers only On (the owner's pick until every cutscene is checked).
+ *   GL apps    SHEPHERD_K141_BACKDROP=1     kit 14.1 looks: the menus' backdrop (a ramp panel) drawn by its own program with its pass's blend (owner-local
+ *                                           Derived, render api 7): the see-through layer and the reveal edge. Records change (menus with a backdrop).
+ *   GL apps    SHEPHERD_K141_WORLDBLEND=1   kit 14.1 looks: world programs blend as their shader's pass (the Main Menu crowd and candles premultiplied).
+ *                                           Records change (the title / Main Menu). Master: SHEPHERD_K141_LOOKS=0 = both off.
+ *   GL apps    SHEPHERD_K142_MODGRAB=1      kit 14.2 gpu: the multiply blend (MOD) of a static-mesh draw -- the menus' backdrop -- checked on this GPU
+ *                                           at its first draw (auto): the blend unit keeps it when it multiplies exactly, else the backend's grab
+ *                                           path draws it (2 = always the grab path, 0 = kit 14.1). Records change (the boot set + the check's
+ *                                           GL calls; pictures only where the blend unit is wrong). Master: SHEPHERD_K142_GPU=0.
  *   play eboot apps (00097 / 00098 / 00095; not the launchers, which have it with the boot sequence, nor Measure / 00011)
  *              SHEPHERD_K12_PRESSX=1        bootc / the kit stage: "Press X to Start" -- only Cross starts the title (the owner's report: the touch
  *                                           screen and the rear touchpad started the game; bootc traced the rear start to an eboot app, where
@@ -49,6 +57,9 @@ static const K13Default k13_defaults [] = {
 	{ "SHEPHERD_K13_KEYART", "1", "SHEPHERD_K13_LOOKS" },
 	{ "SHEPHERD_K13_LOGO", "1", "SHEPHERD_K13_LOOKS" },
 	{ "SHEPHERD_K13_BARS", "1", "SHEPHERD_K13_LOOKS" },
+	{ "SHEPHERD_K141_BACKDROP", "1", "SHEPHERD_K141_LOOKS" },	/* kit 14.1 looks (vita/notes/kit14-1-looks.md) */
+	{ "SHEPHERD_K141_WORLDBLEND", "1", "SHEPHERD_K141_LOOKS" },
+	{ "SHEPHERD_K142_MODGRAB", "1", "SHEPHERD_K142_GPU" },	/* kit 14.2 gpu (vita/notes/kit14-2-gpu.md): 1 = auto */
 #if defined (SHP_PLAY_APP) && !defined (SHP_K8_MODULE)
 	{ "SHEPHERD_K12_PRESSX", "1", "SHEPHERD_K13_BOOTC" },
 #endif

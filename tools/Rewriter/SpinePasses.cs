@@ -6,22 +6,25 @@ using Mono.Cecil; using Mono.Cecil.Cil; using Mono.Cecil.Rocks;
 
 static class SpinePasses
 {
-    public static int Run(string managed, string outDir, ReaderParameters rp, bool share, bool lazy, bool clip)
+    public static int Run(string managed, string outDir, ReaderParameters rp, bool share, bool lazy, bool clip, bool once = false, bool lazyAnim = false)
     {
         var f = Path.Combine(managed, "spine-unity.dll");
         if (!File.Exists(f)) { Console.Error.WriteLine("spine passes: no spine-unity.dll in " + managed); return 1; }
         if (lazy && !share) { Console.Error.WriteLine("--spine-lazyskin needs --spine-share (a lazy skin is read again from the streamed pack record: kit #6's L1b read)"); return 1; }
+        if (once && !share) { Console.Error.WriteLine("--spine-once needs --spine-share (the reuse check sits before its Begin hook; the engine learns each parse's inputs from Begin / End)"); return 1; }
         var a = AssemblyDefinition.ReadAssembly(f, rp); var mod = a.MainModule;
         if (share && SpineSharePass.Apply(a) != 0) return 2;
         if (lazy && SpineLazySkinPass.Apply(a, share) != 0) return 2;
         if (clip && SpineClipPass.Apply(a) != 0) return 2;
+        if (once && SpineOncePass.Apply(a) != 0) return 2;
+        if (lazyAnim && SpineLazyAnimPass.Apply(a) != 0) return 2;
         // the new MVID: from the original's and the rewritten bytes (written once with an empty MVID), so any change to a pass gives the
         // module a new identity (an owner AOT image is bound to the MVID it was compiled from). kit #6 (--spine-share alone): the same bytes.
         var old = mod.Mvid; mod.Mvid = Guid.Empty; var ms = new MemoryStream(); a.Write(ms);
         var h2 = System.Security.Cryptography.SHA256.HashData(old.ToByteArray().Concat(ms.ToArray()).ToArray());
         mod.Mvid = new Guid(h2.AsSpan(0, 16));
         a.Write(Path.Combine(outDir, "spine-unity.dll"));
-        Console.WriteLine($"  spine-unity: passes{(share ? " --spine-share" : "")}{(lazy ? " --spine-lazyskin" : "")}{(clip ? " --spine-clip" : "")}; MVID {old} -> {mod.Mvid}");
+        Console.WriteLine($"  spine-unity: passes{(share ? " --spine-share" : "")}{(lazy ? " --spine-lazyskin" : "")}{(clip ? " --spine-clip" : "")}{(once ? " --spine-once" : "")}{(lazyAnim ? " --spine-lazyanim" : "")}; MVID {old} -> {mod.Mvid}");
         return 0;
     }
 
@@ -738,6 +741,163 @@ static class SpineClipPass
         }
         if (errors.Count > 0) return SpinePasses.Fail("--spine-clip", errors);
         Console.WriteLine("  spine-unity: --spine-clip: ClipStart hook after ComputeWorldVertices x1 (+ check at its end); ClipTriangles native prefix x1 (+ check at its end)");
+        return 0;
+    }
+}
+
+/// <summary>Kit 14.1, spine track (vita/notes/kit14-1-spine.md): a skeleton read once. Two SkeletonDataAssets can hold the same skeleton file
+/// (a game's Resources folder and an Addressables bundle each carry their own copy of an asset), and Unity parses each one: the same bytes,
+/// the same scale, the same atlas text read twice into two equal SkeletonData graphs. With this pass GetSkeletonData asks the engine first
+/// (Shepherd.Hooks.SpineShare.Reuse, right before --spine-share's Begin hook, after the atlases were read as before): when an earlier parse
+/// had byte-identical inputs the engine answers with a SkeletonData made for this asset from that parse (Runtime/SpineReadOnce.cs: the
+/// asset's own copy of everything the game can change or tell apart, on its own atlas), and the asset takes it exactly as it takes a parsed
+/// one (InitializeWithData: its own AnimationStateData with its own mixes) and returns it -- no parse, no modifiers (the engine answers only
+/// when neither asset has one). The VertexAttachment id counter moves by the ids the skipped parse would have taken
+/// (&lt;Shepherd&gt;ReadOnce.Take, under the counter's own lock), so every id taken later is the one it would have been; the engine
+/// learns that count from the counter's value right before and right after each parse (SpineShare.Ids). Which parses may be skipped is
+/// the engine's decision (null = parse as before: no handler installed, SHEPHERD_SPINE_ONCE=0, inputs that differ). The new code is one new
+/// type appended to the module (&lt;Shepherd&gt;ReadOnce: Take, Reuse), so every existing method keeps its metadata token.</summary>
+static class SpineOncePass
+{
+    public static int Apply(AssemblyDefinition a)
+    {
+        var mod = a.MainModule; var ts = mod.TypeSystem; var errors = new List<string>();
+        TypeDefinition T(string n) { var t = mod.GetType(n); if (t == null) errors.Add("type " + n + " missing"); return t; }
+        var sda = T("Spine.Unity.SkeletonDataAsset"); var vaT = T("Spine.VertexAttachment"); var sdT = T("Spine.SkeletonData");
+        if (errors.Count > 0) return SpinePasses.Fail("--spine-once", errors);
+        if (mod.Types.Any(t => t.Name == "<Shepherd>ReadOnce")) { errors.Add("already rewritten"); return SpinePasses.Fail("--spine-once", errors); }
+        var fNext = vaT.Fields.FirstOrDefault(f => f.Name == "nextID" && f.IsStatic && f.FieldType.MetadataType == MetadataType.Int32);
+        var fNextLock = vaT.Fields.FirstOrDefault(f => f.Name == "nextIdLock" && f.IsStatic);
+        var fData = sda.Fields.FirstOrDefault(f => f.Name == "skeletonData" && !f.IsStatic && f.FieldType.FullName == sdT.FullName);
+        var init = SpinePasses.One(sda, "InitializeWithData", 1, errors); var get = SpinePasses.One(sda, "GetSkeletonData", 1, errors);
+        if (fNext == null || fNextLock == null) errors.Add("VertexAttachment.nextID / nextIdLock missing");
+        if (fData == null) errors.Add("SkeletonDataAsset.skeletonData missing");
+        if (init != null && (init.Parameters[0].ParameterType.FullName != sdT.FullName || init.IsPrivate)) errors.Add("InitializeWithData does not take a SkeletonData / is private");
+        if (errors.Count > 0) return SpinePasses.Fail("--spine-once", errors);
+        var hooks = SpinePasses.HooksType(mod, "SpineShare");
+        var hReuse = SpinePasses.Ref(hooks, "Reuse", ts.Object, false, ts.Object); var hReuseIds = SpinePasses.Ref(hooks, "ReuseIds", ts.Int32, false);
+        var hIds = SpinePasses.Ref(hooks, "Ids", ts.Void, false, ts.Int32);
+        var monitorT = SpinePasses.Corlib(mod, "System.Threading", "Monitor");
+        var mEnter = SpinePasses.Ref(monitorT, "Enter", ts.Void, false, ts.Object, new ByReferenceType(ts.Boolean)); var mExit = SpinePasses.Ref(monitorT, "Exit", ts.Void, false, ts.Object);
+        // the new code lives in one NEW type appended to the module (every existing method / field / type keeps its token: the owner's AOT lists
+        // and ILZ hot lists, keyed by token, still name the same methods); the id counter's two private statics become assembly-visible for it
+        fNext.Attributes = (fNext.Attributes & ~FieldAttributes.FieldAccessMask) | FieldAttributes.Assembly;
+        fNextLock.Attributes = (fNextLock.Attributes & ~FieldAttributes.FieldAccessMask) | FieldAttributes.Assembly;
+        var ro = new TypeDefinition("Spine", "<Shepherd>ReadOnce", TypeAttributes.NotPublic | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit | TypeAttributes.Class, ts.Object);
+        mod.Types.Add(ro);
+
+        // (1) static int Take(int n): under nextIdLock, the counter's value, and the counter moved by n (n = 0: a read)
+        var mTake = new MethodDefinition("Take", MethodAttributes.Assembly | MethodAttributes.Static | MethodAttributes.HideBySig, ts.Int32);
+        var pN = new ParameterDefinition("n", ParameterAttributes.None, ts.Int32); mTake.Parameters.Add(pN);
+        {
+            var b = mTake.Body; b.InitLocals = true; var il = b.GetILProcessor(); var vTaken = new VariableDefinition(ts.Boolean); var vR = new VariableDefinition(ts.Int32); b.Variables.Add(vTaken); b.Variables.Add(vR);
+            var tryStart = il.Create(OpCodes.Ldsfld, fNextLock); var done = il.Create(OpCodes.Nop);
+            il.Append(tryStart); il.Emit(OpCodes.Ldloca, vTaken); il.Emit(OpCodes.Call, mEnter);
+            il.Emit(OpCodes.Ldsfld, fNext); il.Emit(OpCodes.Stloc, vR);
+            il.Emit(OpCodes.Ldloc, vR); il.Emit(OpCodes.Ldarg, pN); il.Emit(OpCodes.Add); il.Emit(OpCodes.Stsfld, fNext);
+            il.Emit(OpCodes.Leave, done);
+            var fin = il.Create(OpCodes.Ldloc, vTaken); il.Append(fin); var fe = il.Create(OpCodes.Endfinally); il.Emit(OpCodes.Brfalse, fe); il.Emit(OpCodes.Ldsfld, fNextLock); il.Emit(OpCodes.Call, mExit); il.Append(fe);
+            il.Append(done); il.Emit(OpCodes.Ldloc, vR); il.Emit(OpCodes.Ret);
+            b.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Finally) { TryStart = tryStart, TryEnd = fin, HandlerStart = fin, HandlerEnd = done });
+        }
+        ro.Methods.Add(mTake);
+
+        // (2) static bool Reuse(SkeletonDataAsset a): SpineShare.Ids(the counter) (the ids the skipped parse would start from); r = SpineShare.Reuse(a);
+        //     null -> false; else the counter moved by SpineShare.ReuseIds(), a.InitializeWithData((SkeletonData)r), true
+        var mReuse = new MethodDefinition("Reuse", MethodAttributes.Assembly | MethodAttributes.Static | MethodAttributes.HideBySig, ts.Boolean);
+        var pA = new ParameterDefinition("asset", ParameterAttributes.None, sda); mReuse.Parameters.Add(pA);
+        {
+            var b = mReuse.Body; b.InitLocals = true; var il = b.GetILProcessor(); var vR = new VariableDefinition(ts.Object); b.Variables.Add(vR);
+            var take = il.Create(OpCodes.Call, hReuseIds);
+            il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Call, mTake); il.Emit(OpCodes.Call, hIds);
+            il.Emit(OpCodes.Ldarg, pA); il.Emit(OpCodes.Call, hReuse); il.Emit(OpCodes.Stloc, vR);
+            il.Emit(OpCodes.Ldloc, vR); il.Emit(OpCodes.Brtrue, take);
+            il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ret);
+            il.Append(take); il.Emit(OpCodes.Call, mTake); il.Emit(OpCodes.Pop);
+            il.Emit(OpCodes.Ldarg, pA); il.Emit(OpCodes.Ldloc, vR); il.Emit(OpCodes.Castclass, sdT); il.Emit(OpCodes.Callvirt, init);
+            il.Emit(OpCodes.Ldc_I4_1); il.Emit(OpCodes.Ret);
+        }
+        ro.Methods.Add(mReuse);
+
+        // (3) GetSkeletonData: the reuse check and the counter's value before --spine-share's Begin(this), the counter's value right after End(result)
+        get.Body.SimplifyMacros();
+        {
+            var b = get.Body; var il = b.GetILProcessor();
+            var begins = b.Instructions.Where(i => SpinePasses.IsCall(i, "Shepherd.Hooks.SpineShare", "Begin", 1)).ToList();
+            var ends = b.Instructions.Where(i => SpinePasses.IsCall(i, "Shepherd.Hooks.SpineShare", "End", 1)).ToList();
+            if (begins.Count != 1 || ends.Count != 1) errors.Add($"GetSkeletonData: {begins.Count} Begin / {ends.Count} End hooks (--spine-share's 1 / 1 expected)");
+            else
+            {
+                var ld = begins[0].Previous;
+                if (ld == null || ld.OpCode != OpCodes.Ldarg_0 && !(ld.OpCode == OpCodes.Ldarg && ((ParameterDefinition)ld.Operand).Index == -1))
+                    errors.Add("GetSkeletonData: Begin's argument is not `this`");
+                else if (b.Instructions.Any(i => i.Operand == ld || i.Operand is Instruction[] sw && sw.Contains(ld)) || b.ExceptionHandlers.Any(h => h.TryStart == ld || h.TryEnd == ld || h.HandlerStart == ld || h.HandlerEnd == ld || h.FilterStart == ld))
+                    errors.Add("GetSkeletonData: something jumps to Begin's `this`");
+                else if (ends[0].Next == null || ends[0].Next.OpCode != OpCodes.Castclass)
+                    errors.Add("GetSkeletonData: End(result) is not followed by its cast");
+                else
+                {
+                    var parse = il.Create(OpCodes.Ldc_I4_0);
+                    il.InsertBefore(ld, il.Create(OpCodes.Ldarg_0)); il.InsertBefore(ld, il.Create(OpCodes.Call, mReuse)); il.InsertBefore(ld, il.Create(OpCodes.Brfalse, parse));
+                    il.InsertBefore(ld, il.Create(OpCodes.Ldarg_0)); il.InsertBefore(ld, il.Create(OpCodes.Ldfld, fData)); il.InsertBefore(ld, il.Create(OpCodes.Ret));
+                    il.InsertBefore(ld, parse); il.InsertBefore(ld, il.Create(OpCodes.Call, mTake)); il.InsertBefore(ld, il.Create(OpCodes.Call, hIds));
+                    var after = ends[0]; foreach (var x in new[] { il.Create(OpCodes.Ldc_I4_0), il.Create(OpCodes.Call, mTake), il.Create(OpCodes.Call, hIds) }) { il.InsertAfter(after, x); after = x; }
+                }
+            }
+        }
+        get.Body.OptimizeMacros();
+        if (errors.Count > 0) return SpinePasses.Fail("--spine-once", errors);
+        Console.WriteLine("  spine-unity: --spine-once: GetSkeletonData reuse check before Begin x1, the id counter before the parse and after End x1; new type <Shepherd>ReadOnce (Take, Reuse) appended; VertexAttachment.nextID / nextIdLock assembly-visible");
+        return 0;
+    }
+}
+
+/// <summary>Kit 14.4, spine track row (b) (vita/notes/kit14-4-spine.md): the hook half of "skeleton animations made whole when first asked
+/// for". Every Animation object leaves a SkeletonData through two members (a scan of spine-unity and of a game's assemblies: FindAnimation by
+/// name -- AnimationState.SetAnimation / AddAnimation, AnimationStateData.SetMix, the reference assets and the components' start animation --
+/// and the Animations getter); each calls Shepherd.Hooks.SpineAnim right before it returns, the returned value untouched: FindAnimation ->
+/// Found(the animation or null, this), get_Animations -> All(this). A 'ret' becomes the hook's first instruction (so every branch to it, and
+/// an exception handler that ends at it, reaches the hook) and a new 'ret' follows. With no engine handler the hooks do nothing. Opt-in (its
+/// own flag); without it every output is what it was. No new type, field or method: every existing metadata token is kept.</summary>
+static class SpineLazyAnimPass
+{
+    public static int Apply(AssemblyDefinition a)
+    {
+        var mod = a.MainModule; var ts = mod.TypeSystem; var errors = new List<string>();
+        var sd = mod.GetType("Spine.SkeletonData");
+        if (sd == null) { errors.Add("Spine.SkeletonData missing"); return SpinePasses.Fail("--spine-lazyanim", errors); }
+        var find = SpinePasses.One(sd, "FindAnimation", 1, errors); var all = SpinePasses.One(sd, "get_Animations", 0, errors);
+        if (errors.Count > 0) return SpinePasses.Fail("--spine-lazyanim", errors);
+        var hooks = SpinePasses.HooksType(mod, "SpineAnim");
+        foreach (var m in new[] { find, all })
+            if (m.Body.Instructions.Any(i => i.Operand is MethodReference r && r.DeclaringType.FullName == "Shepherd.Hooks.SpineAnim")) errors.Add(m.Name + ": already rewritten");
+        if (find.ReturnType.FullName != "Spine.Animation" || find.IsStatic || all.IsStatic || find.Body.Instructions.Count(i => i.OpCode == OpCodes.Ret) == 0 || all.Body.Instructions.Count(i => i.OpCode == OpCodes.Ret) == 0)
+            errors.Add($"shape (FindAnimation returns {find.ReturnType.FullName}, static {find.IsStatic} / {all.IsStatic})");
+        if (errors.Count > 0) return SpinePasses.Fail("--spine-lazyanim", errors);
+        var hFound = SpinePasses.Ref(hooks, "Found", ts.Void, false, ts.Object, ts.Object);
+        var hAll = SpinePasses.Ref(hooks, "All", ts.Void, false, ts.Object);
+        int nf = 0, na = 0;
+        {   // FindAnimation: at each ret (the animation on the stack): dup; ldarg.0; call Found(object, object); ret
+            var b = find.Body; b.SimplifyMacros(); var il = b.GetILProcessor();
+            foreach (var r in b.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+            {
+                r.OpCode = OpCodes.Dup; r.Operand = null;
+                var x1 = il.Create(OpCodes.Ldarg_0); var x2 = il.Create(OpCodes.Call, hFound); var x3 = il.Create(OpCodes.Ret);
+                il.InsertAfter(r, x1); il.InsertAfter(x1, x2); il.InsertAfter(x2, x3); nf++;
+            }
+            b.MaxStackSize += 2; b.OptimizeMacros();
+        }
+        {   // get_Animations: at each ret (the list on the stack): ldarg.0; call All(object); ret
+            var b = all.Body; b.SimplifyMacros(); var il = b.GetILProcessor();
+            foreach (var r in b.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+            {
+                r.OpCode = OpCodes.Ldarg_0; r.Operand = null;
+                var x2 = il.Create(OpCodes.Call, hAll); var x3 = il.Create(OpCodes.Ret);
+                il.InsertAfter(r, x2); il.InsertAfter(x2, x3); na++;
+            }
+            b.MaxStackSize += 1; b.OptimizeMacros();
+        }
+        Console.WriteLine($"  spine-unity: --spine-lazyanim: SkeletonData.FindAnimation hook before its return x{nf}; get_Animations hook before its return x{na}");
         return 0;
     }
 }

@@ -34,6 +34,10 @@ set(SAMPLES_COMMON "$ENV{VITASDK}/share/gcc-arm-vita-eabi/samples/common")
 # owner-only TITLE_ID (SHPD00092, the SHPD0009x block) and is never shared. Default: the tracked programs only, the Stylizer skipped,
 # shepherd_gltest.vpk (SHPD00007), whatever this machine has in engine/Derived.
 option(GLTEST_OWNER_LOCAL "build the owner-local Stylizer parts in (an OWNER-ONLY VPK, SHPD00092; never shared)" OFF)
+# kit 14.2 track gpu: GLTEST_BLENDPROBE=ON builds the BLEND PROBE instead (src/blendprobe.inc.c: every GlBackend.SetBlend mode read back on
+# vitaGL + SHEPHERD_K142_MODGRAB's grab path): "Shepherd Blend Probe", title SHPP00007 (the hardware probes' block), log
+# ux0:data/shepherd-probes/gpu-blend.txt, shepherd_blend_probe.vpk. Tracked programs only (never with GLTEST_OWNER_LOCAL).
+option(GLTEST_BLENDPROBE "build the blend probe (SHPP00007) instead of the GL test" OFF)
 get_filename_component(REPO "${CMAKE_SOURCE_DIR}/../.." ABSOLUTE)
 set(OWNER_STY_FRAG "${REPO}/engine/Derived/Shepherd.Engine.Derived/Shaders/stylizer.frag")
 set(OWNER_STY_REF "${REPO}/engine/Derived/vita-gltest/stylizer_ref.c")
@@ -42,6 +46,9 @@ set(OWNER_SRCS)
 set(OWNER_ARG)
 set(GLTEST_VPK shepherd_gltest.vpk)
 set(OWNER_STATE_TEXT "stylizer=absent")
+if(GLTEST_OWNER_LOCAL AND GLTEST_BLENDPROBE)
+  message(FATAL_ERROR "GLTEST_BLENDPROBE is a shareable probe: build it without GLTEST_OWNER_LOCAL")
+endif()
 if(GLTEST_OWNER_LOCAL)
   if(NOT EXISTS "${OWNER_STY_FRAG}" OR NOT EXISTS "${OWNER_STY_REF}")
     message(FATAL_ERROR "GLTEST_OWNER_LOCAL=ON, but this machine has no owner-local stylizer (engine/Derived: Shaders/stylizer.frag + vita-gltest/stylizer_ref.c)")
@@ -54,6 +61,11 @@ if(GLTEST_OWNER_LOCAL)
   set(VITA_APP_NAME "Shepherd GL Test OWNER")
   set(GLTEST_VPK shepherd_gltest-OWNER-ONLY.vpk)
   message(STATUS "gltest: GLTEST_OWNER_LOCAL: the owner-local stylizer is built in -- ${GLTEST_VPK} (SHPD00092) holds derived code: never share it")
+elseif(GLTEST_BLENDPROBE)
+  set(VITA_TITLEID "SHPP00007")
+  set(VITA_APP_NAME "Shepherd Blend Probe")
+  set(GLTEST_VPK shepherd_blend_probe.vpk)
+  message(STATUS "gltest: GLTEST_BLENDPROBE: the blend probe (SHPP00007, ${GLTEST_VPK})")
 elseif(EXISTS "${OWNER_STY_FRAG}")
   message(STATUS "gltest: the owner-local stylizer is on this machine but not built in (GLTEST_OWNER_LOCAL=1 builds the OWNER-ONLY test)")
 endif()
@@ -75,6 +87,8 @@ add_custom_command(OUTPUT "${GEN_DIR}/shaders_gen.h"
           "${REPO}/engine/Shepherd.Engine/Render/Shaders/post.vert" "${REPO}/engine/Shepherd.Engine/Render/Shaders/copy.frag"
           ${OWNER_DEPS}
           "${CMAKE_SOURCE_DIR}/src/candidates/tintblack.vert" "${CMAKE_SOURCE_DIR}/src/candidates/tintblack.frag"
+          "${CMAKE_SOURCE_DIR}/src/candidates/probemesh.vert" "${CMAKE_SOURCE_DIR}/src/candidates/probemesh.frag"
+          "${REPO}/engine/Shepherd.Engine/Render/Shaders/blend.frag" "${REPO}/engine/Shepherd.Engine/Render/Shaders/modgrab.frag"
   COMMENT "gen_shaders.py")
 add_custom_target(gen_shaders DEPENDS "${GEN_DIR}/shaders_gen.h")
 
@@ -87,6 +101,9 @@ add_executable(shepherd_gltest src/gltest.c src/ref.c ${OWNER_SRCS} src/plat_vit
 add_dependencies(shepherd_gltest gen_shaders)
 target_include_directories(shepherd_gltest PRIVATE "${CMAKE_SOURCE_DIR}/src" "${GEN_DIR}" ${SAMPLES_COMMON})
 target_compile_definitions(shepherd_gltest PRIVATE GLTEST_BUILD="${GLTEST_BUILD}")
+if(GLTEST_BLENDPROBE)
+  target_compile_definitions(shepherd_gltest PRIVATE GLTEST_BLENDPROBE=1)
+endif()
 target_link_options(shepherd_gltest PRIVATE -Wl,--undefined=sceUserMainThreadStackSize -Wl,--undefined=_newlib_heap_size_user)
 target_link_libraries(shepherd_gltest
   shepgl vitaGL vitashark SceShaccCgExt mathneon taihen_stub
@@ -97,10 +114,16 @@ target_link_libraries(shepherd_gltest
 vita_create_self(eboot.bin shepherd_gltest UNSAFE)
 # the LiveArea set (8-bit indexed PNGs; vita/probe's known-good template/bg/startup): VitaShell refuses a VPK without it
 set(LIVEAREA "${CMAKE_SOURCE_DIR}/../probe/sce_sys/livearea/contents")
+# (kit 14.2: the four files copied into the build dir first -- vita_create_vpk's FILE paths must not hold spaces, and a worktree's real path may)
+set(SCE "${CMAKE_BINARY_DIR}/sce_sys_files")
+configure_file("${CMAKE_SOURCE_DIR}/sce_sys/icon0.png" "${SCE}/icon0.png" COPYONLY)
+foreach(f bg.png startup.png template.xml)
+  configure_file("${LIVEAREA}/${f}" "${SCE}/${f}" COPYONLY)
+endforeach()
 vita_create_vpk(${GLTEST_VPK} ${VITA_TITLEID} eboot.bin
   VERSION ${VITA_VERSION}
   NAME ${VITA_APP_NAME}
-  FILE ${CMAKE_SOURCE_DIR}/sce_sys/icon0.png sce_sys/icon0.png
-  FILE ${LIVEAREA}/bg.png sce_sys/livearea/contents/bg.png
-  FILE ${LIVEAREA}/startup.png sce_sys/livearea/contents/startup.png
-  FILE ${LIVEAREA}/template.xml sce_sys/livearea/contents/template.xml)
+  FILE ${SCE}/icon0.png sce_sys/icon0.png
+  FILE ${SCE}/bg.png sce_sys/livearea/contents/bg.png
+  FILE ${SCE}/startup.png sce_sys/livearea/contents/startup.png
+  FILE ${SCE}/template.xml sce_sys/livearea/contents/template.xml)

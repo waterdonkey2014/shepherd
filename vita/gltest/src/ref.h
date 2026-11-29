@@ -26,9 +26,14 @@ void ref_bc3_decode_3colour(const uint8_t *blocks, int w, int h, uint8_t *rgba);
 uint8_t ref_u8(double x);
 
 /* SDL3 blend modes as GlBackend.SetBlend maps them to glBlendFuncSeparate */
-enum { BL_NONE, BL_BLEND, BL_ADD, BL_MOD, BL_MUL, BL_PREMUL, BL_ADD_PREMUL, BL_COUNT };
+/* kit 14.2: + the two composed modes ShaderPolicy uses (Mul2x = DstColor SrcColor, Screen = OneMinusDstColor One; dst alpha kept) --
+ * ShaderPolicy.AddOne (One One, ZERO ONE) is BL_ADD_PREMUL's factors exactly */
+enum { BL_NONE, BL_BLEND, BL_ADD, BL_MOD, BL_MUL, BL_PREMUL, BL_ADD_PREMUL, BL_MUL2X, BL_SCREEN, BL_COUNT };
 extern const char *const ref_blend_names[BL_COUNT];
 void ref_blend(uint8_t dst[4], const double src[4], int mode);
+/* kit 14.2: the same blend with the source first rounded to 8 bits (the Vita's blend unit: DEVICE, kit #11 P4's fixed-function model) */
+void ref_blend_q(uint8_t dst[4], const double src[4], int mode);
+extern int ref_quantize_src;   /* kit 14.2: 1 = ref_quad blends with ref_blend_q */
 
 enum { SH_SPRITE, SH_SDF, SH_COPY, SH_TINTBLACK };
 typedef struct {

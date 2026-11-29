@@ -237,7 +237,7 @@ public static unsafe class K8Preload
     static void EnsureWorker()
     {
         if (_thread != null) return;
-        _thread = new Thread(WorkerLoop, 128 * 1024) { IsBackground = true, Name = "shepherd-preload", Priority = ThreadPriority.BelowNormal };
+        _thread = new Thread(WorkerLoop, ThreadStacks.Helper) { IsBackground = true, Name = "shepherd-preload", Priority = ThreadPriority.BelowNormal };   // (kit 14.3 mem: 128 KiB = kit 14.2's; the test set SHEPHERD_STACKS=k143 = 64)
         _thread.Start();
         lock (_wk) while (!_ready) Monitor.Wait(_wk);
     }

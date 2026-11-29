@@ -17,6 +17,12 @@ public static class K9Gc
     public static readonly bool SceneNursery = K9 && Environment.GetEnvironmentVariable("SHEPHERD_GC_NURSERY") == "scene";
     public static readonly bool UsedProbe = K9 && Environment.GetEnvironmentVariable("SHEPHERD_GC_USED_PROBE") == "1";
     public static void OnLoadStart(string scene) { if (SceneNursery) Diag.VitaHost.K9Scene(scene); }
+    /// <summary>Kit 15 evict (vita/notes/kit15-evict.md): the host's JIT eviction hears every scene load's start (Diag/VitaHost.K15Scene) -- the
+    /// area handoff. True only on the Vita host in an app whose JIT is on (the host sets SHEPHERD_JIT=1 in a JIT app before the runtime starts;
+    /// every other app leaves it unset) and whose eviction is not switched off (SHEPHERD_JIT_EVICT=0 = kit 14.4: nothing is sent).</summary>
+    public static readonly bool JitNote = Profile.Vita && Diag.VitaHost.On && JitOn(Environment.GetEnvironmentVariable("SHEPHERD_JIT"))
+        && Environment.GetEnvironmentVariable("SHEPHERD_JIT_EVICT") != "0";
+    static bool JitOn(string v) => v == "1" || v == "on" || v == "lockstep";
 
     static long _n, _ticks, _max, _last;
     /// <summary>Diag/VitaHost.Frame, with the probe on: one timed GC.GetTotalMemory(false).</summary>

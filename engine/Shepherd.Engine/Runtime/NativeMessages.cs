@@ -26,6 +26,7 @@ public static class NativeMessages
                 if (cs[i] is not NMono m || m.Destroyed || !m.Awoken || m.Managed == null) continue;
                 var mi = Find(m.Managed.GetType(), msg); if (mi == null) continue;
                 try { mi.Invoke(m.Managed, null); } catch (Exception e) { Log.Exception(e, $"{msg} {m.Managed.GetType().Name} '{go.Name}'"); }
+                if (K143Spine.Batch) K143Spine.After();   // kit 14.3 spine: the batch schedule's join (the device's; the same places as the Mac's)
 #if !SHEPHERD_EBOOT
                 if (Diag.TestSpine.On) Diag.TestSpine.After();   // kit #7 tests: SHEPHERD_TEST_SPINE (review fix: native messages)
 #endif

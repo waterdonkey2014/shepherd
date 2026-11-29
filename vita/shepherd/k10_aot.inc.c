@@ -236,7 +236,11 @@ static int k10a_stamp_has (const char *key)
 /* a new stamp for assembly `name`: the in-memory lines of the same assembly (any format) and every line of another format dropped, the
  * new line added, the file rewritten from them -- one line per assembly, so it never grows past the assemblies staged (kit #10 review: it
  * only grew, and past its read cap no stamp was read). A cut-off write can only lose stamps (= a re-check), never add one. */
-static void k10a_stamp_add (const char *name, const char *line)
+static void k10a_stamps_write (void);
+static void k10a_stamp_add_ex (const char *name, const char *line, int write);
+static void k10a_stamp_add (const char *name, const char *line) { k10a_stamp_add_ex (name, line, 1); }
+/* kit 14.4 boot (k144_boot.inc.c, row c): write = 0 keeps the new line in memory only (a later k10a_stamps_write writes them all at once) */
+static void k10a_stamp_add_ex (const char *name, const char *line, int write)
 {
 	k10a_stamps_read ();
 	size_t nl = strlen (name), tl = strlen (K10A_STAMP_TAG), l = strlen (line);
@@ -257,10 +261,18 @@ static void k10a_stamp_add (const char *name, const char *line)
 	o += (unsigned) l;
 	free (g_k10a_stamps);
 	g_k10a_stamps = nb; g_k10a_stamps_len = o; g_k10a_stamps_cap = o + 1;
+	if (write)
+		k10a_stamps_write ();
+}
+/* the in-memory stamps to the file, whole (kit 14.4 boot: also once for a batch of k10a_stamp_add_ex (.., 0) lines) */
+static void k10a_stamps_write (void)
+{
+	if (!g_k10a_stamps)
+		return;
 	sceIoMkdir (DIR_ "/cache", 0777);   /* (exists on every staged card; harmless when it does) */
 	SceUID fd = sceIoOpen (K10A_ILZ_STAMPS, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
 	if (fd >= 0) {
-		sceIoWrite (fd, g_k10a_stamps, (SceSize) o);
+		sceIoWrite (fd, g_k10a_stamps, (SceSize) g_k10a_stamps_len);
 		sceIoClose (fd);
 	}
 }

@@ -20,6 +20,12 @@ public static class SpineCats
     /// the skeleton data has the same content): the identity check of read-time sharing (kit6 mem L1).</summary>
     static readonly bool HashMode = Environment.GetEnvironmentVariable("SHEPHERD_SPINE_CATS") == "hash";
     static readonly int Top = int.TryParse(Environment.GetEnvironmentVariable("SHEPHERD_SPINE_CATS_TOP"), out var t) ? t : 30;
+    /// <summary>kit 14.1 spine (read once): SHEPHERD_SPINE_CATS_NOIDS=1 leaves VertexAttachment.id out of the deep hash, so two assets that parsed
+    /// the same bytes at different points of the id counter hash alike (read once gives the second asset the first's data and moves the counter).</summary>
+    static readonly bool NoIds = Environment.GetEnvironmentVariable("SHEPHERD_SPINE_CATS_NOIDS") == "1";
+    /// <summary>kit 14.1 spine (read once): SHEPHERD_SPINE_CATS_SRC=1 hashes an asset reference by its source object too (file#pathId), so a
+    /// skeleton drawn from another asset's material (two assets of one name) does not hash alike.</summary>
+    static readonly bool SrcRefs = Environment.GetEnvironmentVariable("SHEPHERD_SPINE_CATS_SRC") == "1";
     static readonly List<(UnityEngine.Object asset, object done)> Assets = new();
     static readonly Dictionary<object, string> Canon = new(new KeyCmp());   // content -> the asset that first had it
     sealed class Row { public long N, B, DupN, DupB, DupSelfN, DupSelfB; }
@@ -120,6 +126,7 @@ public static class SpineCats
             Log.Info($"[spinecats]   {cat,-48} n={r.N,8:N0} {r.B / 1048576.0,7:F2} MiB | seen before n={r.DupN,8:N0} {r.DupB / 1048576.0,7:F2} MiB (of them in this skeleton {r.DupSelfN:N0} {r.DupSelfB / 1048576.0:F2} MiB)");
     }
 
+    static string SrcOf(UnityEngine.Object a) { var rec = Objects.Get(a); return rec == null ? "?" : (rec.SourceFile as Shepherd.Assets.SerializedFile)?.Name + "#" + rec.PathId; }
     static void DeepHash(int frame, UnityEngine.Object asset, object root)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -143,7 +150,7 @@ public static class SpineCats
                 case int i: Mix((ulong)(uint)i); return;
                 case long l: Mix((ulong)l); return;
                 case Enum e: Mix(Convert.ToUInt64(e)); return;
-                case UnityEngine.Object u: Mix(6); MixS(u.GetType().Name); MixS(u ? u.name : "<destroyed>"); return;   // asset refs by type + name (instance ids differ per run)
+                case UnityEngine.Object u: Mix(6); MixS(u.GetType().Name); MixS(u ? u.name : "<destroyed>"); if (SrcRefs) MixS(SrcOf(u)); return;   // asset refs by type + name (instance ids differ per run); kit 14.1: + the source object
             }
             var t = v.GetType();
             if (t.IsPrimitive) { Mix((ulong)v.GetHashCode()); return; }
@@ -162,14 +169,15 @@ public static class SpineCats
                     if (f.FieldType.IsPointer || f.FieldType.IsByRefLike) continue;
                     if (f.FieldType == typeof(int) && f.Name.Contains("hashCode", StringComparison.OrdinalIgnoreCase)) continue;   // e.g. Skin.SkinKey's cached string hash (per process)
                     if (f.Name.StartsWith("<Shepherd>", StringComparison.Ordinal)) continue;   // kit #7 L2: the rewrite's own bookkeeping (null once read), not skeleton content
+                    if (NoIds && f.Name == "id" && f.DeclaringType?.Name == "VertexAttachment") continue;   // kit 14.1 spine: SHEPHERD_SPINE_CATS_NOIDS=1, the content without the id counter's values
                     object fv; try { fv = f.GetValue(v); } catch { Mix(10); continue; }
                     Val(fv);
                 }
         }
         int forced = ForceLazySkins(root);   // kit #7 L2: every lazy skin read first (through the rewritten getter), so the hash covers what an eager read builds
         Val(root);
-        if (tr != null) File.WriteAllText(Path.Combine(Program.LogDir, "spinecats-trace-" + asset.name + ".txt"), tr.ToString());
-        Log.Info($"[spinecats] frame {frame}: '{asset.name}' deep content hash {h:x16} ({objs:N0} objects, {arrays:N0} array visits, {sw.ElapsedMilliseconds} ms){(forced > 0 ? $"; {forced} lazy skins read first (L2)" : "")}");
+        if (tr != null) File.WriteAllText(Path.Combine(Program.LogDir, "spinecats-trace-" + asset.name + "-f" + frame + "-" + (Objects.Get(asset)?.PathId ?? 0) + ".txt"), tr.ToString());   // kit 14.1: one file per asset and frame (two assets can share a name)
+        Log.Info($"[spinecats] frame {frame}: '{asset.name}' ({SrcOf(asset)}) deep content hash {h:x16}{(NoIds ? " (vertex attachment ids left out)" : "")} ({objs:N0} objects, {arrays:N0} array visits, {sw.ElapsedMilliseconds} ms){(forced > 0 ? $"; {forced} lazy skins read first (L2)" : "")}");
     }
 
     /// <summary>kit #7 L2: reads every lazy skin of a SkeletonData (Skin.Attachments' rewritten getter loads it); returns how many were lazy.</summary>

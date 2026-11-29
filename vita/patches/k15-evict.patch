@@ -1,0 +1,1488 @@
+SHEPHERD-VITA kit 15, track evict (vita/notes/kit15-evict.md): JIT EVICTION -- a trace's compiled code can leave the ForVM block. With the
+world stopped, every chosen trace that no thread's C stack or saved registers hold (an address in its code: a framed trace's return address
+while its callee runs; its SjTrace / SjTraceK9: a wrapper, the slow exit or the recorder at work on it) and that is not in the compiler's
+queue is unhooked -- seed->fn = sj_skip, the opcode back to MINT_SJ_ENTRY, the state COUNTING, the hits 0 -- and its side data freed; the
+range is poisoned by the compiler thread (a Thumb UDF in every halfword) and then handed out again: a later compile is placed into such a
+hole first fit (its BLs to the veneer re-aimed), else at the bump pointer as before. A recompile's old code and a switched-off trace's code
+are reclaimed by the same pass. Policy (game-neutral, driven by the host's heartbeat / scene notes / memory ladder level): the area handoff
+(what has not run SHEPHERD_JIT_EVICT_GRACE frames after a scene load started), pressure (dead code, then the longest not run, to a target),
+the ladder (every trace not run since the last clock sweep). With eviction on, an entry point that turns hot with no room is not switched off:
+it counts on. Everything is off until the host calls mono_shepjit_evict_config (vita/shepherd/k15_evict.inc.c; SHEPHERD_JIT_EVICT=0, or a
+host without kit 15, = kit 14.4's tier). Applied after k144-jit.patch (build-runtime-k9.sh, kind jit; SHEPHERD_K15_EVICT_PATCH=0 = without).
+Verify round: MONITOR traces are armed too (through the fn they have: sj_touch puts that one back), arming stops the world (no touch can
+put back an older arming's fn), a compile is never cut to the room it might get (the place decides afterwards: a full block switches
+nothing off), a later life's switch-off writes no 'N' into the learning cache, a pass newlib refused its lists serves nothing (asked again
+after a back-off), the high water is the most the bump pointer reached.
+Made by <work>/tools/mkpatch_evict.py + evict_section.c + mkpatch_verify.py from the tree after k144-jit.patch; touches shepjit.c / shepjit.h
+only (no stencil, no interp.c hunk: the stencil table regenerates byte for byte).
+
+--- a/src/mono/mono/mini/interp/shepjit.c
++++ b/src/mono/mono/mini/interp/shepjit.c
+@@ -39,6 +39,8 @@
+ #include <glib.h>
+ #include <mono/utils/mono-math.h>
+ #include <mono/utils/mono-threads-coop.h>
++#include <mono/utils/mono-threads.h>     /* kit 15: the eviction pass reads every thread's stack (world stopped) */
++#include <mono/utils/mono-context.h>
+ #include <mono/utils/mono-os-mutex.h>
+ #include <mono/utils/mono-os-semaphore.h>
+ #include <mono/utils/mono-time.h>
+@@ -143,12 +145,31 @@
+ static int sj_keep_names;                    /* SHEPHERD_JIT_NAMES: a method's full name kept per trace (default: only when not lean, in lockstep / count mode, or
+                                               * with periodic tables); without it the tables name a trace by its learning-cache key, "#<FNV-1a of the full name>" */
+ static int sj_table_s;                       /* SHEPHERD_JIT_TABLE_S: seconds between the compiler thread's table writes (0 = at the END only; lean default 0, else 60) */
++/* KIT 15 (vita/notes/kit15-evict.md): eviction -- set by the host before the runtime starts (mono_shepjit_evict_config), never read from
++ * the environment here; without that call nothing of kit 15 runs (kit 14.4's tier exactly) */
++static int sj_ev_cfg_on;                     /* the host asked for eviction */
++static int sj_evict_on;                      /* in force: asked for, the kit #9 tier, the tier on (mono_shepjit_init) */
++static int sj_ev_poison = 1;                 /* SHEPHERD_JIT_EVICT_POISON: an evicted range is overwritten (Thumb UDF) before it is handed out again */
++static int sj_ev_side = 1;                   /* SHEPHERD_JIT_EVICT_SIDE: an evicted trace's side data is freed (the seed is as the transform left it) */
++static int sj_ev_grace = 300;                /* SHEPHERD_JIT_EVICT_GRACE: frames after an area handoff before the code not run since is dropped */
++static int sj_ev_clock = 600;                /* SHEPHERD_JIT_EVICT_CLOCK: frames between arming sweeps (the ages the pressure pass goes by) */
++static int sj_ev_every;                      /* TEST SHEPHERD_JIT_EVICT_EVERY: every trace nothing holds evicted every that many frames */
++static int sj_ev_handoff = 1;                /* SHEPHERD_JIT_EVICT_HANDOFF: 0 none, 1 the area policy, 2 TEST every trace nothing holds at every handoff */
++static int sj_ev_deep;                       /* TEST SHEPHERD_JIT_EVICT_DEEP: a pass (all) from INSIDE the interpreter at every n-th queue / slow exit */
++static int sj_ev_negctl;                     /* NEGATIVE CONTROL SHEPHERD_JIT_EVICT_NEGCTL: the stacks are not read -- running code is evicted: must fail */
++static int sj_ev_reheat;                     /* SHEPHERD_JIT_EVICT_REHEAT: hits before an evicted entry point is queued again (0 = the threshold) */
++static int sj_ev_low_kib = 128;              /* SHEPHERD_JIT_EVICT_LOW_KIB: room in the block under this = a pressure pass at the next heartbeat */
++static int sj_ev_target_kib = 384;           /* SHEPHERD_JIT_EVICT_TARGET_KIB: what a pressure pass tries to have free (dead code first, then the coldest) */
++static int sj_ev_ladder = 2;                 /* SHEPHERD_JIT_EVICT_LADDER: the memory ladder's level at which every cold trace goes (0 = never) */
++static int sj_ev_idle = 1800;                /* SHEPHERD_JIT_EVICT_IDLE: frames a trace has not run (since the sweep that armed it) before the clock drops it (0 = never) */
+ #define SJ_SEEN_MAX 1024                     /* the record covers at most this many IR slots from the entry point */
+ #define SJ_REC_STEPS 1024                    /* instructions one recorded run may walk (a long inner loop is cut there: the interpreter goes on) */
+ 
+ static int sj_block_uid;
+ static guint8 *sj_block;
+ static guint32 sj_block_size, sj_block_used;  /* bump allocation (compiler thread) */
++static volatile guint32 sj_room_now;          /* kit 15: the largest piece a compile could have now (the bump room or the largest hole); racy reads */
++static volatile gint32 sj_pressure_req;       /* kit 15: a compile found no room: a pressure pass at the next heartbeat */
+ static void (*sj_pin) (const char *who);
+ static guint32 sj_veneer_off = 0xffffffffu;  /* kit #9: the veneer island's offset in the block (the call helper's 8-byte veneer) */
+ 
+@@ -176,10 +197,27 @@
+ 	/* kit 14.4: the tier's own side data in the C heap (what it asked malloc for; reports) */
+ 	guint64 side_bytes;
+ 	guint32 seed_chunks, bodies;
++	/* kit 15: eviction */
++	guint32 ev_passes [SJ_EV_MODES], ev_deep_passes, ev_busy, ev_lists_short, ev_beats, ev_handoffs, ev_arms;
++	guint32 ev_unhooked, ev_dead, ev_retired, ev_held_code, ev_held_data, ev_held_queue, ev_republished, ev_reused, ev_full_wait, ev_touched;
++	guint32 ev_poison_windows, ev_poison_failed, ev_lost_ranges, ev_stop_max_us, ev_max_us, ev_live_left;
++	guint64 ev_unhooked_bytes, ev_dead_bytes, ev_retired_bytes, ev_reused_bytes, ev_side_freed, ev_lost_bytes, ev_words, ev_stop_us, ev_us;
++	/* (verify round) a later life switched off (no 'N' written); compiles that found no place; the last arming sweep (running / monitored
++	 * traces armed, traces in another wrapper's hands and their code); the arming sweeps' world stops; passes asked again after newlib
++	 * refused their lists; the most the bump pointer ever reached */
++	guint32 ev_relife_off, ev_noplace, ev_arm_live, ev_arm_mon, ev_arm_other, ev_retry, ev_bump_max, ev_arm_max_us;
++	guint64 ev_arm_other_bytes, ev_arm_us, ev_arm_mon_sum;
+ } sj_st;
+ 
+ static mono_mutex_t sj_lock;         /* the queue, the list of traces and the learning cache (every lookup and insert) */
+ static mono_mutex_t sj_dump_lock;    /* (review fix) one writer of the trace tables and the learning cache at a time */
++/* kit 15: the compiler's lock -- held by the compiler thread from the first trace it takes off the queue to the end of that batch's window
++ * (and its reclaim), and by an eviction pass / an arming sweep for their whole length: the pass never meets a half-staged batch. Managed
++ * threads take it only behind sj_evicting (a try: never a wait), so the only thread a managed thread ever waits for here is the compiler
++ * thread, which never calls into the runtime. Order: sj_cc_lock, then the world stopped, then sj_lock. */
++static mono_mutex_t sj_cc_lock;
++static volatile gint32 sj_evicting;  /* one pass / arming sweep at a time (CAS) */
++static volatile gint32 sj_wake;      /* the compiler thread has been woken and has not woken yet (kit 15: one semaphore post pending at a time) */
+ static MonoSemType sj_sem;
+ #define SJ_QCAP 1024
+ static SjTrace **sj_q;            /* (heap: allocated at init only when the tier is on -- no eboot space for a JIT that is off) */
+@@ -192,6 +230,16 @@
+ static SjSeedChunk *sj_seeds;
+ static volatile int sj_thread_started;
+ static volatile int sj_thread_failed;   /* (review fix) pthread_create's error: the tier switched itself off (nothing compiles) */
++/* kit 15: waking the compiler thread. With eviction on, ONE post pending at a time -- an eviction makes its entry points hot again at once,
++ * and a test arm's passes come by the thousand: one post per queue request ran the semaphore's count over its limit (the compiler thread
++ * takes one count a round and drains the whole queue in it). The flag comes down when the thread wakes, before it looks at the queue, so
++ * a request after that posts again: no wake-up is lost. Eviction off: a post per request, as kit 14.4. */
++static inline void
++sj_wake_compiler (void)
++{
++	if (!sj_evict_on || mono_atomic_cas_i32 (&sj_wake, 1, 0) == 0)
++		mono_os_sem_post (&sj_sem);
++}
+ 
+ /* ------------------------------------------------------------------ Thumb-2 patching */
+ static inline guint16 rd16 (const guint8 *p) { return (guint16) (p [0] | (p [1] << 8)); }
+@@ -252,11 +300,15 @@
+ static ptrdiff_t sj_lockstep (InterpFrame *frame, unsigned char *locals, SjTrace *t, ThreadContext *context);
+ static ptrdiff_t sj_record (InterpFrame *frame, unsigned char *locals, SjTrace *t, ThreadContext *context);
+ static ptrdiff_t sj_count (InterpFrame *frame, unsigned char *locals, SjTrace *t, ThreadContext *context);
++static ptrdiff_t sj_touch (InterpFrame *frame, unsigned char *locals, SjTrace *t, ThreadContext *context);   /* kit 15 */
++static int sj_evict_pass (int mode, int *out);
+ static void sj_describe_callee (SjTrace *t);
+ 
+ static inline SjFn sj_code_fn (SjTrace *t) { return (SjFn) ((gsize) t->code | 1); }
+ /* what a trace that went live runs: its code, or (SHEPHERD_JIT_COUNT=1) the counting wrapper */
+ static inline SjFn sj_live_fn (SjTrace *t) { return sj_count_mode ? sj_count : sj_code_fn (t); }
++/* kit 15: what a LIVE trace's seed dispatches to when it is not armed (lockstep mode: the checking wrapper) */
++static inline SjFn sj_run_fn (SjTrace *t) { return mono_shepjit_mode == 2 ? sj_lockstep : sj_live_fn (t); }
+ 
+ static void
+ sj_set_opcode (SjTrace *t, guint16 op)
+@@ -397,6 +449,15 @@
+ 		return;
+ 	mono_os_mutex_init (&sj_lock);
+ 	mono_os_mutex_init (&sj_dump_lock);
++	/* kit 15: eviction is kit #9's tier's (a kit #8 trace has no side struct to carry its size); SHEPHERD_K144_JIT_LEAN=0 keeps the trace
++	 * with its seed, so its side data stays */
++	mono_os_mutex_init (&sj_cc_lock);
++	sj_evict_on = sj_ev_cfg_on && sj_k9;
++	if (!sj_lean)
++		sj_ev_side = 0;
++	if (sj_ev_reheat <= 0)
++		sj_ev_reheat = mono_shepjit_threshold;
++	sj_room_now = sj_block_size;
+ 	mono_os_sem_init (&sj_sem, 0);
+ 	sj_q = g_new0 (SjTrace *, SJ_QCAP);
+ 	char *lp = g_getenv ("SHEPHERD_JIT_LEARN");
+@@ -512,6 +573,13 @@
+ static void
+ sj_learn_note (SjTrace *t, char verdict)
+ {
++	if (verdict == 'N' && sj_evict_on && t->s->evictions) {
++		/* kit 15 (verify round): a LATER life of an evicted entry point was switched off (too short, not worth it) -- for this session, as
++		 * a first life could be, but the learning cache keeps the first life's verdict: the next session meets the entry point where this
++		 * one first did, and an 'N' from a later life (another area) would take its entry point away there for good (sj_add_entry) */
++		sj_st.ev_relife_off++;
++		return;
++	}
+ 	if (!sj_learn || !t->key)
+ 		return;
+ 	mono_os_mutex_lock (&sj_lock);
+@@ -973,6 +1041,19 @@
+ /* ------------------------------------------------------------------ the queue (interpreter threads) */
+ static void sj_thread_start (void);
+ 
++/* kit 15, test only (SHEPHERD_JIT_EVICT_DEEP=n): an eviction pass -- every trace nothing holds -- from INSIDE the interpreter, at every
++ * n-th queue request and slow exit, on whatever thread, with its whole chain of callers running. The heartbeat's passes find the main
++ * thread between two frames, where no trace is on its stack; this is where the stack rule is really asked (as kit 14.4 runonce's DEEP) */
++static volatile gint32 sj_deep_n;
++static inline void
++sj_deep_tick (void)
++{
++	if (G_UNLIKELY (sj_ev_deep > 0) && sj_evict_on && mono_atomic_inc_i32 (&sj_deep_n) % sj_ev_deep == 0) {
++		sj_st.ev_deep_passes++;
++		sj_evict_pass (SJ_EV_ALL, NULL);
++	}
++}
++
+ /* the queue proper (sj_lock taken here); FALSE = full */
+ static gboolean
+ sj_enqueue (SjTrace *t)
+@@ -990,7 +1071,7 @@
+ 	if (ok) {
+ 		if (!sj_thread_started)
+ 			sj_thread_start ();
+-		mono_os_sem_post (&sj_sem);
++		sj_wake_compiler ();
+ 	}
+ 	return ok;
+ }
+@@ -1052,12 +1133,22 @@
+ mono_shepjit_queue (SjSeed *sd, guint16 *ip, InterpMethod *imethod)
+ {
+ 	/* called by MINT_SJ_ENTRY when the hit count reaches the threshold */
++	sj_deep_tick ();   /* (kit 15, test only: an eviction pass from inside the interpreter) */
+ 	if (G_UNLIKELY (sj_thread_failed)) {
+ 		if (mono_atomic_cas_i32 (&sd->state, SJ_S_OFF_NOTHREAD, SJ_S_COUNTING) == SJ_S_COUNTING)
+ 			sj_set_opcode_at (ip, MINT_SJ_NOP);   /* (review fix) no compiler thread: this entry point stops counting */
+ 		return;
+ 	}
+-	if (sj_k9 && G_UNLIKELY (sj_block_used + 256 > sj_block_size)) {
++	if (sj_evict_on && G_UNLIKELY (sj_room_now < 256)) {
++		/* kit 15: no room NOW -- the entry point is not switched off: it counts on (again after another SHEPHERD_JIT_THRESHOLD hits, as
++		 * with a full queue) and the next heartbeat's pressure pass makes room */
++		gint32 h = sd->hits;
++		sd->threshold = h < G_MAXINT32 - mono_shepjit_threshold ? h + mono_shepjit_threshold : G_MAXINT32;
++		sj_st.ev_full_wait++;
++		sj_pressure_req = 1;
++		return;
++	}
++	if (!sj_evict_on && sj_k9 && G_UNLIKELY (sj_block_used + 256 > sj_block_size)) {
+ 		/* (review 2) the code block is full: the compiler would refuse this trace (sj_compile_one's test, on the block's bump pointer, which
+ 		 * only grows) -- so no side struct, no record bitmap, no recorded runs for a trace that cannot be compiled. Kit #8's tier
+ 		 * (SHEPHERD_JIT9=0) queues it and the compiler says so, as before. (kit 14.4: and no trace struct either) */
+@@ -1131,6 +1222,8 @@
+ static SjFix *sj_w_fix;
+ static SjPlan *sj_w_plan;
+ static SjIntrinsic *sj_w_intr;
++static guint32 *sj_w_bl;       /* kit 15: the offsets of the last compile's BLs (the only address-dependent bytes of a trace: re-aimed when it is placed into a hole) */
++static int sj_w_nbl;
+ static void
+ sj_work_alloc (void)
+ {
+@@ -1144,6 +1237,7 @@
+ 		return;   /* (review fix) kit #9's compiler's arrays only for kit #9's compiler (SHEPHERD_JIT9=0: kit #8's memory) */
+ 	sj_w_plan = g_new0 (SjPlan, SJ_W_MAP);
+ 	sj_w_intr = g_new0 (SjIntrinsic, SJ_W_MAP);
++	sj_w_bl = g_new0 (guint32, SJ_W_MAP);
+ }
+ 
+ static int
+@@ -1448,6 +1542,7 @@
+ 		return t->s->state = SJ_S_OFF_SHORT, 0;   /* (no veneer island: cannot happen once the compiler thread runs) */
+ 	/* ---- the emission */
+ 	int nfix = 0, nstub = 0, off = 0, ntrap = 0;
++	sj_w_nbl = 0;
+ 	if (framed) { wr16 (buf + off, 0xb50b); off += 2; }   /* push {r0, r1, r3, lr}: frame, locals, context, the return address */
+ 	wr16 (buf + off, 0x4608); off += 2;                   /* mov r0, r1: the stencils take the locals in r0 */
+ 	guint32 loop_off = (guint32) off;                     /* a back branch to the entry opcode lands here */
+@@ -1510,6 +1605,7 @@
+ 			wr16 (buf + off, 0xf2c0); wr16 (buf + off + 2, 0x0200); sj_put_imm16 (buf + off, ipv >> 16); off += 4;     /* movt r2, #hi(ip) */
+ 			wr16 (buf + off, 0x9b01); off += 2;                                                                     /* ldr r3, [sp, #4] */
+ 			if (!sj_put_bl (buf + off, addr + off, (gsize) sj_block + sj_veneer_off)) return t->s->state = SJ_S_OFF_SHORT, 0;   /* bl <helper veneer> */
++			sj_w_bl [sj_w_nbl++] = (guint32) off;   /* (kit 15: ncall <= nemit <= sj_max_ops < SJ_W_MAP) */
+ 			off += 4;
+ 			wr16 (buf + off, 0x2800); off += 2;                                                                     /* cmp r0, #0 */
+ 			wr16 (buf + off, 0xf040); wr16 (buf + off + 2, 0x8000);                                                 /* bne.w <odd exit at succ> */
+@@ -1636,6 +1732,176 @@
+ 	return mono_100ns_ticks () / 10;
+ }
+ 
++/* ------------------------------------------------------------------ KIT 15: the block's free space (all of it under sj_cc_lock)
++ * Three sorted lists of [off, len) ranges of the block: FREE (poisoned, may be handed out), DIRTY (evicted or never published: waits for
++ * the compiler thread's poison window), RETIRED (the old code of a recompiled trace: threads may still be inside it, so it becomes a
++ * candidate of the next eviction pass). Offsets and lengths are multiples of 4 (a trace's code is; the veneer island is 8). */
++typedef struct { guint32 off, len; } SjRange;
++typedef struct { SjRange *r; int n, cap; guint32 bytes; } SjRanges;
++static SjRanges sj_free_l, sj_dirty_l, sj_retired_l;
++typedef struct { guint32 soff, len, dest; } SjHoleSeg;   /* a staged trace that goes into a hole: stage offset, size, block offset */
++static SjHoleSeg *sj_hseg;
++static int sj_hseg_n;
++static guint32 sj_hstage_used;   /* hole traces are staged from the END of the stage buffer downwards (the bump traces from its start, as before) */
++
++static gboolean
++sj_ranges_add (SjRanges *l, guint32 off, guint32 len, gboolean merge)
++{
++	if (!len)
++		return TRUE;
++	if (l->n == l->cap) {
++		int nc = l->cap ? l->cap * 2 : 64;
++		SjRange *nr = (SjRange *) g_try_realloc (l->r, (gsize) nc * sizeof (SjRange));
++		if (!nr) {
++			sj_st.ev_lost_ranges++;   /* (newlib refused the list: the range is lost to the block -- counted, reported) */
++			sj_st.ev_lost_bytes += len;
++			return FALSE;
++		}
++		sj_st.side_bytes += (guint64) (nc - l->cap) * sizeof (SjRange);
++		l->r = nr;
++		l->cap = nc;
++	}
++	int i = l->n;
++	while (i > 0 && l->r [i - 1].off > off) {
++		l->r [i] = l->r [i - 1];
++		i--;
++	}
++	l->r [i].off = off;
++	l->r [i].len = len;
++	l->n++;
++	l->bytes += len;
++	if (merge) {
++		if (i + 1 < l->n && l->r [i].off + l->r [i].len == l->r [i + 1].off) {
++			l->r [i].len += l->r [i + 1].len;
++			memmove (&l->r [i + 1], &l->r [i + 2], (gsize) (l->n - i - 2) * sizeof (SjRange));
++			l->n--;
++		}
++		if (i > 0 && l->r [i - 1].off + l->r [i - 1].len == l->r [i].off) {
++			l->r [i - 1].len += l->r [i].len;
++			memmove (&l->r [i], &l->r [i + 1], (gsize) (l->n - i - 1) * sizeof (SjRange));
++			l->n--;
++		}
++	}
++	return TRUE;
++}
++
++static guint32
++sj_free_largest (void)
++{
++	guint32 m = 0;
++	for (int i = 0; i < sj_free_l.n; i++)
++		if (sj_free_l.r [i].len > m)
++			m = sj_free_l.r [i].len;
++	return m;
++}
++
++/* first fit; the hole's tail stays in the list */
++static gboolean
++sj_free_take (guint32 need, guint32 *off)
++{
++	need = (need + 3u) & ~3u;
++	for (int i = 0; i < sj_free_l.n; i++) {
++		SjRange *r = &sj_free_l.r [i];
++		if (r->len < need)
++			continue;
++		*off = r->off;
++		r->off += need;
++		r->len -= need;
++		sj_free_l.bytes -= need;
++		if (!r->len) {
++			memmove (r, r + 1, (gsize) (sj_free_l.n - i - 1) * sizeof (SjRange));
++			sj_free_l.n--;
++		}
++		return TRUE;
++	}
++	return FALSE;
++}
++
++static void
++sj_room_update (void)
++{
++	guint32 used = sj_stage_base + sj_stage_used;
++	if (used > sj_st.ev_bump_max)
++		sj_st.ev_bump_max = used;   /* (verify round: the high water -- the bump pointer gives space back, so its value now is not it) */
++	guint32 r = used < sj_block_size ? sj_block_size - used : 0;
++	if (sj_evict_on) {
++		guint32 h = sj_free_largest ();
++		if (h > r)
++			r = h;
++	}
++	sj_room_now = r;
++}
++
++/* a staged trace that will not be published (its window failed, it was switched off while staged): its place in the block is garbage --
++ * with eviction on it goes to the DIRTY list (kit 14.4: lost for the session) */
++static void
++sj_unstage (SjTrace *t)
++{
++	if (!sj_evict_on || !t->x || !t->x->pending_code || t->x->pending_code == t->code)
++		return;
++	sj_ranges_add (&sj_dirty_l, (guint32) ((guint8 *) t->x->pending_code - sj_block), t->x->pend_bytes, TRUE);
++}
++
++/* no room for this trace now (kit 15, eviction on): it is not switched off -- it counts on, and a pressure pass makes room */
++static void
++sj_soft_full (SjTrace *t)
++{
++	SjSeed *sd = t->s;
++	gint32 h = sd->hits;
++	sd->threshold = h < G_MAXINT32 - mono_shepjit_threshold ? h + mono_shepjit_threshold : G_MAXINT32;
++	sd->fn = sj_skip;
++	mono_memory_barrier ();
++	sd->state = SJ_S_COUNTING;
++	sj_set_opcode (t, MINT_SJ_ENTRY);
++	sj_st.ev_full_wait++;
++	sj_pressure_req = 1;
++}
++
++/* the compiler thread (it owns the VM domain), after a batch's window: the DIRTY ranges are poisoned in one window of their own -- a
++ * Thumb UDF in every halfword, so a thread that ever ran into evicted code would stop there at once instead of running whatever was
++ * placed in the hole -- and only then become FREE; free space at the bump pointer gives the pointer back */
++static void
++sj_reclaim (void)
++{
++	if (!sj_dirty_l.n)
++		return;
++	if (sj_ev_poison) {
++		int ok = SJ_OPEN () >= 0;
++		if (ok) {
++			for (int i = 0; i < sj_dirty_l.n; i++) {
++				guint8 *p = sj_block + sj_dirty_l.r [i].off;
++				guint32 n = sj_dirty_l.r [i].len;
++				for (guint32 j = 0; j + 1 < n; j += 2) {
++					p [j] = 0xfe;
++					p [j + 1] = 0xde;
++				}
++				if (SJ_SYNC (p, n) < 0)
++					ok = 0;
++			}
++			if (SJ_CLOSE () < 0)
++				ok = 0;
++		}
++		sj_st.ev_poison_windows++;
++		if (!ok) {
++			sj_st.ev_poison_failed++;   /* (they stay DIRTY: the next batch tries again) */
++			return;
++		}
++	}
++	for (int i = 0; i < sj_dirty_l.n; i++)
++		sj_ranges_add (&sj_free_l, sj_dirty_l.r [i].off, sj_dirty_l.r [i].len, TRUE);
++	sj_dirty_l.n = 0;
++	sj_dirty_l.bytes = 0;
++	while (!sj_stage_used && !sj_hstage_used && !sj_batch_n && sj_free_l.n) {
++		SjRange *last = &sj_free_l.r [sj_free_l.n - 1];
++		if (last->off + last->len != sj_stage_base)
++			break;
++		sj_stage_base = last->off;
++		sj_block_used = sj_stage_base;
++		sj_free_l.bytes -= last->len;
++		sj_free_l.n--;
++	}
++}
++
+ /* (review 2) J2's "live": each trace once (kit #8's traces go live once; a kit #9 trace goes live again after each recompile) */
+ static inline void
+ sj_count_live (SjTrace *t)
+@@ -1654,7 +1920,10 @@
+ sj_keep_old (SjTrace *t)
+ {
+ 	mono_memory_barrier ();
+-	t->s->state = t->s->fn == sj_monitor ? SJ_S_MONITOR : SJ_S_LIVE;
++	SjFn f = t->s->fn;
++	if (f == sj_touch && t->x && t->x->arm_fn)
++		f = t->x->arm_fn;   /* (kit 15, verify round: armed -- a MONITOR trace is armed too now, through the fn its first run puts back) */
++	t->s->state = f == sj_monitor ? SJ_S_MONITOR : SJ_S_LIVE;
+ }
+ 
+ /* (review 2) a staged recompile that will not be published: its tables were never seen by anyone (the slow exit, the wrappers and lockstep
+@@ -1685,8 +1954,18 @@
+ 	int rc_open = SJ_OPEN ();
+ 	int ok = rc_open >= 0;
+ 	if (ok) {
+-		memcpy (sj_block + sj_stage_base, sj_stage, sj_stage_used);
+-		int rc_sync = SJ_SYNC (sj_block + sj_stage_base, sj_stage_used);
++		int rc_sync = 0;
++		if (sj_stage_used) {
++			memcpy (sj_block + sj_stage_base, sj_stage, sj_stage_used);
++			rc_sync = SJ_SYNC (sj_block + sj_stage_base, sj_stage_used);
++		}
++		/* kit 15: the traces placed into holes, each to its own place (the same window) */
++		for (int i = 0; i < sj_hseg_n; i++) {
++			memcpy (sj_block + sj_hseg [i].dest, sj_stage + sj_hseg [i].soff, sj_hseg [i].len);
++			int rs = SJ_SYNC (sj_block + sj_hseg [i].dest, sj_hseg [i].len);
++			if (rs < 0)
++				rc_sync = rs;
++		}
+ 		int rc_close = SJ_CLOSE ();
+ 		ok = rc_sync >= 0 && rc_close >= 0;
+ 	}
+@@ -1703,6 +1982,7 @@
+ 		gboolean recompile = t->x && t->code != NULL;
+ 		if (recompile && t->s->state != SJ_S_QUEUED) {
+ 			/* switched off while its recompile was staged (a lockstep mismatch on the old code): it stays off -- publishing would revive it */
++			sj_unstage (t);
+ 			sj_drop_pending (t);
+ 			sj_st.keep_off++;
+ 			continue;
+@@ -1710,18 +1990,30 @@
+ 		if (!ok) {
+ 			if (recompile) {
+ 				/* (review 2) only the new code was lost: the old code keeps running (it used to be switched off here for good) */
++				sj_unstage (t);
+ 				sj_drop_pending (t);
+ 				sj_st.keep_window++;
+ 				sj_keep_old (t);
+ 				continue;
+ 			}
++			sj_unstage (t);   /* (kit 15: its place in the block comes back) */
+ 			t->s->state = SJ_S_OFF_FULL;
+ 			sj_set_opcode (t, MINT_SJ_NOP);
+ 			continue;
+ 		}
++		/* kit 15: a recompile's OLD code is retired (threads may be inside it: the next eviction pass reads the stacks, then reclaims it);
++		 * a first publish of an entry point that was evicted before is counted */
++		if (sj_evict_on && t->x) {
++			if (recompile) {
++				if (sj_ranges_add (&sj_retired_l, (guint32) ((guint8 *) t->code - sj_block), t->x->pub_bytes, FALSE))
++					sj_st.ev_retired++;
++			} else if (t->s->evictions)
++				sj_st.ev_republished++;
++		}
+ 		/* the code is in the block now: what the wrappers and the slow exit read switches to it, then fn (kit #9: a recompiled trace ran its
+ 		 * old code until here; SHEPHERD_JIT9=0: no side struct -- kit #8's compile set code and full_slots itself) */
+ 		if (t->x) {
++			t->x->pub_bytes = t->x->pend_bytes;
+ 			t->full_slots = t->x->pending_full_slots;
+ 			t->x->traps = t->x->pending_traps;
+ 			if (t->x->pending_cmap)
+@@ -1754,6 +2046,8 @@
+ 	sj_stage_base += sj_stage_used;
+ 	sj_stage_used = 0;
+ 	sj_batch_n = 0;
++	sj_hseg_n = 0;
++	sj_hstage_used = 0;
+ 	if (veneer_lost) {
+ 		sj_veneer_off = 0xffffffffu;
+ 		sj_stage_veneers ();
+@@ -1775,28 +2069,50 @@
+ 		return;
+ 	}
+ 	guint32 used = sj_stage_base + sj_stage_used;   /* (= sj_block_used; review fix: the staged bytes were counted twice here) */
++	guint32 hole = sj_evict_on ? sj_free_largest () : 0;   /* (kit 15: a hole an eviction left takes a trace too) */
+ 	if (used + SJ_SCRATCH_CAP > sj_block_size) {
+ 		/* not enough room for a worst-case trace: compile into what is left, or give up */
+-		if (used + 256 > sj_block_size) {
++		if (used + 256 > sj_block_size && hole < 256) {
+ 			if (recompile) {
+ 				/* (review 2) the block is full: the trace keeps its old code (this used to switch it off for good) and its traps stay traps
+ 				 * (no more recorded paths for a recompile that cannot come) */
+ 				t->x->recompiles = (guint8) MAX ((int) t->x->recompiles, sj_recompile_cap);
+ 				sj_st.keep_full++;
+ 				sj_keep_old (t);
++				if (sj_evict_on)
++					sj_pressure_req = 1;
+ 				return;
+ 			}
++			if (sj_evict_on) {
++				sj_soft_full (t);   /* (kit 15: not for good -- a pressure pass makes room) */
++				return;
++			}
+ 			t->s->state = SJ_S_OFF_FULL;
+ 			sj_st.full_off++;
+ 			sj_set_opcode (t, MINT_SJ_NOP);
+ 			return;
+ 		}
+ 	}
+-	if (sj_stage_used + SJ_SCRATCH_CAP > SJ_STAGE_CAP || sj_batch_n == SJ_BATCH_CAP)
++	if (sj_stage_used + sj_hstage_used + SJ_SCRATCH_CAP > SJ_STAGE_CAP || sj_batch_n == SJ_BATCH_CAP)
+ 		sj_publish ();
+-	guint32 room = MIN ((guint32) SJ_SCRATCH_CAP, sj_block_size - (sj_stage_base + sj_stage_used));
++	used = sj_stage_base + sj_stage_used;
++	guint32 bump_room = used < sj_block_size ? sj_block_size - used : 0;
++	/* (kit 15, verify round) with eviction on a compile is never cut to the room it might get -- the block's room decides the PLACE
++	 * afterwards (a hole, the bump pointer, or none: the entry point counts on). Cut to the largest hole, a trace longer than that hole
++	 * came out "short": switched off for the session and an 'N' in the learning cache, where a full block must switch nothing off. The
++	 * cap only bounds a trace (its bytes are the same whatever the cap). It is compiled at the bump pointer, as before -- a BL laid out past
++	 * the block's end still reaches the veneer island in any block up to 16 MiB less the scratch buffer (the kit's is 2 MiB); only in a
++	 * bigger block, and only when the trace might not fit at the bump pointer, it is compiled at the block's last SCRATCH bytes, where
++	 * every BL of any trace the scratch buffer holds is in reach. Its BLs are aimed again at the place it gets (a hole; the bump pointer
++	 * after a compile at the block's end). Eviction off: kit 14.4's cap and address (hole = 0) */
++	guint32 room = sj_evict_on ? (guint32) SJ_SCRATCH_CAP : MIN ((guint32) SJ_SCRATCH_CAP, MAX (bump_room, hole));
+ 	gsize addr = (gsize) sj_block + sj_stage_base + sj_stage_used;
+-	int n = sj_k9 ? sj_compile9 (t, sj_scratch, (int) room, addr) : sj_compile (t, sj_scratch, (int) room, addr);
++	gsize caddr = addr;
++	if (sj_evict_on && bump_room < (guint32) SJ_SCRATCH_CAP && (guint64) sj_block_size + SJ_SCRATCH_CAP > (guint64) (1u << 24))
++		caddr = (gsize) sj_block + sj_block_size - SJ_SCRATCH_CAP;
++	guint64 c_ops = sj_st.ops, c_sb = sj_st.stencil_bytes, c_xb = sj_st.stub_bytes;
++	guint32 c_calls = sj_st.calls, c_intr = sj_st.intrins, c_traps = sj_st.traps, c_framed = sj_st.traces_framed;
++	int n = sj_k9 ? sj_compile9 (t, sj_scratch, (int) room, caddr) : sj_compile (t, sj_scratch, (int) room, addr);
+ 	sj_st.compile_us += (guint64) (sj_now_us () - t0);
+ 	if (n <= 0) {
+ 		if (recompile) {
+@@ -1812,13 +2128,77 @@
+ 		sj_set_opcode (t, MINT_SJ_NOP);
+ 		return;
+ 	}
+-	memcpy (sj_stage + sj_stage_used, sj_scratch, (size_t) n);
+-	if (t->x)
++	/* kit 15: the place -- a hole first (first fit), else the bump pointer as before. A trace's code is position-independent but for its
++	 * BLs to the veneer island (every branch inside it is relative, every address in it is a MOVW/MOVT pair of something outside the
++	 * block): they are aimed again from the hole's address */
++	guint32 hoff = 0;
++	gboolean in_hole = sj_evict_on && t->x && sj_free_take ((guint32) n, &hoff);
++	if (!in_hole && (guint32) n > bump_room) {
++		/* (no hole and no bump room that holds it: no place now -- verify round: a compile is no longer cut to the room, so this is the
++		 * block-full path; what the compile counted comes off again: it is compiled again once there is room) */
++		sj_st.ops = c_ops; sj_st.stencil_bytes = c_sb; sj_st.stub_bytes = c_xb;
++		sj_st.calls = c_calls; sj_st.intrins = c_intr; sj_st.traps = c_traps; sj_st.traces_framed = c_framed;
++		if (t->abort_op < MINT_LASTOP && sj_st.abort_hist [t->abort_op])
++			sj_st.abort_hist [t->abort_op]--;
++		if (t->x && t->x->pending_traps && t->x->pending_traps != t->x->traps) {
++			guint64 tb = sizeof (SjTrap) * ((gsize) t->x->pending_traps [0].slot + 1);
++			sj_st.side_bytes -= MIN (tb, sj_st.side_bytes);
++		}
++		sj_st.ev_noplace++;
++		if (t->x)
++			sj_drop_pending (t);   /* (its staged tables were never seen by anyone) */
++		if (recompile) {
++			sj_st.keep_full++;
++			sj_keep_old (t);
++		} else if (sj_evict_on)
++			sj_soft_full (t);
++		else {
++			t->s->state = SJ_S_OFF_FULL;
++			sj_st.full_off++;
++			sj_set_opcode (t, MINT_SJ_NOP);
++		}
++		sj_pressure_req = sj_evict_on;
++		return;
++	}
++	if (in_hole)
++		addr = (gsize) sj_block + hoff;
++	if (addr != caddr) {
++		/* (its place is not where it was compiled: a hole, or -- verify round -- the bump pointer after a compile at the block's end) */
++		for (int i = 0; i < sj_w_nbl; i++)
++			if (!sj_put_bl (sj_scratch + sj_w_bl [i], addr + sj_w_bl [i], (gsize) sj_block + sj_veneer_off)) {
++				/* (cannot happen: the block is at most 16 MiB, a BL reaches +-16 MiB) -- the hole goes back, the trace as a full block */
++				if (in_hole)
++					sj_ranges_add (&sj_free_l, hoff, ((guint32) n + 3u) & ~3u, TRUE);
++				sj_drop_pending (t);
++				if (recompile)
++					sj_keep_old (t);
++				else
++					sj_soft_full (t);
++				return;
++			}
++	}
++	if (in_hole) {
++		sj_hstage_used += (guint32) n;
++		guint32 so = SJ_STAGE_CAP - sj_hstage_used;
++		memcpy (sj_stage + so, sj_scratch, (size_t) n);
++		sj_hseg [sj_hseg_n].soff = so;
++		sj_hseg [sj_hseg_n].len = (guint32) n;
++		sj_hseg [sj_hseg_n].dest = hoff;
++		sj_hseg_n++;
++		sj_st.ev_reused++;
++		sj_st.ev_reused_bytes += (guint64) n;
++	} else {
++		memcpy (sj_stage + sj_stage_used, sj_scratch, (size_t) n);
++		sj_stage_used += (guint32) n;
++		sj_block_used = sj_stage_base + sj_stage_used;
++		if (sj_block_used > sj_st.ev_bump_max)
++			sj_st.ev_bump_max = sj_block_used;   /* (verify round: the high water) */
++	}
++	if (t->x) {
+ 		t->x->pending_code = (gpointer) addr;   /* (t->code only after the window: a recompiled trace still runs its old code meanwhile) */
+-	else
++		t->x->pend_bytes = (guint16) n;
++	} else
+ 		t->code = (gpointer) addr;   /* (SHEPHERD_JIT9=0: kit #8's line) */
+-	sj_stage_used += (guint32) n;
+-	sj_block_used = sj_stage_base + sj_stage_used;
+ 	sj_st.code_bytes += (guint64) n;
+ 	sj_st.compiled++;
+ 	if (recompile)
+@@ -1878,6 +2258,8 @@
+ 	gint64 last_dump = sj_now_us ();
+ 	for (;;) {
+ 		mono_os_sem_timedwait (&sj_sem, 10000, MONO_SEM_FLAGS_NONE);
++		sj_wake = 0;   /* (kit 15: awake -- a request from here on posts again; what came before is seen below) */
++		mono_memory_barrier ();
+ 		gint32 dp = sj_decay_pending;
+ 		if (dp > 0) {
+ 			mono_atomic_add_i32 (&sj_decay_pending, -dp);
+@@ -1885,6 +2267,7 @@
+ 		}
+ 		if (sj_batch_ms > 0)
+ 			g_usleep ((gulong) sj_batch_ms * 1000);   /* gather a batch: the next requests of the same frame come in meanwhile */
++		mono_os_mutex_lock (&sj_cc_lock);   /* (kit 15: a batch -- its compiles, its window, its reclaim -- never overlaps an eviction pass) */
+ 		for (;;) {
+ 			SjTrace *t = NULL;
+ 			mono_os_mutex_lock (&sj_lock);
+@@ -1897,6 +2280,10 @@
+ 			sj_compile_one (t);
+ 		}
+ 		sj_publish ();
++		if (sj_evict_on)
++			sj_reclaim ();   /* (kit 15: what the passes evicted is poisoned and becomes free space) */
++		sj_room_update ();
++		mono_os_mutex_unlock (&sj_cc_lock);
+ 		if (sj_now_us () - last_dump > (gint64) (sj_table_s > 0 ? sj_table_s : 60) * 1000 * 1000) {   /* (the tables and the learning cache, from this thread: never the main one) */
+ 			/* (review fix) one writer at a time: the end's dump (mono_shepjit_dump, the main thread) holds the lock -- skip this round */
+ 			if (mono_os_mutex_trylock (&sj_dump_lock) == 0) {
+@@ -1922,6 +2309,8 @@
+ 			sj_stage = (guint8 *) g_malloc (SJ_STAGE_CAP);
+ 			sj_scratch = (guint8 *) g_malloc (SJ_SCRATCH_CAP);
+ 			sj_batch = g_new0 (SjTrace *, SJ_BATCH_CAP);
++			if (sj_evict_on)
++				sj_hseg = g_new0 (SjHoleSeg, SJ_BATCH_CAP);   /* (kit 15) */
+ 			sj_work_alloc ();
+ 		}
+ 		pthread_t th;
+@@ -1937,8 +2326,722 @@
+ 		pthread_attr_destroy (&a);
+ 	}
+ 	mono_os_mutex_unlock (&sj_lock);
++}
++
++/* ------------------------------------------------------------------ KIT 15: eviction (vita/notes/kit15-evict.md)
++ * See shepjit.h for the rule. What follows: the clock (which traces ran since the last sweep), the pass (the world stopped, the stacks
++ * read, the traces unhooked), the policy (the host's heartbeat and scene notes call in; nothing here knows a game) and the report. */
++static int sj_frame_now;               /* the host's frame at its last call (a trace's age is counted in frames since the sweep that armed it) */
++static int sj_area_pending, sj_area_frame, sj_area_due;       /* an area pass is due: the handoff's frame (its sweep), and when */
++static int sj_area_next, sj_area_next_frame, sj_area_next_due; /* a handoff that came while one was pending: its own pass follows */
++static int sj_ev_arm_frame, sj_ev_last_frame, sj_ev_level_served, sj_ev_press_after;
++static int sj_ev_retry_after;          /* (verify round) newlib refused a pass its lists: no pass before this frame (the request stays) */
++
++/* fn of an ARMED trace: its first run since the sweep that armed it. The trace is un-armed -- fn back to the fn that sweep replaced
++ * (x->arm_fn: the code, a wrapper or the monitor), a CAS on fn itself: a window that published a recompile meanwhile, or the monitor's
++ * verdict, has written its own fn, which then stays -- and runs what it ran before. (verify round) No safepoint between the read of
++ * arm_fn, the CAS and the call, and an arming sweep stops the world (sj_clock): no arming can come between them, so the CAS only ever
++ * puts back the fn of the arming that put sj_touch there. (Before: the fn was worked out from t->code here, and a thread descheduled
++ * between that and its CAS while the trace was recompiled, monitored LIVE and armed again put the RETIRED code back into the seed.) A
++ * thread that runs an older code this way holds its address in a register or on its stack: the stack rule keeps it from being reclaimed. */
++static ptrdiff_t
++sj_touch (InterpFrame *frame, unsigned char *locals, SjTrace *t, ThreadContext *context)
++{
++	SjFn run = t->x->arm_fn;
++	mono_atomic_cas_ptr ((volatile gpointer *) &t->s->fn, (gpointer) run, (gpointer) sj_touch);
++	sj_st.ev_touched++;
++	return run (frame, locals, t, context);
+ }
+ 
++static int sj_clock (int frame, gboolean arm);
++
++/* ---- the pass */
++typedef struct { SjSeed *sd; SjTrace *t; guint32 off, len, age; guint8 kind, held; } SjCand;   /* kind 0 a running trace, 1 a switched-off trace's code, 2 a recompile's old code */
++typedef struct { gsize lo, hi; guint32 cand; guint32 data; } SjSpan;   /* addresses that hold a candidate: its code, its SjTrace, its SjTraceK9 */
++typedef struct { SjCand *c; SjSpan *sp; int nc, nsp; gsize lo, hi; guint32 words, threads, whole, held_code, held_data; } SjScan;
++
++static int
++sj_cmp_cand (const void *a, const void *b)
++{
++	const SjCand *x = (const SjCand *) a, *y = (const SjCand *) b;
++	if (x->kind != y->kind)
++		return x->kind > y->kind ? -1 : 1;      /* dead code first (2, 1), then the running traces */
++	if (x->age != y->age)
++		return x->age > y->age ? -1 : 1;        /* the oldest first */
++	return x->off < y->off ? -1 : x->off > y->off;
++}
++static int
++sj_cmp_span (const void *a, const void *b)
++{
++	gsize x = ((const SjSpan *) a)->lo, y = ((const SjSpan *) b)->lo;
++	return x < y ? -1 : x > y;
++}
++
++/* one word of a stack or a saved register: an address inside a candidate's code (a framed trace's return address while its callee runs;
++ * the fn a thread holds), or its SjTrace / SjTraceK9 (a wrapper, the slow exit, the recording walker in the middle of it)? then it stays */
++static inline void
++sj_scan_word (SjScan *sc, gsize w)
++{
++	if (w < sc->lo || w >= sc->hi)
++		return;
++	int lo = 0, hi = sc->nsp - 1, at = -1;
++	while (lo <= hi) {
++		int mid = (lo + hi) >> 1;
++		if (sc->sp [mid].lo <= w) { at = mid; lo = mid + 1; } else hi = mid - 1;
++	}
++	if (at < 0 || w >= sc->sp [at].hi)
++		return;
++	SjCand *c = &sc->c [sc->sp [at].cand];
++	guint8 bit = sc->sp [at].data ? 2 : 1;   /* (held: 1 = by an address in its code, 2 = by its data; a candidate may be both) */
++	if (!(c->held & bit)) {
++		c->held |= bit;
++		if (bit == 2) sc->held_data++; else sc->held_code++;
++	}
++}
++
++static void
++sj_scan_range (SjScan *sc, gpointer start, gpointer end)
++{
++	gsize *p = (gsize *) (((gsize) start + sizeof (gsize) - 1) & ~(sizeof (gsize) - 1)), *e = (gsize *) end;
++	for (; p < e; p++) {
++		sc->words++;
++		sj_scan_word (sc, *p);
++	}
++}
++
++#ifdef SJ_HARNESS
++/* vita/jit/sjtest: no runtime threads -- the harness reads its own real C stack from the pass's frame up (the registers the pass came in
++ * with are saved there: a jmp_buf) and whatever other words it wants a stack to hold */
++#include <setjmp.h>
++static void (*sj_harness_scan) (SjScan *sc, gpointer self_from);
++static int sj_harness_lists_fail;   /* (verify round) the next n passes are refused their lists, as newlib would */
++static void
++sj_scan_threads (SjScan *sc, gpointer self_from)
++{
++	if (sj_harness_scan)
++		sj_harness_scan (sc, self_from);
++	sc->threads = 1;
++}
++#define SJ_WORLD_STOP() ((void) 0)
++#define SJ_WORLD_START() ((void) 0)
++#else
++/* every managed thread's C stack and saved registers (the world is stopped), as kit 14.4 runonce's sweep reads them: the state a thread
++ * saved when it stopped or went into a native call (the collector reads the same one); this thread from its caller's frame up (self_from:
++ * the registers it came in with are saved there -- this function's own frame and the pass's, which hold candidates, are below it) */
++static MONO_NEVER_INLINE void
++sj_scan_threads (SjScan *sc, gpointer self_from)
++{
++	MonoThreadInfo *self = mono_thread_info_current ();
++	FOREACH_THREAD_EXCLUDE (info, MONO_THREAD_INFO_FLAGS_NO_GC) {
++		if (!info)
++			continue;
++		MonoThreadInfo *ti = (MonoThreadInfo *) info;
++		gpointer sp = NULL;
++		if (ti == self) {
++			sp = self_from;
++		} else {
++			MonoThreadUnwindState *st = NULL;
++			switch (mono_thread_info_current_state (info)) {
++			case STATE_ASYNC_SUSPENDED:
++			case STATE_BLOCKING_ASYNC_SUSPENDED:
++				st = &ti->thread_saved_state [ASYNC_SUSPEND_STATE_INDEX];
++				break;
++			case STATE_SELF_SUSPENDED:
++			case STATE_BLOCKING_SELF_SUSPENDED:
++			case STATE_BLOCKING_SUSPEND_REQUESTED:
++				st = &ti->thread_saved_state [SELF_SUSPEND_STATE_INDEX];
++				break;
++			default:
++				break;
++			}
++			if (st) {
++				sj_scan_range (sc, &st->ctx, &st->ctx + 1);
++				sp = (gpointer) MONO_CONTEXT_GET_SP (&st->ctx);
++			}
++		}
++		if (sp && sp >= ti->stack_start_limit && sp < ti->stack_end)
++			sj_scan_range (sc, sp, ti->stack_end);
++		else if (ti->stack_start_limit && ti->stack_end) {
++			sc->whole++;
++			sj_scan_range (sc, ti->stack_start_limit, ti->stack_end);   /* no usable stack pointer: the whole stack */
++		}
++		sc->threads++;
++	} FOREACH_THREAD_END
++}
++#define SJ_WORLD_STOP() mono_stop_world (MONO_THREAD_INFO_FLAGS_NO_GC)
++#define SJ_WORLD_START() mono_restart_world (MONO_THREAD_INFO_FLAGS_NO_GC)
++#endif
++
++/* an evicted trace's side data back to newlib (world stopped, sj_lock held, nothing holds it: not a stack, not the queue, not a batch) */
++static void
++sj_trace_free (SjSeed *sd, SjTrace *t)
++{
++	SjTraceK9 *x = t->x;
++	guint64 b = sizeof (SjTrace);
++	if (x) {
++		b += sizeof (SjTraceK9);
++		if (x->seen)
++			b += (x->seen_span + 7) / 8;
++		if (x->traps)
++			b += sizeof (SjTrap) * ((gsize) x->traps [0].slot + 1);
++		if (x->pending_traps != x->traps)
++			g_free (x->pending_traps);
++		if (x->pending_cmap != x->cmap)
++			g_free (x->pending_cmap);
++		g_free (x->seen);
++		g_free (x->traps);
++		g_free (x->cmap);
++		g_free (x->callee_desc);
++		g_free (x);
++	}
++	if (t->name)
++		b += strlen (t->name) + 1;
++	g_free (t->name);
++	sd->t = NULL;
++	mono_memory_barrier ();
++	g_free (t);
++	sj_st.bodies--;
++	sj_st.side_bytes -= MIN (b, sj_st.side_bytes);
++	sj_st.ev_side_freed += b;
++}
++
++/* The pass. mode: SJ_EV_DEAD only dead code (a recompile's old code, a switched-off trace's); SJ_EV_ALL every trace nothing holds (the
++ * test arms); SJ_EV_AREA the traces armed at or before the pending area handoff's sweep and not run since; SJ_EV_IDLE the armed traces not
++ * run for SHEPHERD_JIT_EVICT_IDLE frames; SJ_EV_COLD every armed trace;
++ * SJ_EV_PRESSURE dead code, then armed traces, the oldest first, until SHEPHERD_JIT_EVICT_TARGET_KIB of the block is free. Dead code is
++ * reclaimed by every mode. out [0..SJ_EV_OUT_N-1]:
++ *   [0] mode, [1] candidates, [2] traces evicted, [3] bytes of their code, [4] switched-off traces whose code was reclaimed, [5] its bytes,
++ *   [6] recompiles' old code reclaimed (ranges), [7] its bytes, [8] held by a stack through an address in their code, [9] held by a stack
++ *   through their trace's data, [10] skipped: in the compiler's queue, [11] stack words read, [12] threads read * 1000 + whole stacks,
++ *   microseconds: [13] the stop (the compiler's lock, the GC lock, every managed thread at a safepoint), [14] the lists, [15] the stacks,
++ *   [16] the unhooking, [17] the restart; [18] bytes of side data freed, [19] room in the block after it (KiB; what the compiler thread
++ *   has yet to poison counted), [20] 1 = newlib refused the lists: nothing judged, [21] 1 = another pass was running: nothing done,
++ *   [22] running traces left compiled, [23] the host's frame.
++ * Returns the traces evicted. Any managed thread; the caller holds no runtime lock. */
++static MONO_NEVER_INLINE int
++sj_evict_inner (int mode, int *out, gpointer self_from)
++{
++	SjScan sc;
++	gint64 t0 = sj_now_us (), t1, t2, t3, t4, t5;
++	guint32 evicted = 0, evicted_bytes = 0, dead = 0, dead_bytes = 0, retired = 0, retired_bytes = 0, in_queue = 0, live_left = 0, lists_short = 0;
++	guint64 side0 = sj_st.ev_side_freed;
++	memset (&sc, 0, sizeof (sc));
++	mono_os_mutex_lock (&sj_cc_lock);
++	SJ_WORLD_STOP ();
++	t1 = sj_now_us ();
++	mono_os_mutex_lock (&sj_lock);
++	/* (allocator calls with the world stopped are safe: suspension is cooperative, so no stopped thread is inside malloc, and a thread
++	 * in a native call that is runs on and lets its lock go -- kit 14.4 runonce's rule) */
++	for (guint32 q = sj_qhead; q != sj_qtail; q++) {
++		SjTrace *qt = sj_q [q % SJ_QCAP];
++		if (qt && qt->x)
++			qt->x->evmark = 1;
++	}
++	int cap = (int) sj_st.bodies + sj_retired_l.n + 8;
++	sc.c = (SjCand *) g_try_malloc ((gsize) cap * sizeof (SjCand));
++	sc.sp = (SjSpan *) g_try_malloc ((gsize) cap * 3 * sizeof (SjSpan));
++#ifdef SJ_HARNESS
++	if (sj_harness_lists_fail > 0) {
++		sj_harness_lists_fail--;
++		g_free (sc.c); g_free (sc.sp);
++		sc.c = NULL; sc.sp = NULL;
++	}
++#endif
++	lists_short = !sc.c || !sc.sp;
++	if (!lists_short) {
++		/* (the retired ranges first: all of them always fit, so the list can be rebuilt below from the ones a stack holds) */
++		for (int i = 0; i < sj_retired_l.n; i++) {
++			SjCand *c = &sc.c [sc.nc++];
++			c->sd = NULL; c->t = NULL; c->off = sj_retired_l.r [i].off; c->len = sj_retired_l.r [i].len; c->age = 0; c->kind = 2; c->held = 0;
++		}
++		for (SjSeedChunk *ch = sj_seeds; ch; ch = ch->next) {
++			for (gint32 i = 0; i < ch->n; i++) {
++				SjSeed *sd = &ch->seeds [i];
++				SjTrace *t = sd->t;
++				if (!t || !t->x || !t->code)
++					continue;
++				int st = sd->state, kind;
++				if (st == SJ_S_LIVE || st == SJ_S_MONITOR) {
++					gboolean armed = sd->fn == sj_touch, pick;
++					switch (mode) {
++					case SJ_EV_ALL: pick = TRUE; break;
++					case SJ_EV_AREA: pick = armed && t->x->arm_frame <= sj_area_frame; break;
++					case SJ_EV_IDLE: pick = armed && sj_ev_idle > 0 && sj_frame_now - t->x->arm_frame >= sj_ev_idle; break;
++					case SJ_EV_PRESSURE: case SJ_EV_COLD: pick = armed; break;
++					default: pick = FALSE; break;
++					}
++					if (!pick) {
++						live_left++;
++						continue;
++					}
++					kind = 0;
++				} else if (st == SJ_S_QUEUED || st == SJ_S_RECORD || st == SJ_S_COUNTING)
++					continue;   /* (queued for a recompile: its old code runs on; the others have no code) */
++				else
++					kind = 1;   /* switched off after it was compiled (not worth it / a lockstep mismatch): its code is dead */
++				if (t->x->evmark || sc.nc == cap) {
++					in_queue++;
++					if (!kind)
++						live_left++;
++					continue;
++				}
++				SjCand *c = &sc.c [sc.nc++];
++				c->sd = sd; c->t = t; c->off = (guint32) ((guint8 *) t->code - sj_block); c->len = t->x->pub_bytes;
++				c->age = sd->fn == sj_touch && sj_frame_now >= t->x->arm_frame ? (guint32) (sj_frame_now - t->x->arm_frame) + 1 : 0;
++				c->kind = (guint8) kind; c->held = 0;
++			}
++		}
++		qsort (sc.c, (size_t) sc.nc, sizeof (SjCand), sj_cmp_cand);
++		for (int i = 0; i < sc.nc; i++) {
++			SjCand *c = &sc.c [i];
++			SjSpan *s = &sc.sp [sc.nsp++];
++			s->lo = (gsize) sj_block + c->off; s->hi = s->lo + c->len; s->cand = (guint32) i; s->data = 0;
++			if (c->t) {
++				s = &sc.sp [sc.nsp++];
++				s->lo = (gsize) c->t; s->hi = s->lo + sizeof (SjTrace); s->cand = (guint32) i; s->data = 1;
++				s = &sc.sp [sc.nsp++];
++				s->lo = (gsize) c->t->x; s->hi = s->lo + sizeof (SjTraceK9); s->cand = (guint32) i; s->data = 1;
++			}
++		}
++		qsort (sc.sp, (size_t) sc.nsp, sizeof (SjSpan), sj_cmp_span);
++		if (sc.nsp) {
++			sc.lo = sc.sp [0].lo;
++			sc.hi = 0;
++			for (int i = 0; i < sc.nsp; i++)
++				if (sc.sp [i].hi > sc.hi)
++					sc.hi = sc.sp [i].hi;
++		}
++	}
++	t2 = sj_now_us ();
++	if (sc.nsp && !sj_ev_negctl)
++		sj_scan_threads (&sc, self_from);
++	t3 = sj_now_us ();
++	if (!lists_short) {
++		/* what the block has free without this pass (the pressure pass stops at its target) */
++		guint32 bump = sj_stage_base + sj_stage_used;
++		guint64 avail = (guint64) sj_free_l.bytes + sj_dirty_l.bytes + (bump < sj_block_size ? sj_block_size - bump : 0);
++		guint64 target = (guint64) sj_ev_target_kib * 1024;
++		sj_retired_l.n = 0;
++		sj_retired_l.bytes = 0;
++		for (int i = 0; i < sc.nc; i++) {
++			SjCand *c = &sc.c [i];
++			if (c->held) {
++				if (c->kind == 2)
++					sj_ranges_add (&sj_retired_l, c->off, c->len, FALSE);   /* (the list never grows here: it was this long) */
++				else if (!c->kind)
++					live_left++;
++				continue;
++			}
++			if (c->kind == 2) {
++				retired++;
++				retired_bytes += c->len;
++			} else if (c->kind == 1) {
++				if (sj_ev_side)
++					sj_trace_free (c->sd, c->t);
++				else {
++					c->t->code = NULL;
++					c->t->x->pending_code = NULL;
++					c->t->x->pub_bytes = 0;
++				}
++				dead++;
++				dead_bytes += c->len;
++			} else {
++				if (mode == SJ_EV_PRESSURE && avail >= target) {
++					live_left++;
++					continue;   /* (enough: the younger ones stay) */
++				}
++				/* UNHOOK: nothing enters the code any more (no thread holds its fn: the world is stopped at safepoints, and none lies
++				 * between MINT_SJ_ENTER's load of fn and its call), nothing is in it (the stacks), nothing is working on its data */
++				SjSeed *sd = c->sd;
++				guint16 *ip = c->t->ip;
++				sd->fn = sj_skip;
++				sd->hits = 0;
++				sd->threshold = sj_ev_reheat;
++				if (sd->evictions < 0xffff)
++					sd->evictions++;
++				if (sj_ev_side)
++					sj_trace_free (sd, c->t);
++				else {
++					SjTrace *t = c->t;
++					t->code = NULL;
++					t->x->pending_code = NULL;
++					t->x->pub_bytes = 0;
++					t->x->recompiles = 0;
++					t->mon_runs = 0;
++					t->mon_slots = 0;
++				}
++				mono_memory_barrier ();
++				sd->state = SJ_S_COUNTING;
++				sj_set_opcode_at (ip, MINT_SJ_ENTRY);
++				evicted++;
++				evicted_bytes += c->len;
++			}
++			avail += c->len;
++			sj_ranges_add (sj_ev_poison ? &sj_dirty_l : &sj_free_l, c->off, c->len, TRUE);
++		}
++	}
++	for (guint32 q = sj_qhead; q != sj_qtail; q++) {
++		SjTrace *qt = sj_q [q % SJ_QCAP];
++		if (qt && qt->x)
++			qt->x->evmark = 0;
++	}
++	mono_os_mutex_unlock (&sj_lock);
++	mono_memory_barrier ();
++	t4 = sj_now_us ();
++	SJ_WORLD_START ();
++	g_free (sc.c);
++	g_free (sc.sp);
++	guint32 bump = sj_stage_base + sj_stage_used;
++	guint32 room_kib = (guint32) (((guint64) sj_free_l.bytes + sj_dirty_l.bytes + (bump < sj_block_size ? sj_block_size - bump : 0)) / 1024);
++	gboolean wake = sj_dirty_l.n > 0;
++	sj_room_update ();
++	mono_os_mutex_unlock (&sj_cc_lock);
++#ifndef SJ_HARNESS
++	/* the compiler thread poisons what was evicted, then it is free */
++	if (wake)
++		sj_wake_compiler ();
++#else
++	(void) wake;
++#endif
++	t5 = sj_now_us ();
++	if (mode >= 0 && mode < SJ_EV_MODES)
++		sj_st.ev_passes [mode]++;
++	sj_st.ev_unhooked += evicted; sj_st.ev_unhooked_bytes += evicted_bytes;
++	sj_st.ev_dead += dead; sj_st.ev_dead_bytes += dead_bytes;
++	sj_st.ev_retired_bytes += retired_bytes;
++	sj_st.ev_held_code += sc.held_code; sj_st.ev_held_data += sc.held_data; sj_st.ev_held_queue += in_queue;
++	sj_st.ev_words += sc.words;
++	sj_st.ev_lists_short += lists_short;
++	sj_st.ev_live_left = live_left;
++	sj_st.ev_stop_us += (guint64) (t1 - t0);
++	if ((guint64) (t1 - t0) > sj_st.ev_stop_max_us)
++		sj_st.ev_stop_max_us = (guint32) (t1 - t0);
++	sj_st.ev_us += (guint64) (t5 - t0);
++	if ((guint64) (t5 - t0) > sj_st.ev_max_us)
++		sj_st.ev_max_us = (guint32) (t5 - t0);
++	if (out) {
++		out [0] = mode; out [1] = sc.nc; out [2] = (int) evicted; out [3] = (int) evicted_bytes; out [4] = (int) dead; out [5] = (int) dead_bytes;
++		out [6] = (int) retired; out [7] = (int) retired_bytes; out [8] = (int) sc.held_code; out [9] = (int) sc.held_data; out [10] = (int) in_queue;
++		out [11] = (int) sc.words; out [12] = (int) (sc.threads * 1000 + sc.whole); out [13] = (int) (t1 - t0); out [14] = (int) (t2 - t1);
++		out [15] = (int) (t3 - t2); out [16] = (int) (t4 - t3); out [17] = (int) (t5 - t4); out [18] = (int) (sj_st.ev_side_freed - side0);
++		out [19] = (int) room_kib; out [20] = (int) lists_short; out [21] = 0; out [22] = (int) live_left; out [23] = sj_frame_now;
++	}
++	return (int) evicted;
++}
++
++static MONO_NEVER_INLINE int
++sj_evict_pass (int mode, int *out)
++{
++	int r;
++	if (out)
++		memset (out, 0, SJ_EV_OUT_N * sizeof (int));
++	if (!sj_evict_on || !sj_thread_started)
++		return 0;   /* (nothing was ever queued: no code in the block) */
++	if (mono_atomic_cas_i32 (&sj_evicting, 1, 0) != 0) {
++		sj_st.ev_busy++;
++		if (out)
++			out [21] = 1;
++		return 0;
++	}
++#ifdef SJ_HARNESS
++	jmp_buf self_regs;
++	setjmp (self_regs);
++	r = sj_evict_inner (mode, out, &self_regs);
++#else
++	MONO_ENTER_GC_UNSAFE;
++	MonoContext self_ctx;
++	MONO_CONTEXT_GET_CURRENT (self_ctx);   /* (the registers this thread came in with: read with its stack, from here up) */
++	r = sj_evict_inner (mode, out, &self_ctx);
++	MONO_EXIT_GC_UNSAFE;
++#endif
++	mono_memory_barrier ();
++	sj_evicting = 0;
++	return r;
++}
++
++/* the clock: one walk over the seeds (as the decay walks them), under sj_evicting + sj_cc_lock (no window, no pass meanwhile). It counts
++ * the armed traces that have not run for SHEPHERD_JIT_EVICT_IDLE frames (the idle pass's candidates) and, with arm, ARMS every compiled
++ * trace that runs or is being measured -- LIVE, and (verify round) MONITOR: a trace stays MONITOR from its publish (or its recompile's)
++ * until it has run SHEPHERD_JIT_MONITOR times more, so code published shortly before its area was left (one-shot and cut-scene code; 38 %
++ * of the code in use at the end of the walk) was exempt from every default rule. Arming: x->arm_fn = the fn it has (the one its state goes
++ * with: the monitor, the code, the count wrapper, lockstep), fn = sj_touch, stamped with this frame; one still armed from an earlier sweep
++ * keeps that sweep's frame -- its age; one in another wrapper's hands (fn neither) is left and counted. (verify round) ARMING STOPS THE
++ * WORLD (the pass's own stop): with every managed thread at a safepoint no thread is between sj_touch's read of arm_fn and its CAS, so a
++ * touch can never put back an fn of an older arming (sj_touch). The monitor's verdict and sj_touch write a valid fn: a lost touch
++ * changes a trace's age, never what it runs. Returns the idle count (0 when a pass is running: the sweep is skipped). */
++static MONO_NEVER_INLINE int
++sj_clock_inner (int frame, gboolean arm)
++{
++	int idle = 0;
++	guint32 alive = 0, amon = 0, other = 0;
++	guint64 other_bytes = 0;
++	gint64 t0 = sj_now_us ();
++	mono_os_mutex_lock (&sj_cc_lock);
++	if (arm)
++		SJ_WORLD_STOP ();
++	mono_os_mutex_lock (&sj_lock);
++	SjSeedChunk *head = sj_seeds;
++	mono_os_mutex_unlock (&sj_lock);
++	for (SjSeedChunk *ch = head; ch; ch = ch->next) {
++		gint32 cn = ch->n;
++		for (gint32 i = 0; i < cn; i++) {
++			SjSeed *sd = &ch->seeds [i];
++			SjTrace *t = sd->t;
++			if (!t || !t->x || !t->code)
++				continue;
++			int st = sd->state;
++			if (st != SJ_S_LIVE && st != SJ_S_MONITOR)
++				continue;
++			SjFn f = sd->fn;
++			if (f == sj_touch) {
++				if (sj_ev_idle > 0 && frame - t->x->arm_frame >= sj_ev_idle)
++					idle++;
++				continue;
++			}
++			if (!arm)
++				continue;
++			SjFn want = st == SJ_S_MONITOR ? sj_monitor : sj_run_fn (t);
++			if (f != want) {
++				other++;   /* (in another wrapper's hands: a verdict or a recompile on its way) */
++				other_bytes += t->x->pub_bytes;
++				continue;
++			}
++			t->x->arm_fn = f;
++			t->x->arm_frame = frame;
++			mono_memory_barrier ();
++			if (mono_atomic_cas_ptr ((volatile gpointer *) &sd->fn, (gpointer) sj_touch, (gpointer) f) == (gpointer) f) {
++				if (st == SJ_S_MONITOR)
++					amon++;
++				else
++					alive++;
++			}
++		}
++	}
++	if (arm) {
++		mono_memory_barrier ();
++		SJ_WORLD_START ();
++		guint64 dt = (guint64) (sj_now_us () - t0);
++		sj_st.ev_arms++;
++		sj_st.ev_arm_live = alive; sj_st.ev_arm_mon = amon; sj_st.ev_arm_other = other; sj_st.ev_arm_other_bytes = other_bytes;
++		sj_st.ev_arm_mon_sum += amon;
++		sj_st.ev_arm_us += dt;
++		if (dt > sj_st.ev_arm_max_us)
++			sj_st.ev_arm_max_us = (guint32) dt;
++	}
++	mono_os_mutex_unlock (&sj_cc_lock);
++	return idle;
++}
++
++static int
++sj_clock (int frame, gboolean arm)
++{
++	int idle;
++	if (!sj_evict_on || !sj_thread_started)
++		return 0;
++	if (mono_atomic_cas_i32 (&sj_evicting, 1, 0) != 0)
++		return 0;
++#ifdef SJ_HARNESS
++	idle = sj_clock_inner (frame, arm);
++#else
++	if (arm) {
++		MONO_ENTER_GC_UNSAFE;
++		idle = sj_clock_inner (frame, TRUE);
++		MONO_EXIT_GC_UNSAFE;
++	} else
++		idle = sj_clock_inner (frame, FALSE);
++#endif
++	mono_memory_barrier ();
++	sj_evicting = 0;
++	return idle;
++}
++
++/* ---- the policy (the host calls in; game-neutral) */
++void
++mono_shepjit_evict_config (const int *cfg, int n)
++{
++	if (!cfg || n < 1)
++		return;
++	sj_ev_cfg_on = cfg [0] != 0;
++	if (n > 1) sj_ev_poison = cfg [1] != 0;
++	if (n > 2 && cfg [2] >= 0) sj_ev_grace = cfg [2];
++	if (n > 3 && cfg [3] >= 0) sj_ev_clock = cfg [3];
++	if (n > 4 && cfg [4] >= 0) sj_ev_every = cfg [4];
++	if (n > 5 && cfg [5] >= 0 && cfg [5] <= 2) sj_ev_handoff = cfg [5];
++	if (n > 6 && cfg [6] >= 0) sj_ev_deep = cfg [6];
++	if (n > 7) sj_ev_negctl = cfg [7] != 0;
++	if (n > 8) sj_ev_side = cfg [8] != 0;
++	if (n > 9 && cfg [9] >= 0) sj_ev_reheat = cfg [9];
++	if (n > 10 && cfg [10] >= 0) sj_ev_low_kib = cfg [10];
++	if (n > 11 && cfg [11] >= 0) sj_ev_target_kib = cfg [11];
++	if (n > 12 && cfg [12] >= 0) sj_ev_ladder = cfg [12];
++	if (n > 13 && cfg [13] >= 0) sj_ev_idle = cfg [13];
++}
++
++int
++mono_shepjit_evict_now (int mode, int *out)
++{
++	if (mode < SJ_EV_DEAD || mode >= SJ_EV_MODES)
++		return 0;
++	sj_evict_pass (mode, out);
++	return mode + 1;
++}
++
++/* an AREA HANDOFF (the host: a scene load starts, or the game's own unload of unused assets): the area being left. The clock is armed;
++ * SHEPHERD_JIT_EVICT_GRACE frames later (the heartbeat) whatever has not run since -- the left area's own code -- is dropped; what the new
++ * area shares with it ran, and stays. A handoff that comes while one is pending (a loading scene before the real one; the game's unload
++ * call inside a load) does not move that moment: the pending pass keeps its own sweep, and the later handoff gets a pass of its own. */
++int
++mono_shepjit_evict_area (int frame, int *out)
++{
++	if (out)
++		memset (out, 0, SJ_EV_OUT_N * sizeof (int));
++	if (!sj_evict_on || !sj_ev_handoff)
++		return 0;
++	sj_frame_now = frame;
++	sj_st.ev_handoffs++;
++	if (sj_ev_handoff == 2) {
++		sj_evict_pass (SJ_EV_ALL, out);
++		sj_ev_last_frame = frame;
++		return SJ_EV_ALL + 1;
++	}
++	sj_clock (frame, TRUE);
++	if (!sj_area_pending) {
++		sj_area_pending = 1;
++		sj_area_frame = frame;
++		sj_area_due = frame + sj_ev_grace;
++	} else {
++		sj_area_next = 1;
++		sj_area_next_frame = frame;
++		sj_area_next_due = frame + sj_ev_grace;
++	}
++	return 0;
++}
++
++int
++mono_shepjit_evict_beat (int frame, int level, int *out)
++{
++	if (out)
++		memset (out, 0, SJ_EV_OUT_N * sizeof (int));
++	if (!sj_evict_on)
++		return 0;
++	sj_frame_now = frame;
++	sj_st.ev_beats++;
++	int mode = -1;
++	gboolean clock_due = sj_ev_clock > 0 && sj_thread_started && frame - sj_ev_arm_frame >= sj_ev_clock;
++	if (level < sj_ev_level_served)
++		sj_ev_level_served = level;
++	if (sj_ev_every > 0) {
++		if (frame - sj_ev_last_frame >= sj_ev_every)
++			mode = SJ_EV_ALL;
++	} else if (sj_area_pending && frame >= sj_area_due)
++		mode = SJ_EV_AREA;
++	else if ((sj_pressure_req || sj_room_now < (guint32) sj_ev_low_kib * 1024) && frame >= sj_ev_press_after)
++		mode = SJ_EV_PRESSURE;
++	else if (sj_ev_ladder > 0 && level >= sj_ev_ladder && level > sj_ev_level_served)
++		mode = SJ_EV_COLD;
++	else if (clock_due) {
++		/* with the clock: the traces no sweep has seen run for SHEPHERD_JIT_EVICT_IDLE frames (an area left without a handoff the host
++		 * hears of: its code simply stops running), or -- no running trace touched -- the old code the recompiles left */
++		if (sj_clock (frame, FALSE) > 0)
++			mode = SJ_EV_IDLE;
++		else if (sj_retired_l.bytes >= 32 * 1024)
++			mode = SJ_EV_DEAD;
++	}
++	if (mode >= 0 && frame < sj_ev_retry_after)
++		mode = -1;   /* (verify round: the last pass was refused its lists -- asked again after the back-off; nothing is served meanwhile) */
++	if (mode >= 0 && sj_thread_started) {
++		int o [SJ_EV_OUT_N];
++		sj_evict_pass (mode, o);
++		if (out)
++			memcpy (out, o, sizeof (o));
++		if (o [20]) {
++			/* (verify round) newlib refused the pass its lists: nothing was judged, so nothing is served -- the ladder's level stays
++			 * unserved, a pending area pass pending, a pressure request up -- and the pass is asked again after a back-off (a quarter of
++			 * the clock's period: memory is short, and each try is a world stop) */
++			sj_st.ev_retry++;
++			sj_ev_retry_after = frame + (sj_ev_clock > 0 ? MAX (sj_ev_clock / 4, 50) : 150);
++		} else if (!o [21]) {
++			sj_ev_last_frame = frame;
++			if (mode == SJ_EV_AREA) {
++				sj_area_pending = sj_area_next;
++				sj_area_frame = sj_area_next_frame;
++				sj_area_due = sj_area_next_due;
++				sj_area_next = 0;
++			} else if (mode == SJ_EV_PRESSURE) {
++				sj_pressure_req = 0;
++				/* (a pass that found next to nothing: the block holds running code -- not again before the clock has swept once more) */
++				if (o [3] + o [5] + o [7] < 16 * 1024)
++					sj_ev_press_after = frame + (sj_ev_clock > 0 ? sj_ev_clock : 600);
++			} else if (mode == SJ_EV_COLD)
++				sj_ev_level_served = level;
++		}
++	} else if (mode >= 0) {
++		/* (no compiler thread yet: no code -- the request is answered) */
++		if (mode == SJ_EV_AREA) {
++			sj_area_pending = sj_area_next;
++			sj_area_frame = sj_area_next_frame;
++			sj_area_due = sj_area_next_due;
++			sj_area_next = 0;
++		}
++		if (mode == SJ_EV_COLD)
++			sj_ev_level_served = level;
++		mode = -1;
++	}
++	if (clock_due) {
++		sj_clock (frame, TRUE);
++		sj_ev_arm_frame = frame;
++	}
++	return mode + 1;
++}
++
++/* the report's kit 15 parts ("; kit 15 evict ..." and "; kit 15 block ...": the host prints each on a J2 line of its own -- its log line
++ * holds 1,024 bytes): no lock, no allocation -- the host prints them at the END, at every checkpoint and at a FAIL END too */
++static int
++sj_evict_report (char *buf, int len, int n)
++{
++	if (n <= 0 || n >= len)
++		return n;
++	if (!sj_evict_on)
++		return n + g_snprintf (buf + n, (gulong) (len - n), "; kit 15 evict off (%s): the block only fills, as kit 14.4",
++			sj_ev_cfg_on ? "SHEPHERD_JIT9=0" : "the host did not ask: SHEPHERD_JIT_EVICT=0, or a host without kit 15");
++	n += g_snprintf (buf + n, (gulong) (len - n),
++		"; kit 15 evict ON (grace %d frames, clock %d, idle %d, poison %d, side data %s, handoff %d%s%s%s): passes %u (area %u, idle %u, pressure %u, cold %u, all %u, dead-only %u; "
++		"%u from inside the interpreter; %u met another pass, %u without their lists, asked again %u), handoffs %u, clock sweeps %u (%u first runs after one), "
++		"EVICTED %u traces (%llu KiB), dead code reclaimed %llu KiB (%u switched-off traces %llu KiB, recompiles' old code %llu KiB), "
++		"left alone: %u by an address in their code on a stack, %u by their trace's data on a stack, %u in the queue; "
++		"COMPILED AGAIN after an eviction %u, placed into holes %u (%llu KiB); a later life switched off %u (no 'N' written); compiled with no place %u",
++		sj_ev_grace, sj_ev_clock, sj_ev_idle, sj_ev_poison, sj_ev_side ? "freed" : "kept", sj_ev_handoff,
++		sj_ev_every ? "; TEST every" : "", sj_ev_deep ? "; TEST deep" : "", sj_ev_negctl ? "; NEGATIVE CONTROL" : "",
++		sj_st.ev_passes [0] + sj_st.ev_passes [1] + sj_st.ev_passes [2] + sj_st.ev_passes [3] + sj_st.ev_passes [4] + sj_st.ev_passes [5],
++		sj_st.ev_passes [SJ_EV_AREA], sj_st.ev_passes [SJ_EV_IDLE], sj_st.ev_passes [SJ_EV_PRESSURE], sj_st.ev_passes [SJ_EV_COLD], sj_st.ev_passes [SJ_EV_ALL], sj_st.ev_passes [SJ_EV_DEAD],
++		sj_st.ev_deep_passes, sj_st.ev_busy, sj_st.ev_lists_short, sj_st.ev_retry, sj_st.ev_handoffs, sj_st.ev_arms, sj_st.ev_touched,
++		sj_st.ev_unhooked, (unsigned long long) (sj_st.ev_unhooked_bytes / 1024),
++		(unsigned long long) ((sj_st.ev_dead_bytes + sj_st.ev_retired_bytes) / 1024), sj_st.ev_dead, (unsigned long long) (sj_st.ev_dead_bytes / 1024),
++		(unsigned long long) (sj_st.ev_retired_bytes / 1024),
++		sj_st.ev_held_code, sj_st.ev_held_data, sj_st.ev_held_queue,
++		sj_st.ev_republished, sj_st.ev_reused, (unsigned long long) (sj_st.ev_reused_bytes / 1024), sj_st.ev_relife_off, sj_st.ev_noplace);
++	if (n <= 0 || n >= len)
++		return n;
++	guint32 bump = sj_stage_base + sj_stage_used, largest = 0;
++	for (int i = 0; i < sj_free_l.n; i++)   /* (racy with the compiler thread: a report) */
++		if (sj_free_l.r [i].len > largest)
++			largest = sj_free_l.r [i].len;
++	guint32 idle = sj_free_l.bytes + sj_dirty_l.bytes + sj_retired_l.bytes;
++	return n + g_snprintf (buf + n, (gulong) (len - n),
++		"; kit 15 block: code in use %u KiB, high water %u of %u KiB (the most the bump pointer reached; now %u), free holes %u KiB in %d (largest %u KiB), to poison %u KiB, old code waiting for a pass %u KiB; "
++		"no room at a request %u (the entry point counted on: none switched off for a full block); side data given back %llu KiB; "
++		"poison windows %u (%u failed), ranges lost %u (%llu B); stops %.1f ms in all (longest %.1f), passes %.1f ms in all (longest %.1f), "
++		"%llu stack words; %u heartbeats; running traces left compiled by the last pass %u; "
++		"arming sweeps %.1f ms in all (longest %.1f), the last armed %u running + %u monitored (%llu monitored in all), left %u in another wrapper's hands (%llu KiB)",
++		(bump > idle ? bump - idle : 0) / 1024, MAX (sj_st.ev_bump_max, bump) / 1024, sj_block_size / 1024, bump / 1024, sj_free_l.bytes / 1024, sj_free_l.n, largest / 1024,
++		sj_dirty_l.bytes / 1024, sj_retired_l.bytes / 1024, sj_st.ev_full_wait, (unsigned long long) (sj_st.ev_side_freed / 1024),
++		sj_st.ev_poison_windows, sj_st.ev_poison_failed, sj_st.ev_lost_ranges, (unsigned long long) sj_st.ev_lost_bytes,
++		sj_st.ev_stop_us / 1000.0, sj_st.ev_stop_max_us / 1000.0, sj_st.ev_us / 1000.0, sj_st.ev_max_us / 1000.0,
++		(unsigned long long) sj_st.ev_words, sj_st.ev_beats, sj_st.ev_live_left,
++		sj_st.ev_arm_us / 1000.0, sj_st.ev_arm_max_us / 1000.0, sj_st.ev_arm_live, sj_st.ev_arm_mon, (unsigned long long) sj_st.ev_arm_mon_sum,
++		sj_st.ev_arm_other, (unsigned long long) (sj_st.ev_arm_other_bytes / 1024));
++}
++
+ /* ------------------------------------------------------------------ monitoring: compile only the loops that pay off */
+ static ptrdiff_t
+ sj_monitor (InterpFrame *frame, unsigned char *locals, SjTrace *t, ThreadContext *context)
+@@ -2151,6 +3254,7 @@
+ 	r &= ~(ptrdiff_t) 1;
+ 	if (G_UNLIKELY (!t->x))
+ 		return r;   /* (SHEPHERD_JIT9=0: kit #8's traces never leave odd -- defensive) */
++	sj_deep_tick ();   /* (kit 15, test only: an eviction pass with this trace in the middle of its slow exit -- t is on this stack: it stays) */
+ 	if (context->has_resume_state) {
+ 		t->x->call_stops++;
+ 		sj_st.call_stops++;
+@@ -2297,7 +3401,7 @@
+ 		 * Before the compiler thread exists (nothing queued yet) it runs here, as it did; with no compiler thread at all nothing compiles. */
+ 		if (sj_thread_started) {
+ 			mono_atomic_inc_i32 (&sj_decay_pending);
+-			mono_os_sem_post (&sj_sem);
++			sj_wake_compiler ();
+ 		} else if (!sj_thread_failed)
+ 			sj_decay_walk (1);
+ 	}
+@@ -2363,6 +3467,7 @@
+ 			n += g_snprintf (buf + n, (gulong) (len - n), "; kit 14.4 side data %s (SHEPHERD_K144_JIT_LEAN=%d): %u seeds in %u chunks, %u traces, %llu KiB asked of the C heap (names %s, tables every %d s)",
+ 				sj_lean ? "lean" : "as kit 14.3", sj_lean, sj_st.entry_points [0] + sj_st.entry_points [1] + sj_st.entry_points [2], sj_st.seed_chunks, sj_st.bodies,
+ 				(unsigned long long) (sj_st.side_bytes / 1024), sj_keep_names ? "kept" : "not kept", sj_table_s);
++		n = sj_evict_report (buf, len, n);   /* kit 15 */
+ 	}
+ 	return n;
+ }
+@@ -2407,7 +3512,7 @@
+ 	char path [512];
+ 	char *d = g_getenv ("SHEPHERD_LOG_DIR");
+ 	const char *dir = d ? (d [0] == '/' ? d + 1 : d) : "ux0:data/shepherd/runtime/logs";
+-	char line [2048];
++	char line [4096];   /* (kit 15: the report grew a part) */
+ 	mono_shepjit_report (line, sizeof (line));
+ 	GString *g = g_string_new (NULL);
+ 	g_string_append_printf (g, "# %s\n", line);
+--- a/src/mono/mono/mini/interp/shepjit.h
++++ b/src/mono/mono/mini/interp/shepjit.h
+@@ -62,7 +62,8 @@
+ 	volatile gint32 state;
+ 	gint32 threshold;            /* hits before it is queued: SHEPHERD_JIT_THRESHOLD, or 1 for a trace the learning cache says is hot */
+ 	gint32 il_offset;            /* the entry point's basic block (IL offset: stable across runtime builds, unlike IR offsets) */
+-	guint16 kind, pad;
++	guint16 kind;
++	guint16 evictions;           /* kit 15: times this entry point's compiled code was evicted (saturates; was padding) */
+ };
+ 
+ /* kit #9: the per-trace data kit #9 adds (SjTrace.x) */
+@@ -91,6 +92,12 @@
+ 	guint64 runs, slots_run;     /* SHEPHERD_JIT_COUNT=1 only (a measurement mode): runs and IR slots advanced */
+ 	guint32 end_runs;            /* SHEPHERD_JIT_COUNT=1: runs that reached the trace's last instruction's exit */
+ 	guint64 win_runs, win_slots; /* SHEPHERD_JIT_COUNT=1: the same inside the counted frame window */
++	/* KIT 15 (vita/notes/kit15-evict.md; vita/patches/k15-evict.patch): eviction */
++	guint16 pub_bytes;           /* the size of the PUBLISHED code (t->code) in the block: what an eviction gives back */
++	guint16 pend_bytes;          /* the size of the staged code (pending_code) */
++	gint32 arm_frame;            /* the frame of the clock sweep that armed this trace (fn = sj_touch) and has not seen it run since */
++	SjFn arm_fn;                 /* (verify round) the fn that sweep replaced with sj_touch -- the code, a wrapper or the monitor: what the first run puts back */
++	guint8 evmark;               /* an eviction pass's mark: the trace sits in the compiler's queue (world stopped; cleared by the pass) */
+ };
+ 
+ 
+@@ -111,6 +118,34 @@
+ 	struct SjTraceK9 *x;
+ };
+ 
++/* KIT 15 (vita/notes/kit15-evict.md; vita/patches/k15-evict.patch): JIT EVICTION. A trace's code is reached only through its entry
++ * point's seed (seed->fn, read by MINT_SJ_ENTER) and through the tier's own wrappers (t->code); no vtable / IMT slot, delegate, inline
++ * cache or other trace ever holds an address in the block. To evict a trace the tier stops the world (every managed thread at a safepoint
++ * or in a native call: none is between loading seed->fn and calling it, none inside a trace's own code -- a trace never polls), reads
++ * every thread's C stack and saved registers conservatively and leaves alone any trace whose code range (a FRAMED trace's return address
++ * while its callee runs or waits) or whose SjTrace / SjTraceK9 (a wrapper, the slow exit or the recording walker still working on it)
++ * appears there; every other chosen trace is unhooked -- seed->fn = sj_skip, the opcode back to MINT_SJ_ENTRY, the state COUNTING, the
++ * hit count 0 -- and (SHEPHERD_JIT_EVICT_SIDE) its side data freed, so the entry point is exactly as the transform left it. The code
++ * range is poisoned by the compiler thread (the thread that owns the VM domain) and only then handed out again; a later compile is placed
++ * into such a hole (its BLs to the veneer re-aimed) before the bump pointer moves. Which entry points are compiled and when changes;
++ * what they compute never does. The switches come from the host (vita/shepherd/k15_evict.inc.c), which also decides nothing: the policy
++ * (the area handoff's grace, the clock and its idle rule, the pressure pass, the memory ladder's step) is here. */
++#define SJ_EV_OUT_N 24
++enum { SJ_EV_DEAD = 0, SJ_EV_ALL, SJ_EV_AREA, SJ_EV_PRESSURE, SJ_EV_COLD, SJ_EV_IDLE, SJ_EV_MODES };
++#define SJ_EV_CFG_N 14
++/* cfg: [0] on, [1] poison, [2] grace (frames after a handoff), [3] clock (frames between arming sweeps), [4] TEST every (frames: evict
++ * all), [5] handoff (0 none, 1 the area policy, 2 TEST evict all at every handoff), [6] TEST deep (a pass from inside the interpreter at
++ * every n-th queue / slow exit), [7] NEGATIVE CONTROL (the stacks are not read: must fail), [8] side data freed, [9] hits before an evicted
++ * entry point is queued again (0 = SHEPHERD_JIT_THRESHOLD), [10] low room (KiB: the pressure pass), [11] its target (KiB), [12] the memory
++ * ladder's level that drops every cold trace (0 = never), [13] idle (frames a trace has not run before the clock drops it; 0 = never) */
++MONO_API void mono_shepjit_evict_config (const int *cfg, int n);
++/* the host's heartbeat (after mono_shepjit_frame): at most one pass; returns the pass's mode + 1 (0 = none), out [SJ_EV_OUT_N] its numbers */
++MONO_API int mono_shepjit_evict_beat (int frame, int ladder_level, int *out);
++/* a scene load starts (an area handoff): arms the clock for the area policy; returns a pass's mode + 1 when one ran now (handoff 2) */
++MONO_API int mono_shepjit_evict_area (int frame, int *out);
++/* one pass now (tests; the card code store drops an area's blob through it) */
++MONO_API int mono_shepjit_evict_now (int mode, int *out);
++
+ /* SHEPHERD_JIT mode: 0 off, 1 on, 2 lockstep */
+ extern int mono_shepjit_mode;
+ extern gint32 mono_shepjit_threshold;

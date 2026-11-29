@@ -50,6 +50,47 @@ public static class IcallManifest
         return rows;
     }
 
+    /// <summary>Kit 14.4 mem (row b's find; vita/notes/kit14-4-mem.md): <see cref="ContentHash"/> of a file read in 256 KiB pieces into one
+    /// buffer -- the same words in the same order (each piece's whole words, a piece's last 1-3 bytes carried to the next), the tail bytes and
+    /// the length words as ContentHash adds them, so the same value -- without the whole file in one array: a multi-megabyte manifest read
+    /// whole only to hash it was found alive long after, with no heap object holding it (VLX, SHEPHERD_K144_REFS: a stale stack root).
+    /// Verify round: the piece buffer is native memory (Marshal.AllocHGlobal, freed before the return), not a managed array: a 256 KiB
+    /// byte[] is itself a large object that the same stale-root mechanism could keep for the session. SHEPHERD_K144_JSONHASH=0: the whole
+    /// file read into one array (kit 14.3).</summary>
+    public static unsafe ulong ContentHashFile(string path, out long length)
+    {
+        const int Piece = 256 * 1024;
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
+        IntPtr mem = System.Runtime.InteropServices.Marshal.AllocHGlobal(Piece);
+        try
+        {
+            var buf = new Span<byte>((void*)mem, Piece); var f = Fnv64.Start; long done = 0; int carry = 0;
+            while (true)
+            {
+                int n = fs.Read(buf[carry..]);
+                if (n <= 0) break;
+                done += n;
+                int have = carry + n, w = have & ~3;
+                if (BitConverter.IsLittleEndian) f.Words(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(buf[..w]));
+                else for (int i = 0; i < w; i += 4) f.Word(BinaryPrimitives.ReadUInt32LittleEndian(buf[i..]));
+                carry = have - w;
+                if (carry > 0) buf.Slice(w, carry).CopyTo(buf);
+                PieceDone?.Invoke();   // kit 15 boot: a place the engine's boot may stop between two pieces (null: nothing)
+            }
+            for (int i = 0; i < carry; i++) f.Word(buf[i]);
+            f.Word((uint)done, (uint)((ulong)done >> 32));
+            length = done;
+            return f.Value;
+        }
+        finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(mem); }
+    }
+    /// <summary>Kit 15 boot (the engine's Runtime/K15Boot.cs): called after each piece <see cref="ContentHashFile"/> hashed; null (the tools, every start
+    /// without the row) = nothing.</summary>
+    public static Action PieceDone;
+    /// <summary>Kit 14.4 mem: SHEPHERD_K144_JSONHASH (env file; blanks around the value ignored): unset = <see cref="ContentHashFile"/>, 0 = the
+    /// whole file in one array (kit 14.3).</summary>
+    public static readonly bool HashInPieces = (Environment.GetEnvironmentVariable("SHEPHERD_K144_JSONHASH") ?? "").Trim() != "0";
+
     /// <summary>The json's content hash: FNV-1a 64 over 32-bit little-endian words (4-byte steps: a quarter of a byte-wise FNV's work, and
     /// only aligned 32-bit loads, which the Vita's A9 does unaligned or not), the tail bytes one by one, then the length. Computed with
     /// 32-bit arithmetic only (<see cref="Fnv64"/>, kit #5): the same value as the 64-bit formula.</summary>

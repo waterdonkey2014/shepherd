@@ -110,7 +110,7 @@ public static partial class SceneRenderer
     internal static int K13UiPhase;
     static void DrawOverlayCanvasesFast()
     {
-        if (K13UiPhase != 2) { _uiPass++; _uiHits = _uiMisses = _uiMoves = 0; }
+        if (K13UiPhase != 2) { _uiPass++; _uiHits = _uiMisses = _uiMoves = 0; _k142Patches = 0; }
         if (K12Ui.Any) K12Ui.BeginUiPass();   // kit #12 menusa (no switch on: no call)
         // the reference's roots: the same filters and the same stable order (OrderBy on sortingOrder), without the LINQ pipeline
         var roots = _uiRoots;
@@ -145,7 +145,7 @@ public static partial class SceneRenderer
         UiNoClip();
         if (_k12Rp != null) { var rp = _k12Rp; _k12Rp = null; _k12Key = null; rp.K12UiEnd(); }
         if (K12Stencil.Active) K12StencilEnd();   // kit #12 boot: the stencil test off after the UI pass
-        LastUiHits = _uiHits; LastUiMisses = _uiMisses; LastUiMoves = _uiMoves;
+        LastUiHits = _uiHits; LastUiMisses = _uiMisses; LastUiMoves = _uiMoves; LastK142Patches = _k142Patches;
         if (K12Ui.Any) K12Ui.EndUiPass();
         if (K13UiPhase != 1) SweepGeoms();
     }
@@ -251,6 +251,7 @@ public static partial class SceneRenderer
         if (mat != null && mat.UiHasColor) { var mcol = mat.UiColor; tint.r *= mcol.r; tint.g *= mcol.g; tint.b *= mcol.b; tint.a *= mcol.a; }   // tint * _Color, component-wise
         if (tint.a <= 0.001f) return;
         var m = M.Mul(UiCs(), cr.Go.Transform.LocalToWorld);   // root = _uiRoot = RenderIcalls.RootCanvasOf(cr.Go), never null here
+        if (Runtime.K15Quote.Of(cr) is var qz && qz != 1f) Runtime.K15Quote.Apply(ref m, qz, G.W, G.H);   // kit 15 fixes: the loading quotes' zoom (1: no change; the block's matrix key sees it)
         var sh = mat == null ? _uiDefSh ??= ShaderOf("UI/Default") : (ShaderInfo)(mat.UiSh ??= ShaderOf(mat.ShaderName));
         uint blend = sh.BlendUi;
         var fx = ShaderPolicy.Ui(mat, out var fb);
@@ -286,6 +287,18 @@ public static partial class SceneRenderer
         bool premul = blend == BLENDMODE_BLEND_PREMULTIPLIED;
         var ramp = sh.Ramp ? RampOf(mat) : null;
         bool rp = ramp != null; var tan = cr.Tan; var looks = rp ? DerivedRender.Looks : null;   // (fid1-fixup round 2: the ramp rule is owner-local, a pure function of the vertex, uv and tangent: cacheable)
+        if (rp && DerivedRender.RampLooks is { } rl)
+        {   // kit 14.1 looks (SHEPHERD_K141_BACKDROP=1; off: null): the panel's vertices before the ramp rule (the reference loop's expressions) to the
+            // provider's program; declined = the block path below, unchanged (it applies the ramp rule)
+            var rv = Verts(pos.Length);
+            for (int i = 0; i < pos.Length; i++)
+            {
+                var p = pos[i];
+                float wx = m.m00 * p.x + m.m01 * p.y + m.m02 * p.z + m.m03, wy = m.m10 * p.x + m.m11 * p.y + m.m12 * p.z + m.m13;
+                Vertex(ref rv[i], wx, gh - wy, col, uv, i, tint, premul);
+            }
+            if (K141Ramp(rl, mat, rv, pos.Length, idx, idx.Length, false, uv, tan, ramp)) return;
+        }
         var e = cr.UiGeom;
         bool same = e != null && ReferenceEquals(e.Pos, pos) && ReferenceEquals(e.Idx, idx) && ReferenceEquals(e.Col, col) && ReferenceEquals(e.Uv, uv)
             && e.Ramp == rp && (!rp || ReferenceEquals(e.Tan, tan)) && e.Premul == premul && Same(e.Gh, gh)
@@ -329,6 +342,18 @@ public static partial class SceneRenderer
             if (sh.Custom && SubmitUiCustomIdx(mat, bv, n0, e.I, e.Ni, tex, blend)) return;   // kit #11 gpu2 (opt-in)
             _k12Key = _k12Rp != null ? bv : null;   // (kit #12 UIREPLAY: the block, written this frame)
             SubmitIdx(bv, n0, e.I, e.Ni, tex, blend, sh.Sdf);   // (ramp ?? tex: no ramp here)
+            _k12Key = null; return;
+        }
+        // kit 14.2 menu (K142Menu.UiMove): every input but the matrix and / or the colours the same as the block's build -- the block's
+        // positions (and colours) written again in place with the build loop's own expressions; uvs, indices and the block stay
+        if (K142Menu.UiMove && !same && !rp && e != null && e.Built && ReferenceEquals(e.Pos, pos) && ReferenceEquals(e.Idx, idx) && ReferenceEquals(e.Uv, uv)
+            && !e.Ramp && e.Premul == premul && Same(e.Gh, gh) && e.V.Length >= pos.Length)
+        {
+            K142Patch(e, pos, col, uv, m, tint, gh, premul);
+            _uiMisses++; e.Pass = _uiPass;
+            if (sh.Custom && SubmitUiCustomIdx(mat, e.V, pos.Length, e.I, e.Ni, tex, blend)) return;
+            _k12Key = _k12Rp != null ? e.V : null;   // (kit #12 UIREPLAY: the block, written this frame)
+            SubmitIdx(e.V, pos.Length, e.I, e.Ni, tex, blend, sh.Sdf);   // (ramp ?? tex: no ramp here)
             _k12Key = null; return;
         }
         _uiMisses++;
@@ -454,6 +479,75 @@ public static partial class SceneRenderer
         if (!ok) { K12Ui.ColDiff++; if (K12Ui.ColDiff <= 20) Log.Warn($"[k12ui] colour patch check: block of {nv} vertices differs from its full build (frame {Runtime.Time.FrameCount})"); }
     }
     static Vertex[] _k12Scratch = new Vertex[64];
+
+    /// <summary>Kit 14.2 menu (K142Menu.UiMove): the block's inputs differ from its build only in the matrix and / or the colours. The positions are
+    /// written again when any matrix entry the build reads changed, the colours when the tint or the colour array changed, each with the inline
+    /// build loop's own expressions (FpsCfg.InlineVertex) on the same float32 values, so the block is byte for byte what a rebuild would write; the
+    /// partial sums of a moved block (kit #6 UiTranslate) are written with the positions, so a later translation-only move stays exact. Then the
+    /// block records its new inputs. SHEPHERD_K142_UICHECK=1: the whole build into a scratch block, compared.</summary>
+    static unsafe void K142Patch(UiGeom e, Vector3[] pos, Color32[] col, Vector4[] uv, in Matrix4x4 m, Color tint, float gh, bool premul)
+    {
+        int nv = pos.Length; var v = e.V;
+        bool mx = !(Same(e.M00, m.m00) && Same(e.M01, m.m01) && Same(e.M02, m.m02) && Same(e.M03, m.m03) && Same(e.M10, m.m10) && Same(e.M11, m.m11) && Same(e.M12, m.m12) && Same(e.M13, m.m13));
+        bool cx = !(ReferenceEquals(e.Col, col) && Same(e.TR, tint.r) && Same(e.TG, tint.g) && Same(e.TB, tint.b) && Same(e.TA, tint.a));
+#if !SHEPHERD_EBOOT
+        if (K142Menu.NegCtl == "uimove") { mx = false; cx = false; }   // (Mac test: the patch writes nothing -- the stale block is drawn: the pictures must differ)
+#endif
+        if (mx)
+        {
+            float[] sxs = e.SxOk && e.Sx != null && e.Sx.Length >= nv ? e.Sx : null, sys = sxs != null ? e.Sy : null;
+            for (int i = 0; i < nv; i++)
+            {
+                var p = pos[i];
+                float wx = m.m00 * p.x + m.m01 * p.y + m.m02 * p.z + m.m03, wy = m.m10 * p.x + m.m11 * p.y + m.m12 * p.z + m.m13;
+                if (sxs != null) { sxs[i] = m.m00 * p.x + m.m01 * p.y + m.m02 * p.z; sys[i] = m.m10 * p.x + m.m11 * p.y + m.m12 * p.z; }
+                ref var d = ref v[i]; d.position.x = wx; d.position.y = gh - wy;
+            }
+            e.M00 = m.m00; e.M01 = m.m01; e.M02 = m.m02; e.M03 = m.m03; e.M10 = m.m10; e.M11 = m.m11; e.M12 = m.m12; e.M13 = m.m13;
+        }
+        if (cx)
+        {
+            var b2f = B2F; float tr = tint.r, tg = tint.g, tb = tint.b, ta = tint.a;
+            for (int i = 0; i < nv; i++)
+            {
+                ref var d = ref v[i];
+                float kr, kg, kb, ka;
+                if (col != null && i < col.Length) { var k = col[i]; kr = b2f[k.r]; kg = b2f[k.g]; kb = b2f[k.b]; ka = b2f[k.a]; }   // = (float)(int)k.x / 255f
+                else { kr = 1f; kg = 1f; kb = 1f; ka = 1f; }
+                kr *= tr; kg *= tg; kb *= tb; ka *= ta;
+                if (premul) { kr *= ka; kg *= ka; kb *= ka; }
+                d.color.r = kr; d.color.g = kg; d.color.b = kb; d.color.a = ka;
+            }
+            e.Col = col; e.TR = tr; e.TG = tg; e.TB = tb; e.TA = ta;
+        }
+        K142Menu.UiPatches++; K142Menu.UiPatchVerts += nv; _k142Patches++;
+#if !SHEPHERD_EBOOT
+        if (K142Menu.UiCheck) K142PatchCheck(e, pos, col, uv, gh, premul);   // (Mac tests only: the check's code is not in the eboots)
+    }
+    static unsafe void K142PatchCheck(UiGeom e, Vector3[] pos, Color32[] col, Vector4[] uv, float gh, bool premul)
+    {
+        int nv = pos.Length; var v = e.V;
+        if (_k12Scratch.Length < nv) _k12Scratch = new Vertex[Math.Max(nv, _k12Scratch.Length * 2)];
+        var s = _k12Scratch; var bf = B2F; float r0 = e.TR, g0 = e.TG, b0 = e.TB, a0 = e.TA;
+        for (int i = 0; i < nv; i++)
+        {
+            var p = pos[i];
+            float wx = e.M00 * p.x + e.M01 * p.y + e.M02 * p.z + e.M03, wy = e.M10 * p.x + e.M11 * p.y + e.M12 * p.z + e.M13;
+            ref var d = ref s[i];
+            float kr, kg, kb, ka;
+            if (col != null && i < col.Length) { var k = col[i]; kr = bf[k.r]; kg = bf[k.g]; kb = bf[k.b]; ka = bf[k.a]; }
+            else { kr = 1f; kg = 1f; kb = 1f; ka = 1f; }
+            kr *= r0; kg *= g0; kb *= b0; ka *= a0;
+            if (premul) { kr *= ka; kg *= ka; kb *= ka; }
+            d.position.x = wx; d.position.y = gh - wy; d.color.r = kr; d.color.g = kg; d.color.b = kb; d.color.a = ka;
+            if (uv != null && i < uv.Length) { var u = uv[i]; d.tex_coord.x = u.x; d.tex_coord.y = 1f - u.y; } else { d.tex_coord.x = 0f; d.tex_coord.y = 1f - 0f; }
+        }
+        K142Menu.UiChecked++;
+        bool ok; fixed (Vertex* pa = v, pb = s) ok = K12Ui.SameWords((uint*)pa, (uint*)pb, nv * 8);
+        if (!ok) { K142Menu.UiCheckDiff++; if (K142Menu.UiCheckDiff <= 20) Log.Warn($"[k142] UI patch check: a block of {nv} vertices differs from its full build (frame {Runtime.Time.FrameCount})"); }
+#endif
+    }
+    internal static int _k142Patches, LastK142Patches;
     /// <summary>Kit #12 menusa (UIREPLAY): the backend's recording during the fast UI pass (null otherwise), and the key of the draw being
     /// submitted (the block's vertex array when the block is reused unchanged; null for anything else).</summary>
     internal static IK12UiReplay _k12Rp; internal static object _k12Key; internal static bool _k12Hit;

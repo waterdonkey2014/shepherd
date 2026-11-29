@@ -14,7 +14,11 @@ void plat_log_open(void)
 	const char *d = getenv("GLTEST_OUT");
 	if (!d || !*d) d = "/tmp/shepherd-gltest-mac";
 	mkdir(d, 0755);
+#ifdef GLTEST_BLENDPROBE
+	snprintf(g_path, sizeof g_path, "%s/gpu-blend.txt", d);
+#else
 	snprintf(g_path, sizeof g_path, "%s/gltest.txt", d);
+#endif
 	FILE *f = fopen(g_path, "w");
 	if (f) fclose(f);
 }

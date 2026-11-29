@@ -24,7 +24,8 @@ case $APP in
          if [[ -d $W/bcl-ilz ]]; then
            stale=(); for f in "$W"/bcl-ilz/*.dll(N); do [[ -f $W/bcl/${f:t} && ! $W/bcl/${f:t} -nt $f ]] || stale+=(${f:t}); done
            if (( ${#stale} )); then echo "stage.sh: $W/bcl-ilz is not this build's (${#stale} form(s) older than / without their bcl/ original, e.g. ${stale[1]}): app0/managed-ilz NOT staged"
-           else mkdir -p "$R/app0/managed-ilz"; cp "$W"/bcl-ilz/*.dll "$R/app0/managed-ilz/"; fi
+           else mkdir -p "$R/app0/managed-ilz"; cp "$W"/bcl-ilz/*.dll "$R/app0/managed-ilz/"
+                [[ -f $W/bcl-ilz/VERIFIED.tsv ]] && cp "$W/bcl-ilz/VERIFIED.tsv" "$R/app0/managed-ilz/"; fi   # kit 14.4 boot (c): the build's record, as the VPK packs it
          fi
          # kit #8: a launcher build's engine module (the launcher's loader stand-in checks the file is there, as the device's would)
          [[ -f $W/obj/shepherd.suprx ]] && { mkdir -p "$R/app0/module"; cp "$W/obj/shepherd.suprx" "$R/app0/module/"; }

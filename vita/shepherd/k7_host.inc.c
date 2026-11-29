@@ -49,6 +49,10 @@ static int g_clock_set;                                /* 1 = clocks_start chang
 static int g_clock_target [4] = { 444, 222, 222, 166 };   /* kit #7: what the app keeps the clocks at (a higher launch clock is kept) */
 static int g_clock_base_arm = 444;                     /* kit #7: the app's normal ARM clock -- 444, or a higher launch clock (CPU Speed "444") */
 static int g_k7_clk = 1, g_k7_profile = 1;
+/* kit 14.2 (logic): the measured clock logged EVERY 5 s (the watchdog's own measurement, which kit #7 only logged when it settled on another
+ * clock step), so a walk shows the clock it really ran at (kit 14 P1: ~500 measured at start while the system reported 444, then nothing).
+ * GL apps with SHEPHERD_K7_CLK on; SHEPHERD_K142_CLKLOG=0: kit 14.1's lines exactly. */
+static int g_k142_clk = 1;
 #ifdef SHEPHERD_GL
 static int g_k7_susp = 1;
 static int g_k9_susp_rtc = 1;   /* kit #9 (device track): the P3 watch also reads the RTC (SHEPHERD_K9_SUSP_RTC=0: kit #8) */
@@ -69,6 +73,7 @@ static int k9_state_bits (void)
 static void k7_config (void)
 {
 	g_k7_clk = !k7_off ("SHEPHERD_K7_CLK");
+	g_k142_clk = g_k7_clk && !k7_off ("SHEPHERD_K142_CLKLOG");   /* kit 14.2 logic: the 5 s clock line (needs kit #7's measurement) */
 	g_k7_profile = !k7_off ("SHEPHERD_K7_PROFILE");
 #ifdef SHEPHERD_GL
 	/* (kit #7 integration review: the strict original switch -- Runtime/StrictOriginal.cs, which puts SHEPHERD_K7_SUSPEND=0 among the PC
@@ -104,8 +109,9 @@ static unsigned __attribute__ ((noinline)) k7_spin (unsigned n)
 #endif
 }
 /* MHz = cycles per microsecond: 4096 passes x 64 dependent adds = 262,144 cycles (~0.5 ms at 500 MHz, ~0.6 ms at 444), best of 4 runs
- * (an interrupt or a preemption only ever adds time). 0 = no measurement. */
-static int k7_measure_mhz (void)
+ * (an interrupt or a preemption only ever adds time). 0 = no measurement. Kit 14.2 (logic): runs != NULL also gets each run's own MHz
+ * (0 = a run the clock did not time) -- the same four runs and the same best, for the 5 s clock line below. */
+static int k7_measure_mhz_runs (int runs [4])
 {
 	const unsigned n = 4096;
 	SceUInt64 best = ~0ull;
@@ -113,11 +119,14 @@ static int k7_measure_mhz (void)
 		SceUInt64 t0 = sceKernelGetProcessTimeWide ();
 		k7_spin (n);
 		SceUInt64 dt = sceKernelGetProcessTimeWide () - t0;
+		if (runs)
+			runs [r] = dt ? (int) ((64ull * n + dt / 2) / dt) : 0;
 		if (dt && dt < best)
 			best = dt;
 	}
 	return best == ~0ull ? 0 : (int) ((64ull * n + best / 2) / best);
 }
+static int k7_measure_mhz (void) { return k7_measure_mhz_runs (NULL); }
 /* the Vita clock step a measurement is (-8 % .. +6 %: the loop's branch makes it ~1-2 % low), or 0 */
 static int k7_clk_step (int mhz)
 {
@@ -131,6 +140,54 @@ static int k7_clk_step (int mhz)
 static pthread_mutex_t g_clk_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_clk_seen [4] = { -1, -1, -1, -1 };   /* the clocks as last logged (the app's own sets, the watchdog, the readout) */
 static int g_clk_meas, g_clk_meas_step, g_clk_meas_pend;
+/* kit 14.2 (logic): one CLK line per watchdog pass (every 5 s, the power thread on its worker core: the four ARM cores share one clock) --
+ * in the host log only, never read back:
+ * the best of the four timed runs, the clock step it is, each run (a spread = a preempted run: only the best counts), the system's report,
+ * and the engine's frame at its last heartbeat (P line, every 50 frames). The run's summary at the end: how many readings fell on each step.
+ * Review fix (kit 14.2 logic v2): the line is the WATCHDOG's own, as STALL? is: it is no activity (log_line_ex activity 0 -- otherwise the
+ * STALL? hang detector, which fires after 120 s with nothing but the watchdog logging, and its black-box dump could never fire again: DEVICE
+ * kit 14.1 STEP 2 logged one during a 284 s load), and it stays out of the black box's 48-line host-line ring (SHP_LOG_NORING: four minutes
+ * of CLK lines would push out the rare host lines that explain a crash, and each would make the 5 s blackbox-live.txt rewrite run in load
+ * frames where nothing else arrives). The counters and the line are under g_k142_mu, and the end summary closes the series: no CLK line
+ * after it (the END block stays the host log's tail) and its count is the lines printed. Its cost: one ~200-byte append to the host log
+ * every 5 s from the power thread, under the host's log lock (a main-thread log line made during that append waits for it). */
+static pthread_mutex_t g_k142_mu = PTHREAD_MUTEX_INITIALIZER;   /* (lock order: g_k142_mu, then the log lock; nothing takes them the other way) */
+static int g_k142_n, g_k142_lo, g_k142_hi, g_k142_on444, g_k142_on500, g_k142_other, g_k142_done;
+static void k142_clk_line (int best, int step, const int runs [4], const int c [4])
+{
+	char line [320];
+	pthread_mutex_lock (&g_k142_mu);
+	if (g_k142_done) {   /* (after the end summary: the series is closed) */
+		pthread_mutex_unlock (&g_k142_mu);
+		return;
+	}
+	if (!g_k142_n || best < g_k142_lo)
+		g_k142_lo = best;
+	if (best > g_k142_hi)
+		g_k142_hi = best;
+	g_k142_n++;
+	if (step == 444)
+		g_k142_on444++;
+	else if (step == 500)
+		g_k142_on500++;
+	else
+		g_k142_other++;
+	snprintf (line, sizeof line, "CLK at %.1f s (engine frame ~%d): measured ~%d MHz (%d timed, best of %d / %d / %d / %d); the system reports arm %d bus %d gpu %d xbar %d MHz",
+		  wall_s (), g_last_frame, step ? step : best, best, runs [0], runs [1], runs [2], runs [3], c [0], c [1], c [2], c [3]);
+	log_line_ex (line, SHP_LOG_NORING);   /* the watchdog's own line: no activity (0), not in the black box's ring */
+	pthread_mutex_unlock (&g_k142_mu);
+}
+static void k142_clk_end (void)
+{
+	if (!g_k142_clk)
+		return;
+	pthread_mutex_lock (&g_k142_mu);
+	g_k142_done = 1;
+	if (g_k142_n)
+		LOG ("CLK every 5 s, the whole run: %d readings, %d to %d MHz timed; on the 444 step %d, on the 500 step %d, on neither %d (kit 14.2: SHEPHERD_K142_CLKLOG=0 = none)",
+		     g_k142_n, g_k142_lo, g_k142_hi, g_k142_on444, g_k142_on500, g_k142_other);
+	pthread_mutex_unlock (&g_k142_mu);
+}
 static void k7_clk_read (int c [4])
 {
 	c [0] = scePowerGetArmClockFrequency ();
@@ -156,6 +213,8 @@ static void k7_clk_measured_line (const char *when, int reported)
 	LOG ("CLK measured %s: ~%d MHz (%d MHz timed: 64 dependent adds per pass = 64 cycles on the Cortex-A9; the system reports arm %d MHz)%s", when,
 	     s ? s : m, m, reported, !s ? " -- not one of the Vita's clock steps (under vlx this figure is the Mac's, meaningless)"
 	     : s != reported ? " -- they DIFFER: the clock was set outside scePower (e.g. by PSVshell), or the report is stale" : "");
+	if (!strcmp (when, "at the end"))
+		k142_clk_end ();   /* kit 14.2 logic: the 5 s lines' summary (host.c's one "at the end" call) */
 }
 static void k7_clk_start (void)
 {
@@ -179,8 +238,11 @@ static void k7_clk_watch (void)
 	if (changed && was [0] >= 0)
 		LOG ("CLK change at %.1f s, seen by the watchdog (not made by the app: a plugin such as PSVshell, or the system): arm %d -> %d, bus %d -> %d, "
 		     "gpu %d -> %d, xbar %d -> %d MHz (the app keeps it)", wall_s (), was [0], c [0], was [1], c [1], was [2], c [2], was [3], c [3]);
-	int m = k7_measure_mhz (), s = k7_clk_step (m);
+	int runs [4];
+	int m = k7_measure_mhz_runs (g_k142_clk ? runs : NULL), s = k7_clk_step (m);
 	g_clk_meas = m;
+	if (g_k142_clk)
+		k142_clk_line (m, s, runs, c);
 	if (s && s != g_clk_meas_step) {
 		if (s == g_clk_meas_pend) {   /* two readings in a row: settled */
 			LOG ("CLK measured at %.1f s: the ARM cores now run at ~%d MHz (was ~%d; %d MHz timed) while the system reports arm %d MHz%s", wall_s (), s,

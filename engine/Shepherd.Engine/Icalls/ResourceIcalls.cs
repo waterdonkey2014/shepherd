@@ -72,6 +72,7 @@ static class ResourceIcalls
     [Icall("UnityEngine.Resources::UnloadUnusedAssets")] static object UnloadUnused(object[] a)
     {
         Runtime.BlackFrameGc.OnUnloadUnusedAssets();   // kit #4 M1: Unity's full collection, when the screen is covered (SHEPHERD_BLACK_GC)
+        if (Runtime.K9Gc.JitNote) Diag.VitaHost.K15Scene("UnloadUnusedAssets");   // kit 15 evict: the game's own "an area is left" call = an area handoff for the JIT's eviction (a JIT app only)
         return AsyncOps.Create<AsyncOperation>(poll: () => true);
     }
     [Icall("UnityEngine.Resources::UnloadAssetImplResourceManager")] static object UnloadRM(object[] a) => null;

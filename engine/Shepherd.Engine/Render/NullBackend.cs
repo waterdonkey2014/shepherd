@@ -11,7 +11,7 @@ namespace Shepherd.Engine.Render;
 /// only from SHEPHERD_PAD / SHEPHERD_PAD_FILE. Headless only. SHEPHERD_NULL_DXT=0 refuses DXT (RGBA8 decode path, like GL without
 /// SHEPHERD_GL_DXT).</summary>
 [ProfileOnly]
-public sealed class NullBackend : IRenderBackend, ICompressedUpload, ICompressedUploadPtr, IGpuStylizer, IAlphaUpload, IAlphaUploadPtr, IGpuPost, IAddDraw, IWorldPassSplit, IGpuMesh, IK12Stencil, IK13Persp, IK13Sdf
+public sealed class NullBackend : IRenderBackend, ICompressedUpload, ICompressedUploadPtr, IGpuStylizer, IAlphaUpload, IAlphaUploadPtr, IGpuPost, IAddDraw, IWorldPassSplit, IGpuMesh, IK12Stencil, IK13Persp, IK13Sdf, ILitGpuDraw
 {
     public string Name => "null";
     public int W { get; }
@@ -115,6 +115,10 @@ public sealed class NullBackend : IRenderBackend, ICompressedUpload, ICompressed
     public void DrawW(IntPtr tex, uint blend, Span<Vertex> v, Span<int> idx, ReadOnlySpan<float> w) { PerspDraws++; Draw(tex, blend, false, v, idx); _cur.VertexBytes += v.Length * 16L; }
     public void DrawAddW(IntPtr tex, uint blend, Span<Vertex> v, Span<int> idx, Span<FColor> add, ReadOnlySpan<float> w) { PerspDraws++; DrawAdd(tex, blend, v, idx, add); }
     public void DrawEnc(IntPtr tex, uint blend, Span<Vertex> v, Span<int> idx, Span<FColor> enc, bool add) { PerspDraws++; Draw(tex, blend, false, v, idx); _cur.VertexBytes += v.Length * 16L; }
+    /// <summary>Kit 14.3 lit (ILitGpuDraw, SHEPHERD_K143_LITGPU): GlBackend's CPU side -- the draw as DrawEnc's lit form queues it (SHEPHERD_NULL_LITGPU=0: no lit program, the refusal's path).</summary>
+    public bool LitGpuReady { get; } = Environment.GetEnvironmentVariable("SHEPHERD_NULL_LITGPU") != "0";
+    public long LitGpuDraws;
+    public void DrawLitGpu(IntPtr tex, uint blend, Span<Vertex> v, Span<int> idx, Span<FColor> s, bool persp) { LitGpuDraws++; if (persp) PerspDraws++; _addDraw = true; try { Draw(tex, blend, false, v, idx); } finally { _addDraw = false; } _cur.VertexBytes += v.Length * 16L; }
     /// <summary>Kit #13 looks (IK13Sdf): counted, queued as the SDF draw it replaces, plus its parameter stream's 16 bytes a vertex.</summary>
     public long SdfDraws;
     public bool DrawSdfX(IntPtr tex, uint blend, Span<Vertex> v, Span<int> idx, Span<FColor> param, Span<Vertex> before, uint beforeBlend) { SdfDraws++; Draw(tex, blend, true, v, idx); _cur.VertexBytes += v.Length * 16L; return true; }

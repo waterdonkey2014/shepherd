@@ -91,6 +91,27 @@ public static class SpineLazySkins
         }
         catch (Exception e) { Log.Warn("[spinelazy] not lazy (" + e.GetType().Name + ": " + e.Message + ")"); return null; }
     }
+    /// <summary>Kit 14.1 read once (Runtime/SpineReadOnce.cs): a waiting skin's token for an asset whose skeleton file is byte-identical to the
+    /// one the token was made from -- the same section (offset) on that asset's OWN file record (a pack record or a resident array), so a copy's
+    /// waiting skin is read again from its own asset's file and holds nothing of the other's. Anything that is not a token is returned as it is.</summary>
+    internal static object TokenOn(object token, object record, string asset) => token is Token t
+        ? new Token { Pb = record as Assets.PackAssets.PackBytes, Bytes = record as byte[], Offset = t.Offset, Asset = asset, Seq = t.Seq }
+        : token;
+
+    /// <summary>Kit 14.2 spine item 4 (Runtime/SpineBake.cs): a waiting skin's token on a skeleton file record at a recorded section, and what a
+    /// token holds (for the pack builder's recording and the Mac check mode). Anything that is not a token: false.</summary>
+    internal static object TokenAt(object record, int offset, int seq, string asset) => new Token { Pb = record as Assets.PackAssets.PackBytes, Bytes = record as byte[], Offset = offset, Asset = asset, Seq = seq };
+    internal static bool TokenInfo(object token, out int offset, out int seq)
+    {
+        if (token is Token t) { offset = t.Offset; seq = t.Seq; return true; }
+        offset = seq = 0; return false;
+    }
+    internal static object TokenRecord(object token) => token is Token t ? (object)t.Pb ?? t.Bytes : null;
+    /// <summary>Kit 14.2 spine item 4: a skeleton built from the bake has this many skins waiting (they count with the parses' waiting skins).</summary>
+    internal static void Baked(int waiting) { if (On) _marked += waiting; }
+    /// <summary>Kit 14.2 spine item 4: the skip list as the engine uses it (the bake's settings line).</summary>
+    internal static string SkipList => SpineReadShare.Sorted(Skip);
+
     static void SkipRead(object token, bool begin)   // Skip(true) / Skip(false) bracket the read on one thread
     {
         if (begin) { _skipping++; Interlocked.Increment(ref Skipping); } else { _skipping--; Interlocked.Decrement(ref Skipping); }
